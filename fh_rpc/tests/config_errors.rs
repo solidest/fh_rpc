@@ -37,6 +37,16 @@ async fn invalid_server_and_client_configs_error() {
     assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
         .await
         .is_err());
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.max_borrowed_samples = 0;
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.max_borrowed_samples = 4097;
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
 
     // Lowering max_message_size while leaving IPC defaults valid must pass.
     let mut scfg = ServerConfig::default();

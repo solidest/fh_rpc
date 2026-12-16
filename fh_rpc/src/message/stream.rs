@@ -82,6 +82,22 @@ impl<Resp: ServerMessage> ResponseSink<Resp> {
     ) -> Result<(), RpcError> {
         self.call.send_messages_batch(msgs).await
     }
+
+    /// Encode one response message into a complete MESSAGE stream frame for
+    /// reuse with [`ResponseSink::send_encoded_batch`].
+    pub fn encode_frame<M: Encode>(&self, msg: M) -> Result<Bytes, RpcError> {
+        super::encode_message_frame(&msg, self.call.max_message_size())
+    }
+
+    /// Send a batch of pre-encoded MESSAGE stream frames. Each frame must be
+    /// produced by [`ResponseSink::encode_frame`] (or equivalent).
+    pub async fn send_encoded_batch<I, F>(&self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.call.send_encoded_stream_frames(frames).await
+    }
 }
 
 // ---- Client-side streaming handles ----
@@ -155,6 +171,21 @@ impl<R: DecodeOwned> ClientStreamCall<R> {
         self.raw.send_messages_batch(msgs).await
     }
 
+    /// Encode one request message into a complete MESSAGE stream frame for
+    /// reuse with [`ClientStreamCall::send_encoded_batch`].
+    pub fn encode_frame<M: Encode>(&self, msg: M) -> Result<Bytes, RpcError> {
+        super::encode_message_frame(&msg, self.raw.max_message_size())
+    }
+
+    /// Send a batch of pre-encoded MESSAGE stream frames.
+    pub async fn send_encoded_batch<I, F>(&mut self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.raw.send_encoded_frames(frames).await
+    }
+
     /// Half-close the request direction and wait for the single response.
     pub async fn finish(self) -> Result<R, RpcError> {
         let msg = self.raw.finish().await?;
@@ -199,6 +230,20 @@ impl<Req, Resp: DecodeOwned> BidiCall<Req, Resp> {
         self.raw.send_messages_batch(msgs).await
     }
 
+    /// Encode one request message into a complete MESSAGE stream frame.
+    pub fn encode_frame<M: Encode>(&self, msg: M) -> Result<Bytes, RpcError> {
+        super::encode_message_frame(&msg, self.raw.max_message_size())
+    }
+
+    /// Send a batch of pre-encoded MESSAGE stream frames.
+    pub async fn send_encoded_batch<I, F>(&mut self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.raw.send_encoded_frames(frames).await
+    }
+
     /// Half-close the request direction.
     pub async fn finish_send(&mut self) -> Result<(), RpcError> {
         self.raw.finish_send().await
@@ -238,6 +283,18 @@ impl<Req: ServerMessage> RequestSink<Req> {
         msgs: impl IntoIterator<Item = M>,
     ) -> Result<(), RpcError> {
         self.raw.send_messages_batch(msgs).await
+    }
+
+    pub fn encode_frame<M: Encode>(&self, msg: M) -> Result<Bytes, RpcError> {
+        super::encode_message_frame(&msg, self.raw.max_message_size())
+    }
+
+    pub async fn send_encoded_batch<I, F>(&mut self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.raw.send_encoded_frames(frames).await
     }
 
     pub async fn finish(&mut self) -> Result<(), RpcError> {

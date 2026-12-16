@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 IDLE_LIMIT = 256 * 1024
 ALLOC_LIMITS = {"tcp": 15.0, "ipc": 20.0}
+ACTIVE_SLOT_LIMIT = 4 * 1024 * 1024
+IDLE_CPU_LIMIT_PERCENT = 2.0
 REGRESSION_TOLERANCE = 0.15
 
 
@@ -144,7 +146,21 @@ def run_alloc_probe() -> dict:
         sys.stderr.write(proc.stderr)
         raise SystemExit("alloc_probe failed")
     result = {}
+    slot_bytes = {}
+    idle_cpu = {}
     for line in proc.stdout.splitlines():
+        if line.startswith("slot_mem "):
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 2:
+                transport = parts[0].split()[1]
+                slot_bytes[transport] = int(parts[1])
+            continue
+        if line.startswith("idle_cpu "):
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 2:
+                transport = parts[0].split()[1]
+                idle_cpu[transport] = float(parts[1])
+            continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) >= 5 and parts[0] in ("tcp", "ipc"):
             result[parts[0]] = {
@@ -153,6 +169,10 @@ def run_alloc_probe() -> dict:
                 "allocs_per_call": float(parts[3]),
                 "net_bytes_per_call": float(parts[4]),
             }
+    if slot_bytes:
+        result["_slot_mem"] = slot_bytes
+    if idle_cpu:
+        result["_idle_cpu"] = idle_cpu
     return result
 
 
@@ -176,6 +196,21 @@ def check_alloc_budgets(probe: dict) -> list[str]:
         if data["allocs_per_call"] > limit:
             failures.append(
                 f"{transport} allocations/call {data['allocs_per_call']:.2f} > {limit}"
+            )
+    slot_mem = probe.get("_slot_mem", {})
+    ipc_slot = slot_mem.get("ipc")
+    if ipc_slot is not None:
+        print(f"[mem] ipc active slot (client+server) ~{ipc_slot} B")
+        if ipc_slot <= 0 or ipc_slot > ACTIVE_SLOT_LIMIT:
+            failures.append(
+                f"ipc active slot bytes {ipc_slot} outside (0, {ACTIVE_SLOT_LIMIT}]"
+            )
+    idle_cpu = probe.get("_idle_cpu", {})
+    for transport, pct in sorted(idle_cpu.items()):
+        print(f"[cpu] {transport} idle CPU ~{pct:.2f}%")
+        if pct > IDLE_CPU_LIMIT_PERCENT:
+            failures.append(
+                f"{transport} idle CPU {pct:.2f}% > {IDLE_CPU_LIMIT_PERCENT:.1f}%"
             )
     return failures
 

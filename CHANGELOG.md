@@ -10,6 +10,15 @@
 
 ## [未发布]
 
+### 性能、内存与 API 优化三轮（PRD v1.8、DESIGN v1.7，2026-12-17）
+
+- **预编码流式批量 API**：新增 `ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink` 的 `encode_frame`（把单条消息编码为完整 MESSAGE 流内帧 `Bytes`）与 `send_encoded_batch`（一次校验并发送一批预编码帧，等待整批信用与写完成）；TCP 按总长精确预留一次拷贝拼接并走分散写，IPC 逐帧校验后直接写入 loaned 样本；非法帧返回 `InvalidArgument`/`ResourceExhausted`，`ResponseSink` 对 Unary 拒绝。保留原有 `send_batch`/`send`。
+- **TCP 直写与流式管线化**：连接写半部改为共享锁，无排队帧时使用取消安全的 `try_write`/`try_write_vectored` 快路径（`pending_outbound` 在写完成后才递减以严格保序；部分写/失败由持有 guard 的后台任务完成或关闭连接）；大于 2 KiB 的小批次使用 `IoSlice` 分散写避免中间连续缓冲复制。客户端与服务端流式 `STREAM_OPEN`+`PREAMBLE` 合并为单次写批次；客户端流把响应流等待延迟到 `finish`，使请求前言、数据与 FIN 可与服务端响应打开/读取流水化。TCP 客户端流 8×4 KiB 预编码批量 ~628 MiB/s、`send_batch` ~550 MiB/s，服务端流预编码 ~558 MiB/s，均达到 ≥500 MB/s 目标。
+- **IPC 活跃 slot 内存与分配削减**：新增 `IpcConfig.max_borrowed_samples`（默认 8，范围 1..=4096）约束数据服务（`req`/`resp`）借用样本上限（控制服务固定 4），配合节点 `subscriber_expired_connection_buffer=4`、inbox 约束使活跃 IPC slot（客户端+服务端）内存由 ~4.54 MB 降至 ~3.38 MB（<4 MiB）。控制状态改用全局 `Notify`；客户端 slot 池检出时惰性清理关闭/超时/发布者失效项、池满时清理过期项；服务端 IPC 取消通过 `IpcControlState` 传播去除每调用 `CancelToken` 与配置克隆；客户端每调用资源内联信用/控制状态并以 `Weak` 注册 slot，去掉 `ClientCallControl` Arc。每调用总堆分配由 TCP ~13.2 / IPC ~19.1 降至 ~12.2 / ~11.0（IPC 达到 ≤12 阶段目标）。
+- **空闲 CPU 与延迟权衡**：IPC 接受/控制循环与槽位接受/控制任务采用短活跃轮询窗口（1 ms 内 yield，覆盖连续调用短间隔）后指数退避睡眠；空闲 CPU 采样由高占用降至 ~0.66%（<2%）。IPC 一元延迟 ~13.6 µs（~74k 次/秒顺序）、32 并发 ~183k 次/秒；回环 TCP 一元 ~32.2 µs（~31k 次/秒顺序）、32 并发 ~100k 次/秒。
+- **探针、门禁与测试**：`examples/alloc_probe.rs` 新增活跃 IPC slot 内存差与 `ps` 空闲 CPU 探针（配置/门禁辅助）；`scripts/bench_gate.py` 增加 slot ≤4 MiB、空闲 CPU ≤2% 预算解析与校验；`benches/rpc_bench.rs` 新增服务端/客户端预编码批量流式用例；新增 `max_borrowed_samples` 配置边界、预编码批量流式往返等测试；修复 IPC 客户端 slot 使用 `Weak` 引用时控制循环持锁 drop 导致的死锁及并发 slot 池全表扫描回退。
+- **文档**：PRD 升至 v1.8、DESIGN 升至 v1.7、BENCHMARKS 升至 4.0，同步 README/CLAUDE 的预编码 API、`max_borrowed_samples`、预算与实测口径。
+
 ### 性能与内存优化二轮（PRD v1.7、DESIGN v1.6，2026-12-17）
 
 - **流式批量 API 与 TCP 批量帧编码**：新增 `ResponseSink::send_batch`、`ClientStreamCall::send_batch`、`BidiCall::send_batch`、`RequestSink::send_batch`；TCP 将批量消息直接编码为连续流内帧并切成少量 `MuxFrame` 分片写入（`MuxStream::send_bytes_batched`），线上仍逐消息成帧。TCP 小消息服务端流由 ~186 MiB/s 提升至批量 ~406 MiB/s，客户端流 ~194 → ~361 MiB/s；IPC 批量/逐消息流式 0.94–4.8 GiB/s。

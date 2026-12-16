@@ -24,7 +24,6 @@ use iceoryx2::prelude::{
 use iceoryx2::sample::Sample;
 use tokio::sync::Notify;
 
-use crate::cancel::CancelHandle;
 use crate::config::IpcConfig;
 use crate::error::{Origin, RpcError, StatusCode};
 use crate::message::OwnedPayload;
@@ -155,12 +154,13 @@ pub(crate) fn create_service(
     buffer_capacity: usize,
     max_publishers: usize,
     max_subscribers: usize,
+    max_borrowed_samples: usize,
 ) -> Result<IpcServiceFactory, String> {
     let sname = service_name(name)?;
     node.service_builder(&sname)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(buffer_capacity.max(1))
-        .subscriber_max_borrowed_samples(buffer_capacity.max(4))
+        .subscriber_max_borrowed_samples(max_borrowed_samples.max(1))
         .max_publishers(max_publishers.max(1))
         .max_subscribers(max_subscribers.max(1))
         .max_nodes(64)
@@ -745,11 +745,10 @@ impl PollWaiter {
     }
 
     pub(crate) async fn wait(&mut self) {
-        if self.start.elapsed() < Duration::from_micros(300) {
+        if self.start.elapsed() < Duration::from_millis(1) {
             tokio::task::yield_now().await;
         } else {
             tokio::time::sleep(Duration::from_micros(50)).await;
-            self.start = std::time::Instant::now();
         }
     }
 }
@@ -759,24 +758,41 @@ pub(crate) async fn poll_idle() {
     tokio::time::sleep(Duration::from_micros(50)).await;
 }
 
+fn ipc_control_notify() -> &'static Notify {
+    static NOTIFY: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
+}
+
 /// Shared control state for one IPC call direction.
 pub(crate) struct IpcControlState {
     pub remote_fin: AtomicBool,
     /// `u32::MAX` means no error/cancel received.
     pub error_code: AtomicU32,
     pub peer_gone: AtomicBool,
-    pub notify: Notify,
-    pub cancel_handle: Option<CancelHandle>,
 }
 
 impl IpcControlState {
-    pub(crate) fn new(cancel_handle: Option<CancelHandle>) -> Self {
+    pub(crate) fn new() -> Self {
         IpcControlState {
             remote_fin: AtomicBool::new(false),
             error_code: AtomicU32::new(u32::MAX),
             peer_gone: AtomicBool::new(false),
-            notify: Notify::new(),
-            cancel_handle,
+        }
+    }
+
+    pub(crate) fn notify_waiters(&self) {
+        ipc_control_notify().notify_waiters();
+    }
+
+    pub(crate) async fn wait_change(&self) {
+        loop {
+            let notified = ipc_control_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.error().is_some() || self.is_peer_gone() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -786,18 +802,12 @@ impl IpcControlState {
 
     pub(crate) fn set_error(&self, code: u32) {
         self.error_code.store(code, Ordering::Release);
-        if let Some(h) = &self.cancel_handle {
-            h.cancel();
-        }
-        self.notify.notify_waiters();
+        self.notify_waiters();
     }
 
     pub(crate) fn set_peer_gone(&self) {
         self.peer_gone.store(true, Ordering::Release);
-        if let Some(h) = &self.cancel_handle {
-            h.cancel();
-        }
-        self.notify.notify_waiters();
+        self.notify_waiters();
     }
 
     pub(crate) fn is_peer_gone(&self) -> bool {

@@ -906,8 +906,11 @@ impl Drop for RawResponseStream {
 
 struct TcpClientStream {
     writer: TcpRequestWriter,
-    reader: TcpResponseReader,
+    reader: Option<TcpResponseReader>,
+    pending_response: Option<oneshot::Receiver<Result<Arc<MuxStream>, RpcError>>>,
     state: Arc<CallState>,
+    limits: FrameLimits,
+    max_detail: usize,
 }
 
 enum ClientStreamBackend {
@@ -964,12 +967,102 @@ impl RawClientStreamCall {
         }
     }
 
+    pub(crate) async fn send_encoded_frames<I, F>(&mut self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        let max = self.max_message_size();
+        match &mut self.backend {
+            ClientStreamBackend::Tcp(c) => {
+                let frames: Vec<F> = frames.into_iter().collect();
+                let mut total = 0usize;
+                for frame in &frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(frame, max)?;
+                    total = total.checked_add(frame.len()).ok_or_else(|| {
+                        RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                            .with_message("encoded batch too large")
+                    })?;
+                }
+                if frames.is_empty() {
+                    return Ok(());
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(total).map_err(|_| {
+                    RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                        .with_message("encoded batch allocation failed")
+                })?;
+                for frame in &frames {
+                    out.extend_from_slice(frame.as_ref());
+                }
+                let count = frames.len();
+                c.writer
+                    .send_encoded_batch(Bytes::from(out), count as u64)
+                    .await
+            }
+            #[cfg(feature = "ipc")]
+            ClientStreamBackend::Ipc(c) => {
+                for frame in frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(frame, max)?;
+                    c.writer.send_preencoded_frame(frame).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn finish(mut self) -> Result<Message, RpcError> {
         self.done = true;
         match &mut self.backend {
             ClientStreamBackend::Tcp(c) => {
                 c.writer.finish_send().await?;
-                let first = c.reader.next_message().await?;
+                if c.reader.is_none() {
+                    let Some(rx) = c.pending_response.take() else {
+                        let err = RpcError::local_message(
+                            StatusCode::Internal,
+                            "missing response channel state",
+                        );
+                        c.state.finish_err(&err);
+                        return Err(err);
+                    };
+                    let resolved = interruptible(&c.state, async move {
+                        match rx.await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message("response channel closed"))
+                            }
+                        }
+                    })
+                    .await;
+                    let response = match resolved {
+                        Ok(r) => r,
+                        Err(e) => {
+                            c.state.finish_err(&e);
+                            return Err(e);
+                        }
+                    };
+                    c.state.set_cancel_response(Arc::clone(&response));
+                    c.reader = Some(TcpResponseReader::new(
+                        response,
+                        c.limits,
+                        c.max_detail,
+                        Arc::clone(&c.state),
+                    ));
+                }
+                let first = match c.reader.as_mut() {
+                    Some(r) => r.next_message().await?,
+                    None => {
+                        let err = RpcError::local_message(
+                            StatusCode::Internal,
+                            "missing response reader",
+                        );
+                        c.state.finish_err(&err);
+                        return Err(err);
+                    }
+                };
                 let msg = match first {
                     Some(m) => m,
                     None => {
@@ -981,14 +1074,20 @@ impl RawClientStreamCall {
                         return Err(err);
                     }
                 };
-                match c.reader.next_message().await {
+                let second = match c.reader.as_mut() {
+                    Some(r) => r.next_message().await,
+                    None => Ok(None),
+                };
+                match second {
                     Ok(None) => Ok(msg),
                     Ok(Some(_)) => {
                         let err = RpcError::local_message(
                             StatusCode::Internal,
                             "unexpected extra response message",
                         );
-                        let _ = c.reader.stream.reset(reset_code::PROTOCOL_ERROR).await;
+                        if let Some(r) = c.reader.as_ref() {
+                            let _ = r.stream.reset(reset_code::PROTOCOL_ERROR).await;
+                        }
                         c.state.finish_err(&err);
                         Err(err)
                     }
@@ -1085,6 +1184,52 @@ impl RawBidiCall {
                 for msg in msgs {
                     let payload = crate::message::encode_message(&msg, max)?;
                     c.send_message(Bytes::from(payload)).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn send_encoded_frames<I, F>(&mut self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        let max = self.max_message_size();
+        match &mut self.backend {
+            BidiBackend::Tcp(c) => {
+                let frames: Vec<F> = frames.into_iter().collect();
+                let mut total = 0usize;
+                for frame in &frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(frame, max)?;
+                    total = total.checked_add(frame.len()).ok_or_else(|| {
+                        RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                            .with_message("encoded batch too large")
+                    })?;
+                }
+                if frames.is_empty() {
+                    return Ok(());
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(total).map_err(|_| {
+                    RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                        .with_message("encoded batch allocation failed")
+                })?;
+                for frame in &frames {
+                    out.extend_from_slice(frame.as_ref());
+                }
+                let count = frames.len();
+                c.writer
+                    .send_encoded_batch(Bytes::from(out), count as u64)
+                    .await
+            }
+            #[cfg(feature = "ipc")]
+            BidiBackend::Ipc(c) => {
+                for frame in frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(frame, max)?;
+                    c.writer.send_preencoded_frame(frame).await?;
                 }
                 Ok(())
             }
@@ -1211,6 +1356,15 @@ pub(crate) async fn unary_tcp(
     )
     .await;
     let stream = match opened {
+        Ok(crate::mux::conn::OpenBatch::Ready(stream)) => {
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                true,
+                None,
+            )));
+            stream
+        }
         Ok(crate::mux::conn::OpenBatch::Pending(stream, rx)) => {
             state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
                 Some(Arc::clone(&stream)),
@@ -1407,13 +1561,21 @@ pub(crate) async fn start_server_stream_tcp(
     Ok(RawResponseStream::Tcp(reader))
 }
 
-async fn start_streaming_tcp(
+struct StreamingTcpRequest {
+    state: Arc<CallState>,
+    stream: Arc<MuxStream>,
+    response_rx: oneshot::Receiver<Result<Arc<MuxStream>, RpcError>>,
+    limits: FrameLimits,
+    max_detail: usize,
+}
+
+async fn open_streaming_tcp_request(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
     route: &str,
     mode: CallMode,
     opts: super::CallOptions,
-) -> Result<(TcpRequestWriter, TcpResponseReader, Arc<CallState>), RpcError> {
+) -> Result<StreamingTcpRequest, RpcError> {
     let opt = options_like(inner, &opts);
     let call_id = inner.next_call_id();
     let (state, trace_ctx) =
@@ -1426,8 +1588,8 @@ async fn start_streaming_tcp(
             return Err(e);
         }
     };
-    let stream = match interruptible(&state, conn.open_stream(StreamKind::Uni)).await {
-        Ok(s) => s,
+    let pre = match preamble_frame(mode, call_id, opt.deadline, route, trace_ctx) {
+        Ok(p) => p,
         Err(e) => {
             state.finish_err(&e);
             return Err(e);
@@ -1438,24 +1600,99 @@ async fn start_streaming_tcp(
         let mut map = lock(&entry.pending_streams);
         map.insert(call_id, tx);
     }
-    state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
-        Some(Arc::clone(&stream)),
-        None,
-        false,
-        Some((Arc::clone(&entry.pending_streams), call_id)),
-    )));
-    let pre = preamble_frame(mode, call_id, opt.deadline, route, trace_ctx);
-    let send_fut = async {
-        let pre = pre?;
-        stream.send_bytes(pre).await?;
-        Ok::<(), RpcError>(())
+    let opened = interruptible(
+        &state,
+        conn.open_stream_batch_split(StreamKind::Uni, [pre], false),
+    )
+    .await;
+    let stream = match opened {
+        Ok(crate::mux::conn::OpenBatch::Ready(stream)) => {
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                false,
+                Some((Arc::clone(&entry.pending_streams), call_id)),
+            )));
+            stream
+        }
+        Ok(crate::mux::conn::OpenBatch::Pending(stream, rx)) => {
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                false,
+                Some((Arc::clone(&entry.pending_streams), call_id)),
+            )));
+            let ack_res = interruptible(&state, async move {
+                match rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            })
+            .await;
+            if let Err(e) = ack_res {
+                state.finish_err(&e);
+                lock(&entry.pending_streams).remove(&call_id);
+                let _ = stream.release().await;
+                return Err(e);
+            }
+            stream
+        }
+        Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
+            let stream = match interruptible(&state, conn.open_stream(StreamKind::Uni)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    state.finish_err(&e);
+                    lock(&entry.pending_streams).remove(&call_id);
+                    return Err(e);
+                }
+            };
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                false,
+                Some((Arc::clone(&entry.pending_streams), call_id)),
+            )));
+            let pre = frames.into_iter().next().unwrap_or_default();
+            if !pre.is_empty() {
+                if let Err(e) = interruptible(&state, stream.send_bytes(pre)).await {
+                    state.finish_err(&e);
+                    lock(&entry.pending_streams).remove(&call_id);
+                    let _ = stream.release().await;
+                    return Err(e);
+                }
+            }
+            stream
+        }
+        Err(e) => {
+            state.finish_err(&e);
+            lock(&entry.pending_streams).remove(&call_id);
+            return Err(e);
+        }
     };
-    if let Err(e) = interruptible(&state, send_fut).await {
-        state.finish_err(&e);
-        return Err(e);
-    }
-    let response = match interruptible(&state, async move {
-        rx.await.map_err(|_| {
+    let limits = FrameLimits::new(
+        inner.config.max_message_size,
+        inner.config.max_status_detail_size,
+    );
+    Ok(StreamingTcpRequest {
+        state,
+        stream,
+        response_rx: rx,
+        limits,
+        max_detail: inner.config.max_status_detail_size,
+    })
+}
+
+async fn start_streaming_tcp(
+    inner: &Arc<ClientInner>,
+    entry: &Arc<EndpointEntry>,
+    route: &str,
+    mode: CallMode,
+    opts: super::CallOptions,
+) -> Result<(TcpRequestWriter, TcpResponseReader, Arc<CallState>), RpcError> {
+    let req = open_streaming_tcp_request(inner, entry, route, mode, opts).await?;
+    let response = match interruptible(&req.state, async move {
+        req.response_rx.await.map_err(|_| {
             RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message("response channel closed")
         })?
@@ -1464,23 +1701,15 @@ async fn start_streaming_tcp(
     {
         Ok(r) => r,
         Err(e) => {
-            state.finish_err(&e);
+            req.state.finish_err(&e);
             return Err(e);
         }
     };
-    state.set_cancel_response(Arc::clone(&response));
-    let limits = FrameLimits::new(
-        inner.config.max_message_size,
-        inner.config.max_status_detail_size,
-    );
-    let writer = TcpRequestWriter::new(stream, Arc::clone(&state));
-    let reader = TcpResponseReader::new(
-        response,
-        limits,
-        inner.config.max_status_detail_size,
-        Arc::clone(&state),
-    );
-    Ok((writer, reader, state))
+    req.state.set_cancel_response(Arc::clone(&response));
+    let writer = TcpRequestWriter::new(req.stream, Arc::clone(&req.state));
+    let reader =
+        TcpResponseReader::new(response, req.limits, req.max_detail, Arc::clone(&req.state));
+    Ok((writer, reader, req.state))
 }
 
 pub(crate) async fn start_client_stream_tcp(
@@ -1489,13 +1718,16 @@ pub(crate) async fn start_client_stream_tcp(
     route: &str,
     opts: super::CallOptions,
 ) -> Result<RawClientStreamCall, RpcError> {
-    let (writer, reader, state) =
-        start_streaming_tcp(inner, entry, route, CallMode::ClientStream, opts).await?;
+    let req = open_streaming_tcp_request(inner, entry, route, CallMode::ClientStream, opts).await?;
+    let writer = TcpRequestWriter::new(req.stream, Arc::clone(&req.state));
     Ok(RawClientStreamCall {
         backend: ClientStreamBackend::Tcp(TcpClientStream {
             writer,
-            reader,
-            state,
+            reader: None,
+            pending_response: Some(req.response_rx),
+            state: req.state,
+            limits: req.limits,
+            max_detail: req.max_detail,
         }),
         done: false,
     })

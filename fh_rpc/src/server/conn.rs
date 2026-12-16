@@ -123,12 +123,11 @@ async fn send_status_and_fin(
     Ok(())
 }
 
-async fn send_response_preamble(
-    response: &Arc<MuxStream>,
+fn response_preamble_frame(
     mode: CallMode,
     call_id: u64,
     deadline: Option<tokio::time::Instant>,
-) -> Result<(), RpcError> {
+) -> Result<Bytes, RpcError> {
     let remaining = deadline.map(remaining_ms_ceil).unwrap_or(u64::MAX);
     let pre = Preamble::response(mode, call_id, remaining, None);
     let flags = pre.flags;
@@ -138,7 +137,7 @@ async fn send_response_preamble(
     let frame = Frame::preamble(flags, Bytes::from(payload))
         .encode()
         .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
-    response.send_bytes(Bytes::from(frame)).await
+    Ok(Bytes::from(frame))
 }
 
 async fn handle_unimplemented(
@@ -249,18 +248,58 @@ async fn handle_incoming_stream(
     let response_stream: Option<Arc<MuxStream>> = if mode == CallMode::Unary {
         None
     } else {
-        match stream.connection().open_stream(StreamKind::Uni).await {
-            Ok(resp) => {
-                if send_response_preamble(&resp, mode, call_id, deadline)
-                    .await
-                    .is_err()
-                {
-                    stream.reset(reset_code::PROTOCOL_ERROR).await;
-                    resp.release().await;
-                    stream.release().await;
-                    return;
+        let pre = match response_preamble_frame(mode, call_id, deadline) {
+            Ok(f) => f,
+            Err(e) => {
+                let code = reset_code_for_rpc(&e);
+                stream.reset(code).await;
+                stream.release().await;
+                return;
+            }
+        };
+        let opened = stream
+            .connection()
+            .open_stream_batch_split(StreamKind::Uni, [pre], false)
+            .await;
+        match opened {
+            Ok(crate::mux::conn::OpenBatch::Ready(resp)) => Some(resp),
+            Ok(crate::mux::conn::OpenBatch::Pending(resp, rx)) => {
+                let ack = rx.await.map_err(|_| {
+                    RpcError::local_message(StatusCode::Unavailable, "mux writer dropped frame")
+                });
+                match ack {
+                    Ok(Ok(())) => Some(resp),
+                    Ok(Err(e)) | Err(e) => {
+                        let code = reset_code_for_rpc(&e);
+                        stream.reset(code).await;
+                        resp.release().await;
+                        stream.release().await;
+                        return;
+                    }
                 }
-                Some(resp)
+            }
+            Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
+                match stream.connection().open_stream(StreamKind::Uni).await {
+                    Ok(resp) => {
+                        let pre = frames.into_iter().next().unwrap_or_default();
+                        if !pre.is_empty() {
+                            if let Err(e) = resp.send_bytes(pre).await {
+                                let code = reset_code_for_rpc(&e);
+                                stream.reset(code).await;
+                                resp.release().await;
+                                stream.release().await;
+                                return;
+                            }
+                        }
+                        Some(resp)
+                    }
+                    Err(e) => {
+                        let code = reset_code_for_rpc(&e);
+                        stream.reset(code).await;
+                        stream.release().await;
+                        return;
+                    }
+                }
             }
             Err(e) => {
                 let code = reset_code_for_rpc(&e);
@@ -466,7 +505,7 @@ async fn handle_incoming_stream(
         .map_err(|_| ())
     };
     let outcome = match created {
-        Ok(fut) => run_dispatch(fut, &cancel_token, deadline).await,
+        Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
         Err(()) => DispatchOutcome::Panicked,
     };
 

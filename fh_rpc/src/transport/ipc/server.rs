@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use std::sync::atomic::AtomicU32;
 
-use crate::cancel::{CancelHandle, CancelToken};
 use crate::config::{EventLevel, IpcConfig};
 use crate::error::{Origin, RpcError, StatusCode};
 use crate::message::Message;
@@ -75,7 +74,7 @@ pub(crate) struct IpcServerRuntime {
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    channel_cancels: Arc<Mutex<HashMap<u64, CancelHandle>>>,
+    channel_cancels: Arc<Mutex<HashMap<u64, Arc<ServerCallControl>>>>,
 }
 
 impl IpcServerRuntime {
@@ -134,12 +133,12 @@ impl IpcServerRuntime {
         if let Some(handle) = lock(&self.accept_task).take() {
             handle.abort();
         }
-        let cancels: Vec<CancelHandle> = {
+        let cancels: Vec<Arc<ServerCallControl>> = {
             let guard = lock(&self.channel_cancels);
             guard.values().cloned().collect()
         };
-        for h in cancels {
-            h.cancel();
+        for c in cancels {
+            c.ctl_state.set_error(crate::proto::reset_code::CANCELLED);
         }
     }
 }
@@ -151,7 +150,7 @@ impl Drop for IpcServerRuntime {
 }
 
 struct ChannelCancelGuard {
-    map: Arc<Mutex<HashMap<u64, CancelHandle>>>,
+    map: Arc<Mutex<HashMap<u64, Arc<ServerCallControl>>>>,
     key: u64,
 }
 
@@ -184,16 +183,18 @@ async fn accept_loop(
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     shared: Arc<ServerShared>,
-    channel_cancels: Arc<Mutex<HashMap<u64, CancelHandle>>>,
+    channel_cancels: Arc<Mutex<HashMap<u64, Arc<ServerCallControl>>>>,
     next_channel_key: Arc<AtomicU64>,
     slot_registry: Arc<Mutex<HashMap<(u64, u64), ()>>>,
 ) {
+    let mut idle_backoff = Duration::from_micros(50);
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
         match inbox_sub.receive() {
             Ok(Some(sample)) => {
+                idle_backoff = Duration::from_micros(50);
                 let bytes: &[u8] = &sample[..];
                 let discovery = Discovery::decode(bytes);
                 drop(sample);
@@ -253,11 +254,14 @@ async fn accept_loop(
                 }
                 tokio::select! {
                     _ = &mut notified => break,
-                    _ = poll_idle() => {}
+                    _ = tokio::time::sleep(idle_backoff) => {
+                        idle_backoff = (idle_backoff * 2).min(Duration::from_millis(2));
+                    }
                 }
             }
             Err(_) => {
-                poll_idle().await;
+                tokio::time::sleep(idle_backoff).await;
+                idle_backoff = (idle_backoff * 2).min(Duration::from_millis(2));
             }
         }
     }
@@ -274,6 +278,7 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
     let queue_capacity = config.channel_queue_capacity;
     let data_buffer = queue_capacity + 2;
     let ctl_buffer = queue_capacity + 32;
+    let data_borrow = config.max_borrowed_samples.min(data_buffer.max(1));
 
     // Open the request channel first so the client can complete its setup and
     // send the request preamble once the response services appear.
@@ -285,7 +290,7 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
         Ok(s) => s,
         Err(_) => return,
     };
-    let resp_factory = match create_service(&node, &names.resp, data_buffer, 1, 1) {
+    let resp_factory = match create_service(&node, &names.resp, data_buffer, 1, 1, data_borrow) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -293,7 +298,7 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
         Ok(p) => Arc::new(p),
         Err(_) => return,
     };
-    let s2c_factory = match create_service(&node, &names.s2c, ctl_buffer, 1, 1) {
+    let s2c_factory = match create_service(&node, &names.s2c, ctl_buffer, 1, 1, 4) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -390,7 +395,7 @@ async fn accept_channel(
     discovery: Discovery,
     _slot: ChannelSlot,
     shared: Arc<ServerShared>,
-    channel_cancels: Arc<Mutex<HashMap<u64, CancelHandle>>>,
+    channel_cancels: Arc<Mutex<HashMap<u64, Arc<ServerCallControl>>>>,
     next_key: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     _registry_guard: SlotRegistryGuard,
@@ -404,6 +409,7 @@ async fn accept_channel(
     let queue_capacity = config.channel_queue_capacity;
     let data_buffer = queue_capacity + 2;
     let ctl_buffer = queue_capacity + 32;
+    let data_borrow = config.max_borrowed_samples.min(data_buffer.max(1));
     let sample_payload_limit = config.sample_payload_limit;
 
     let req_factory = match open_service(&node, &names.req) {
@@ -422,7 +428,7 @@ async fn accept_channel(
         Ok(s) => s,
         Err(_) => return,
     };
-    let resp_factory = match create_service(&node, &names.resp, data_buffer, 1, 1) {
+    let resp_factory = match create_service(&node, &names.resp, data_buffer, 1, 1, data_borrow) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -430,7 +436,7 @@ async fn accept_channel(
         Ok(p) => Arc::new(p),
         Err(_) => return,
     };
-    let s2c_factory = match create_service(&node, &names.s2c, ctl_buffer, 1, 1) {
+    let s2c_factory = match create_service(&node, &names.s2c, ctl_buffer, 1, 1, 4) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -484,25 +490,24 @@ async fn accept_channel(
         else {
             break;
         };
-        let (cancel_handle, cancel_token) = CancelToken::new();
         let key = next_key.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut map = lock(&channel_cancels);
-            map.insert(key, cancel_handle.clone());
-        }
-        let _cancel_guard = ChannelCancelGuard {
-            map: Arc::clone(&channel_cancels),
-            key,
-        };
         let threshold = ((queue_capacity / 2).max(1)) as u32;
         let call = Arc::new(ServerCallControl {
             channel_id,
-            ctl_state: IpcControlState::new(Some(cancel_handle)),
+            ctl_state: IpcControlState::new(),
             resp_credits: CreditLimiter::new(queue_capacity),
             // The PREAMBLE sample was consumed by wait_next_first_frame.
             pending_req_credit: AtomicU32::new(1),
             req_credit_threshold: threshold,
         });
+        {
+            let mut map = lock(&channel_cancels);
+            map.insert(key, Arc::clone(&call));
+        }
+        let _cancel_guard = ChannelCancelGuard {
+            map: Arc::clone(&channel_cancels),
+            key,
+        };
         *lock(&core.current) = Some(Arc::clone(&call));
         core.notify.notify_waiters();
         if threshold <= 1 {
@@ -519,7 +524,7 @@ async fn accept_channel(
             channel_id,
             idle_timeout,
         );
-        run_ipc_pipeline(backend, cancel_token, Arc::clone(&shared), first_frame).await;
+        run_ipc_pipeline(backend, Arc::clone(&shared), first_frame).await;
         {
             let mut cur = lock(&core.current);
             if let Some(existing) = cur.as_ref() {
@@ -574,6 +579,7 @@ async fn wait_next_first_frame(
     let wait_start = tokio::time::Instant::now();
     let max_env = core.max_env_payload();
     let mut waiter = PollWaiter::new();
+    let mut idle_backoff = Duration::from_micros(50);
     loop {
         if shutdown.load(Ordering::Acquire) || shared.is_shutdown() {
             return None;
@@ -605,7 +611,7 @@ async fn wait_next_first_frame(
                     }
                 };
                 if frame.ty == FrameType::Preamble.as_u8() {
-                    if let Ok(pre) = Preamble::decode(frame.payload.as_slice()) {
+                    if let Ok(pre) = Preamble::decode_ref(frame.payload.as_slice()) {
                         let cid = pre.call_id;
                         if cid == 0 || cid <= *last_call_id {
                             continue;
@@ -633,7 +639,12 @@ async fn wait_next_first_frame(
                 } else if *slot_seen_publisher {
                     return None;
                 }
-                waiter.wait().await;
+                if wait_start.elapsed() < Duration::from_millis(50) {
+                    waiter.wait().await;
+                } else {
+                    tokio::time::sleep(idle_backoff).await;
+                    idle_backoff = (idle_backoff * 2).min(Duration::from_millis(2));
+                }
             }
             Err(_) => return None,
         }
@@ -651,6 +662,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
     let mut recent: VecDeque<u64> = VecDeque::new();
     let mut last_current: Option<u64> = None;
     let mut waiter = PollWaiter::new();
+    let mut idle_backoff = Duration::from_micros(50);
     loop {
         if core.closed.load(Ordering::Acquire) {
             return;
@@ -677,6 +689,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
         match core.c2s_sub.receive() {
             Ok(Some(sample)) => {
                 waiter.activity();
+                idle_backoff = Duration::from_micros(50);
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
                     Err(e) => {
@@ -718,7 +731,30 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                         call.ctl_state.set_peer_gone();
                     }
                 }
-                waiter.wait().await;
+                if lock(&core.current).is_some() {
+                    waiter.wait().await;
+                } else {
+                    let notified = core.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if core.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if lock(&core.current).is_some() {
+                        waiter.activity();
+                        idle_backoff = Duration::from_micros(50);
+                        continue;
+                    }
+                    tokio::select! {
+                        _ = &mut notified => {
+                            waiter.activity();
+                            idle_backoff = Duration::from_micros(50);
+                        }
+                        _ = tokio::time::sleep(idle_backoff) => {
+                            idle_backoff = (idle_backoff * 2).min(Duration::from_millis(8));
+                        }
+                    }
+                }
             }
             Err(_) => {
                 if let Some(call) = lock(&core.current).clone() {
@@ -737,7 +773,7 @@ fn apply_server_control(call: &ServerCallControl, msg: &ControlMessage) {
         }
         Some(ControlKind::Fin) => {
             call.ctl_state.remote_fin.store(true, Ordering::Release);
-            call.ctl_state.notify.notify_waiters();
+            call.ctl_state.notify_waiters();
         }
         Some(ControlKind::Cancel) | Some(ControlKind::StopSending) => {
             call.ctl_state.set_error(msg.error_code);
@@ -849,7 +885,7 @@ impl IpcServerBackend {
             if let Some(code) = self.call.ctl_state.error() {
                 return Err(RpcError::from_reset_code(code));
             }
-            if shared.cancel_token.is_cancelled() {
+            if self.call.ctl_state.is_peer_gone() {
                 return Err(RpcError::cancelled());
             }
             if let Some(d) = shared.deadline {
@@ -865,9 +901,6 @@ impl IpcServerBackend {
             tokio::select! {
                 biased;
                 _ = &mut wait => {}
-                _ = shared.cancel_token.cancelled() => {
-                    return Err(RpcError::cancelled());
-                }
                 _ = async {
                     match shared.deadline {
                         Some(d) => tokio::time::sleep_until(d).await,
@@ -1033,7 +1066,53 @@ impl IpcServerBackend {
         let res = tokio::select! {
             biased;
             r = &mut send => r,
-            _ = shared.cancel_token.cancelled() => return Err(RpcError::cancelled()),
+            _ = wait_ctl_event(&self.call.ctl_state) => {
+                if let Some(code) = self.call.ctl_state.error() {
+                    return Err(RpcError::from_reset_code(code));
+                }
+                return Err(RpcError::cancelled());
+            },
+            _ = async {
+                match shared.deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(RpcError::deadline_exceeded()),
+        };
+        match res {
+            Ok(()) => {
+                permit.forget();
+                Ok(())
+            }
+            Err(e) => Err(e.to_rpc()),
+        }
+    }
+
+    /// Send one pre-encoded MESSAGE stream frame over the response channel.
+    pub(crate) async fn send_preencoded_frame(
+        &self,
+        shared: &CallShared,
+        frame_bytes: &[u8],
+    ) -> Result<(), RpcError> {
+        if frame_bytes.len() > self.core.max_env_payload() {
+            return Err(RpcError::local_message(
+                StatusCode::ResourceExhausted,
+                "response message exceeds ipc.sample_payload_limit",
+            ));
+        }
+        let _send_guard = self.send_lock.lock().await;
+        let permit = self.acquire_resp_credit_shared(shared).await?;
+        let send = send_stream_frame_bytes(&self.core.resp_pub, self.channel_id, frame_bytes);
+        tokio::pin!(send);
+        let res = tokio::select! {
+            biased;
+            r = &mut send => r,
+            _ = wait_ctl_event(&self.call.ctl_state) => {
+                if let Some(code) = self.call.ctl_state.error() {
+                    return Err(RpcError::from_reset_code(code));
+                }
+                return Err(RpcError::cancelled());
+            },
             _ = async {
                 match shared.deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
@@ -1112,21 +1191,23 @@ impl IpcServerBackend {
         self.send_control_sync(ControlMessage::stop_sending(code));
     }
 
+    pub(crate) fn is_peer_cancelled(&self) -> bool {
+        self.call.ctl_state.error().is_some() || self.call.ctl_state.is_peer_gone()
+    }
+
+    pub(crate) async fn wait_peer_cancelled(&self) {
+        while !self.is_peer_cancelled() {
+            self.call.ctl_state.wait_change().await;
+        }
+    }
+
     pub(crate) fn limits(&self) -> FrameLimits {
         self.core.limits
     }
 }
 
 async fn wait_ctl_event(state: &IpcControlState) {
-    loop {
-        let notified = state.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if state.error().is_some() || state.is_peer_gone() {
-            return;
-        }
-        notified.await;
-    }
+    state.wait_change().await;
 }
 
 fn encode_response_preamble(
@@ -1190,13 +1271,11 @@ async fn send_error_response(
 
 async fn run_ipc_pipeline(
     backend: IpcServerBackend,
-    cancel_token: CancelToken,
     shared: Arc<ServerShared>,
     first_frame: ReceivedFrame,
 ) {
-    let cfg = shared.config.clone();
     let limits = backend.limits();
-    let event_level = cfg.event_level;
+    let event_level = shared.config.event_level;
 
     let first = first_frame;
     if first.ty != FrameType::Preamble.as_u8() {
@@ -1406,7 +1485,6 @@ async fn run_ipc_pipeline(
         route,
         call_id,
         deadline,
-        cancel_token.clone(),
         limits,
         backend,
         span.clone(),
@@ -1427,7 +1505,7 @@ async fn run_ipc_pipeline(
         .map_err(|_| ())
     };
     let outcome = match created {
-        Ok(fut) => run_dispatch(fut, &cancel_token, deadline).await,
+        Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
         Err(()) => DispatchOutcome::Panicked,
     };
 

@@ -124,6 +124,48 @@ fn dispatch_ping(
     })
 }
 
+fn dispatch_hold(
+    _svc: Arc<dyn Any + Send + Sync>,
+    call: ServerCall,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), RpcError> = async {
+            let _ = call.recv_unary_message().await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            call.send_message(&()).await?;
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+fn process_cpu_ms() -> Option<f64> {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.trim();
+    let mut parts = text.split(':').rev();
+    let secs = parts.next()?.trim().parse::<f64>().ok()?;
+    let mins = parts
+        .next()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let hours = parts
+        .next()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Some((hours * 3600.0 + mins * 60.0 + secs) * 1000.0)
+}
+
 struct Report {
     transport: &'static str,
     server_idle_bytes: isize,
@@ -131,6 +173,8 @@ struct Report {
     allocs_per_call_x100: u64,
     net_bytes_per_call_x100: isize,
     buckets_x100: [u64; BUCKETS],
+    active_slot_bytes: Option<isize>,
+    idle_cpu_percent_x100: Option<u64>,
 }
 
 fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
@@ -159,11 +203,9 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
         let svc: Arc<dyn Any + Send + Sync> = Arc::new(());
         server
             .register_descriptor(
-                fh_rpc::ServiceDescriptor::new("Probe", Arc::clone(&svc)).method(
-                    "ping",
-                    CallMode::Unary,
-                    dispatch_ping,
-                ),
+                fh_rpc::ServiceDescriptor::new("Probe", Arc::clone(&svc))
+                    .method("ping", CallMode::Unary, dispatch_ping)
+                    .method("hold", CallMode::Unary, dispatch_hold),
             )
             .expect("register");
 
@@ -202,6 +244,46 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
         let b1: [u64; BUCKETS] = std::array::from_fn(|i| ALLOC_BUCKETS[i].load(Ordering::Relaxed));
         let buckets_x100: [u64; BUCKETS] = std::array::from_fn(|i| b1[i] - b0[i]);
 
+        // Active IPC slot footprint: a warm call already holds one slot; run
+        // 9 overlapping hold calls to allocate 8 additional slots and divide.
+        #[allow(unused_mut)]
+        let mut active_slot_bytes = None;
+        #[cfg(feature = "ipc")]
+        if transport_mode == TransportMode::Ipc {
+            let before = snapshot().1;
+            let mut tasks = Vec::new();
+            for _ in 0..9 {
+                let h = handle.clone();
+                tasks.push(tokio::spawn(async move {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    h.call_unary_bytes("Probe/hold", Vec::new(), opts).await
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let after = snapshot().1;
+            for t in &tasks {
+                t.abort();
+            }
+            for t in tasks {
+                let _ = t.await;
+            }
+            active_slot_bytes = Some((after - before) / 8);
+        }
+
+        // Idle CPU over 1.5 s with control loops and an established
+        // connection/slot running (best effort; skipped if ps unavailable).
+        let cpu0 = process_cpu_ms();
+        let wall0 = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let wall_ms = wall0.elapsed().as_secs_f64() * 1000.0;
+        let cpu1 = process_cpu_ms();
+        let idle_cpu_percent_x100 = match (cpu0, cpu1) {
+            (Some(a), Some(b)) if wall_ms > 0.0 => {
+                Some((((b - a) / wall_ms) * 100.0 * 100.0).max(0.0) as u64)
+            }
+            _ => None,
+        };
+
         client.close().await;
         server.shutdown().await;
 
@@ -212,6 +294,8 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             allocs_per_call_x100: m1.0 - m0.0,
             net_bytes_per_call_x100: m1.1 - m0.1,
             buckets_x100,
+            active_slot_bytes,
+            idle_cpu_percent_x100,
         }
     })
 }
@@ -241,5 +325,13 @@ fn main() {
             .map(|v| format!("{:.2}", *v as f64 / 100.0))
             .collect();
         println!("{} buckets/call: {}", r.transport, values.join(" | "));
+    }
+    for r in &reports {
+        if let Some(bytes) = r.active_slot_bytes {
+            println!("slot_mem {} | {}", r.transport, bytes);
+        }
+        if let Some(pct_x100) = r.idle_cpu_percent_x100 {
+            println!("idle_cpu {} | {:.2}", r.transport, pct_x100 as f64 / 100.0);
+        }
     }
 }

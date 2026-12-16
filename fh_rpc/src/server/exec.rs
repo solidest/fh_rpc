@@ -11,8 +11,6 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::cancel::CancelToken;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchOutcome {
     Done,
@@ -37,10 +35,11 @@ impl<F: Future<Output = ()> + Unpin> Future for CatchUnwind<F> {
 
 pub(crate) async fn run_dispatch(
     fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-    cancel_token: &CancelToken,
+    cancel: impl Future<Output = ()>,
     deadline: Option<tokio::time::Instant>,
 ) -> DispatchOutcome {
     let mut guarded = CatchUnwind(fut);
+    tokio::pin!(cancel);
     let deadline_fut = async {
         match deadline {
             Some(d) => tokio::time::sleep_until(d).await,
@@ -54,7 +53,7 @@ pub(crate) async fn run_dispatch(
             Ok(()) => DispatchOutcome::Done,
             Err(()) => DispatchOutcome::Panicked,
         },
-        _ = cancel_token.cancelled() => DispatchOutcome::Cancelled,
+        _ = &mut cancel => DispatchOutcome::Cancelled,
         _ = &mut deadline_fut => DispatchOutcome::Deadline,
     }
 }

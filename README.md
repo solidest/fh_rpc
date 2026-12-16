@@ -136,7 +136,7 @@ let mut server = Server::bind(addr, ServerConfig::default()).await?;
 register_device_control(&mut server, MyDevice)?;
 ```
 
-> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、inbox 发现发布者上限 `max_inbox_publishers`、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
+> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、inbox 发现发布者上限 `max_inbox_publishers`、每通道借用样本上限 `max_borrowed_samples`、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
 
 ### 3. 发起调用
 
@@ -177,6 +177,7 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 
 - 每条 RPC 的消息承载在**逻辑流**上：一元调用使用一条双向逻辑流；流式调用按方向各用一条单向逻辑流，双向流使用一对单向逻辑流。TCP 下逻辑流由多路复用帧承载并复用在共享连接中；IPC 下每次调用使用按 `channel_id` 隔离的请求/响应逻辑通道（物理 iceoryx2 服务由有界 slot 池复用），共享内存样本零拷贝传递。
 - 流式发送端除逐条 `send` 外提供 `send_batch`（`ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink`）：一次 `await` 等待整批消息的信用与写完成，线上仍逐消息成帧并保持相同背压/错误语义。
+- 流式发送端还提供预编码批量接口：`encode_frame` 预先把单条消息编码为完整 MESSAGE 流内帧 `Bytes`，`send_encoded_batch` 一次发送一批预编码帧并等待整批信用与写完成；重复发送同一消息组时避免重复编码，非法帧（非 MESSAGE、flags 非 0、超长或长度不符）会被拒绝。
 - **传输自动选择**：默认 `Auto`——同主机目标（回环地址/本机接口地址）且 iceoryx2 服务可用时走 IPC；跨主机目标走 TCP；同主机 IPC 不可用时按配置回退 TCP 回环或返回 `Unavailable`；可通过 `TransportMode::{Tcp, Ipc}` 显式覆盖。
 - TCP 下同一对端共享一条连接，并发 RPC 各占独立逻辑流（连接级窗口未耗尽时互不阻塞）；IPC 下并发调用使用独立 slot 通道或有界逻辑通道，慢调用不影响其他 slot 上的调用。
 - TCP 连接建立时双方交换连接前导（协议版本与接收窗口参数）；每条逻辑流首个流内帧声明调用模式与版本，未知版本或模式返回 `Unimplemented` 并关闭流，不做静默降级。
@@ -266,7 +267,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.7（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.8（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -276,7 +277,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
-最新实测摘要（2026-12-17 二轮优化，Apple M5 Max）：IPC 一元延迟 ~11 µs（~91k 次/秒顺序调用）、回环 TCP ~33 µs（~30k 次/秒顺序调用；32 并发 ~105k 次/秒）；IPC 小消息服务端流 ~940 MiB/s、大消息 ~4.2–4.9 GiB/s；TCP 大消息流式 ~0.77–0.97 GiB/s，小消息批量发送 ~406 MiB/s、逐消息 ~186 MiB/s；空闲端点堆内存 TCP ~13.8 KB / IPC ~232 KB；稳态每调用总堆分配 TCP ~13.2 次 / IPC ~19.1 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）。TCP 单连接顺序吞吐与小消息流式偏差原因见基准报告。
+最新实测摘要（2026-12-17 三轮优化，Apple M5 Max）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序调用；32 并发 ~182k 次/秒）、回环 TCP ~33 µs（~31k 次/秒顺序调用；32 并发 ~99k 次/秒）；流式：TCP 服务端流 32×1 KiB 预编码批量 ~555 MiB/s、`send_batch` ~431 MiB/s、逐消息 ~253 MiB/s，TCP 客户端流 8×4 KiB `send_batch` ~538 MiB/s、预编码批量 ~626 MiB/s、逐消息 ~447 MiB/s，TCP 大消息 ~1.11–2.06 GiB/s；IPC 小消息 ~0.70–1.15 GiB/s、大消息 ~3.2–4.5 GiB/s；空闲端点堆内存 TCP ~13.8 KB / IPC ~232 KB，IPC 活跃 slot ~3.38 MB，空闲 CPU ~0.66%；稳态每调用总堆分配 TCP ~12.2 次 / IPC ~11.0 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）。TCP 单连接顺序吞吐与逐消息小消息流式偏差原因见基准报告。
 
 ---
 

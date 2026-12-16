@@ -78,6 +78,9 @@ pub struct IpcConfig {
     /// connection table; default 48 keeps idle heap under 256 KiB).
     pub max_inbox_publishers: usize,
     pub channel_queue_capacity: usize,
+    /// Maximum concurrently borrowed shared-memory samples per channel
+    /// subscriber (bounds active slot memory; default 8).
+    pub max_borrowed_samples: usize,
     pub channel_idle_timeout: Duration,
     pub sample_payload_limit: usize,
     pub require_ipc: bool,
@@ -91,6 +94,7 @@ impl Default for IpcConfig {
             max_concurrent_channels: 256,
             max_inbox_publishers: 48,
             channel_queue_capacity: 64,
+            max_borrowed_samples: 8,
             channel_idle_timeout: Duration::from_secs(30),
             sample_payload_limit: DEFAULT_MAX_MESSAGE_SIZE,
             require_ipc: false,
@@ -399,6 +403,12 @@ fn check_limits(
         return Err(ConfigError(format!(
             "ipc.max_inbox_publishers {} out of range 1..=256",
             ipc.max_inbox_publishers
+        )));
+    }
+    if ipc.max_borrowed_samples == 0 || ipc.max_borrowed_samples > 4096 {
+        return Err(ConfigError(format!(
+            "ipc.max_borrowed_samples {} out of range 1..=4096",
+            ipc.max_borrowed_samples
         )));
     }
     if ipc.channel_queue_capacity == 0 || ipc.channel_queue_capacity > 4096 {

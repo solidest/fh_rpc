@@ -2,7 +2,7 @@
 //! credit flow control and reset handling (DESIGN 6.2, 6.9).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -57,6 +57,62 @@ impl SmallFrames {
         self.len += 1;
         true
     }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum WireBuf {
+    Stack { buf: [u8; 2048], len: usize },
+    Vec(Vec<u8>),
+}
+
+impl WireBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            WireBuf::Stack { buf, len } => &buf[..*len],
+            WireBuf::Vec(v) => v,
+        }
+    }
+}
+
+fn encode_refs_wire(refs: &[&MuxFrame]) -> Option<WireBuf> {
+    let total = refs.iter().fold(0usize, |acc, f| {
+        acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
+    });
+    if total <= 2048 {
+        let mut buf = [0u8; 2048];
+        let mut off = 0usize;
+        for frame in refs {
+            let n = frame.encode_into_slice(&mut buf[off..]).ok()?;
+            off += n;
+        }
+        Some(WireBuf::Stack { buf, len: off })
+    } else if total <= 128 * 1024 {
+        let mut buf = Vec::with_capacity(total);
+        for frame in refs {
+            frame.encode_into(&mut buf).ok()?;
+        }
+        Some(WireBuf::Vec(buf))
+    } else {
+        None
+    }
+}
+
+fn small_refs(small: &SmallFrames) -> ([&MuxFrame; SMALL_FRAMES], usize) {
+    const EMPTY: MuxFrame = MuxFrame::Ping;
+    let mut refs: [&MuxFrame; SMALL_FRAMES] = [&EMPTY; SMALL_FRAMES];
+    let mut count = 0usize;
+    for frame in small.frames.iter().flatten() {
+        if count < SMALL_FRAMES {
+            refs[count] = frame;
+            count += 1;
+        }
+    }
+    (refs, count)
+}
+
+fn encode_small_wire(small: &SmallFrames) -> Option<WireBuf> {
+    let (refs, count) = small_refs(small);
+    encode_refs_wire(&refs[..count])
 }
 
 enum OutboundFrames {
@@ -285,6 +341,9 @@ struct MuxConn {
     notify: Notify,
     close_notify: Notify,
     pong_notify: Notify,
+    write: Arc<tokio::sync::Mutex<Option<OwnedWriteHalf>>>,
+    write_timeout: Option<Duration>,
+    pending_outbound: Arc<AtomicUsize>,
     write_tx: mpsc::Sender<Outbound>,
     open_lock: tokio::sync::Mutex<()>,
     is_client: bool,
@@ -318,6 +377,15 @@ impl MuxConn {
         }
         self.notify.notify_waiters();
         self.close_notify.notify_waiters();
+        if let Ok(mut guard) = self.write.try_lock() {
+            let _ = guard.take();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let write = Arc::clone(&self.write);
+            handle.spawn(async move {
+                let mut guard = write.lock().await;
+                let _ = guard.take();
+            });
+        }
     }
 
     fn record_completed(st: &mut SharedState, id: u64) {
@@ -331,12 +399,33 @@ impl MuxConn {
         }
     }
 
+    fn mark_outbound(&self) {
+        self.pending_outbound.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn unmark_outbound(&self) {
+        self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    async fn send_outbound(
+        &self,
+        out: Outbound,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<Outbound>> {
+        self.mark_outbound();
+        match self.write_tx.send(out).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.unmark_outbound();
+                Err(e)
+            }
+        }
+    }
+
     async fn enqueue_control(&self, frame: MuxFrame) -> Result<(), RpcError> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        self.write_tx
-            .send(Outbound::single(frame, None))
+        self.send_outbound(Outbound::single(frame, None))
             .await
             .map_err(|_| {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -348,28 +437,297 @@ impl MuxConn {
         if self.is_closed() {
             return;
         }
+        self.mark_outbound();
         match self.write_tx.try_reserve() {
             Ok(permit) => permit.send(Outbound::single(frame, None)),
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
                 // Fall back to a spawned task so no frame is silently lost.
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let tx = self.write_tx.clone();
+                    let pending = Arc::clone(&self.pending_outbound);
                     handle.spawn(async move {
-                        let _ = tx.send(Outbound::single(frame, None)).await;
+                        if tx.send(Outbound::single(frame, None)).await.is_err() {
+                            pending.fetch_sub(1, Ordering::AcqRel);
+                        }
                     });
+                } else {
+                    self.unmark_outbound();
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                self.unmark_outbound();
+            }
         }
     }
 
-    async fn send_frame_ack(&self, frame: MuxFrame) -> Result<(), RpcError> {
+    async fn fast_write_wire(self: &Arc<Self>, wire: WireBuf) -> Result<bool, RpcError> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
+        if self.pending_outbound.load(Ordering::Acquire) != 0 {
+            return Ok(false);
+        }
+        let write_arc = Arc::clone(&self.write);
+        let Ok(mut guard) = write_arc.try_lock_owned() else {
+            return Ok(false);
+        };
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let Some(writer) = guard.as_mut() else {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("mux writer closed"));
+        };
+        let bytes = wire.as_slice();
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        if let Err(e) = writer.writable().await {
+            let _ = guard.take();
+            drop(guard);
+            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message(format!("mux write failed: {e}"));
+            self.close_with(err.clone());
+            return Err(err);
+        }
+        match writer.try_write(bytes) {
+            Ok(n) if n == bytes.len() => Ok(true),
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                let remaining = bytes[n..].to_vec();
+                let conn = Arc::clone(self);
+                let timeout = self.write_timeout;
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = {
+                        let Some(w) = guard.as_mut() else {
+                            let _ = tx.send(Err(RpcError::new(
+                                StatusCode::Unavailable,
+                                Origin::Transport,
+                            )
+                            .with_message("mux writer closed")));
+                            return;
+                        };
+                        let fut = w.write_all(&remaining);
+                        let write_res = match timeout {
+                            Some(t) => match tokio::time::timeout(t, fut).await {
+                                Ok(r) => r.map_err(|e| e.to_string()),
+                                Err(_) => Err("write timeout".to_string()),
+                            },
+                            None => fut.await.map_err(|e| e.to_string()),
+                        };
+                        match write_res {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = guard.take();
+                                Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message(format!("mux write failed: {e}")))
+                            }
+                        }
+                    };
+                    drop(guard);
+                    let failed = res.as_ref().err().cloned();
+                    let _ = tx.send(res);
+                    if let Some(err) = failed {
+                        conn.close_with(err);
+                    }
+                });
+                match rx.await {
+                    Ok(res) => res.map(|_| true),
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => {
+                let _ = guard.take();
+                drop(guard);
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message(format!("mux write failed: {e}"));
+                self.close_with(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn fast_write_small_scatter(
+        self: &Arc<Self>,
+        small: &SmallFrames,
+    ) -> Result<bool, RpcError> {
+        use std::io::IoSlice;
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        if self.pending_outbound.load(Ordering::Acquire) != 0 {
+            return Ok(false);
+        }
+        const EMPTY: MuxFrame = MuxFrame::Ping;
+        let mut refs: [&MuxFrame; SMALL_FRAMES] = [&EMPTY; SMALL_FRAMES];
+        let mut count = 0usize;
+        for frame in small.frames.iter().flatten() {
+            if count < SMALL_FRAMES {
+                refs[count] = frame;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(true);
+        }
+        let mut headers = [[0u8; MUX_FRAME_HEADER_LEN]; SMALL_FRAMES];
+        let mut inline = [[0u8; 8]; SMALL_FRAMES];
+        let mut inline_len = [0usize; SMALL_FRAMES];
+        let mut total = 0usize;
+        for i in 0..count {
+            let frame = refs[i];
+            let plen = frame.payload_len();
+            if plen > MAX_MUX_FRAME_PAYLOAD {
+                return Ok(false);
+            }
+            headers[i] = MuxFrameHeader {
+                ty: frame.ty(),
+                flags: 0,
+                stream_id: frame.stream_id(),
+                payload_len: plen as u32,
+            }
+            .encode();
+            match frame {
+                MuxFrame::StreamOpen { kind, .. } => {
+                    inline[i][0] = *kind as u8;
+                    inline_len[i] = 1;
+                }
+                MuxFrame::StreamReset { error_code, .. }
+                | MuxFrame::StopSending { error_code, .. } => {
+                    inline[i][..4].copy_from_slice(&error_code.to_le_bytes());
+                    inline_len[i] = 4;
+                }
+                MuxFrame::WindowUpdate { increment, .. } => {
+                    inline[i][..4].copy_from_slice(&increment.to_le_bytes());
+                    inline_len[i] = 4;
+                }
+                MuxFrame::GoAway {
+                    last_accepted_stream_id,
+                } => {
+                    inline[i].copy_from_slice(&last_accepted_stream_id.to_le_bytes());
+                    inline_len[i] = 8;
+                }
+                MuxFrame::StreamData { .. }
+                | MuxFrame::StreamFin { .. }
+                | MuxFrame::Ping
+                | MuxFrame::Pong => {}
+            }
+            total = total.saturating_add(MUX_FRAME_HEADER_LEN + plen);
+        }
+        let write_arc = Arc::clone(&self.write);
+        let Ok(mut guard) = write_arc.try_lock_owned() else {
+            return Ok(false);
+        };
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let Some(writer) = guard.as_mut() else {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("mux writer closed"));
+        };
+        if let Err(e) = writer.writable().await {
+            let _ = guard.take();
+            drop(guard);
+            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message(format!("mux write failed: {e}"));
+            self.close_with(err.clone());
+            return Err(err);
+        }
+        let mut iov = [IoSlice::new(&[]); SMALL_FRAMES * 2];
+        let mut n_iov = 0usize;
+        for i in 0..count {
+            iov[n_iov] = IoSlice::new(&headers[i]);
+            n_iov += 1;
+            let payload: &[u8] = match refs[i] {
+                MuxFrame::StreamData { data, .. } => data.as_ref(),
+                _ => &inline[i][..inline_len[i]],
+            };
+            if !payload.is_empty() {
+                iov[n_iov] = IoSlice::new(payload);
+                n_iov += 1;
+            }
+        }
+        match writer.try_write_vectored(&iov[..n_iov]) {
+            Ok(n) if n == total => Ok(true),
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                let Some(wire) = encode_refs_wire(&refs[..count]) else {
+                    return Ok(false);
+                };
+                let wire_bytes = wire.as_slice();
+                if n >= wire_bytes.len() {
+                    return Ok(true);
+                }
+                let remaining = wire_bytes[n..].to_vec();
+                let conn = Arc::clone(self);
+                let timeout = self.write_timeout;
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = {
+                        let Some(w) = guard.as_mut() else {
+                            let _ = tx.send(Err(RpcError::new(
+                                StatusCode::Unavailable,
+                                Origin::Transport,
+                            )
+                            .with_message("mux writer closed")));
+                            return;
+                        };
+                        let fut = w.write_all(&remaining);
+                        let write_res = match timeout {
+                            Some(t) => match tokio::time::timeout(t, fut).await {
+                                Ok(r) => r.map_err(|e| e.to_string()),
+                                Err(_) => Err("write timeout".to_string()),
+                            },
+                            None => fut.await.map_err(|e| e.to_string()),
+                        };
+                        match write_res {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = guard.take();
+                                Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message(format!("mux write failed: {e}")))
+                            }
+                        }
+                    };
+                    drop(guard);
+                    let failed = res.as_ref().err().cloned();
+                    let _ = tx.send(res);
+                    if let Some(err) = failed {
+                        conn.close_with(err);
+                    }
+                });
+                match rx.await {
+                    Ok(res) => res.map(|_| true),
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => {
+                let _ = guard.take();
+                drop(guard);
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message(format!("mux write failed: {e}"));
+                self.close_with(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn send_frame_ack(self: &Arc<Self>, frame: MuxFrame) -> Result<(), RpcError> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        if let Some(wire) = encode_refs_wire(&[&frame]) {
+            if self.fast_write_wire(wire).await? {
+                return Ok(());
+            }
+        }
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(Outbound::single(frame, Some(tx)))
+        self.send_outbound(Outbound::single(frame, Some(tx)))
             .await
             .map_err(|_| {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -390,8 +748,7 @@ impl MuxConn {
             return Err(err);
         }
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(Outbound::batch(frames, Some(tx)))
+        self.send_outbound(Outbound::batch(frames, Some(tx)))
             .await
             .map_err(|_| {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -408,8 +765,7 @@ impl MuxConn {
             return Err(err);
         }
         let (tx, rx) = oneshot::channel();
-        self.write_tx
-            .send(Outbound::small(frames, Some(tx)))
+        self.send_outbound(Outbound::small(frames, Some(tx)))
             .await
             .map_err(|_| {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -418,7 +774,22 @@ impl MuxConn {
         Ok(rx)
     }
 
-    async fn send_small_ack(&self, frames: SmallFrames) -> Result<(), RpcError> {
+    async fn send_small_ack(self: &Arc<Self>, frames: SmallFrames) -> Result<(), RpcError> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let total = frames.frames.iter().flatten().fold(0usize, |acc, f| {
+            acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
+        });
+        if total <= 2048 {
+            if let Some(wire) = encode_small_wire(&frames) {
+                if self.fast_write_wire(wire).await? {
+                    return Ok(());
+                }
+            }
+        } else if self.fast_write_small_scatter(&frames).await? {
+            return Ok(());
+        }
         let rx = self.enqueue_small_ack(frames).await?;
         match rx.await {
             Ok(res) => res,
@@ -427,9 +798,15 @@ impl MuxConn {
         }
     }
 
-    async fn send_frames_ack(&self, frames: Vec<MuxFrame>) -> Result<(), RpcError> {
+    async fn send_frames_ack(self: &Arc<Self>, frames: Vec<MuxFrame>) -> Result<(), RpcError> {
         if let Some(err) = self.closed_error() {
             return Err(err);
+        }
+        let refs: Vec<&MuxFrame> = frames.iter().collect();
+        if let Some(wire) = encode_refs_wire(&refs) {
+            if self.fast_write_wire(wire).await? {
+                return Ok(());
+            }
         }
         let rx = self.enqueue_frames_ack(frames).await?;
         match rx.await {
@@ -482,6 +859,7 @@ impl MuxConn {
 
 /// Result of attempting to open a stream with an initial batched frame write.
 pub(crate) enum OpenBatch<const N: usize> {
+    Ready(Arc<MuxStream>),
     Pending(Arc<MuxStream>, oneshot::Receiver<Result<(), RpcError>>),
     Fallback([Bytes; N]),
 }
@@ -631,6 +1009,7 @@ impl MuxConnection {
         keepalive: bool,
     ) -> MuxConnection {
         let (read_half, write_half) = stream.into_split();
+        let write = Arc::new(tokio::sync::Mutex::new(Some(write_half)));
         let (write_tx, write_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let initial_next = if is_client { 2 } else { 3 };
         let inner = Arc::new(MuxConn {
@@ -657,6 +1036,9 @@ impl MuxConnection {
             notify: Notify::new(),
             close_notify: Notify::new(),
             pong_notify: Notify::new(),
+            write: Arc::clone(&write),
+            write_timeout: local.write_timeout,
+            pending_outbound: Arc::new(AtomicUsize::new(0)),
             write_tx,
             open_lock: tokio::sync::Mutex::new(()),
             is_client,
@@ -668,7 +1050,7 @@ impl MuxConnection {
         });
         let writer_conn = Arc::clone(&inner);
         tokio::spawn(async move {
-            writer_task(write_half, write_rx, writer_conn, write_timeout).await;
+            writer_task(write, write_rx, writer_conn, write_timeout).await;
         });
         if keepalive {
             if let Some(interval) = local.keepalive_interval {
@@ -912,6 +1294,13 @@ impl MuxConnection {
             if finish {
                 let _ = small.push(MuxFrame::StreamFin { stream_id: id });
             }
+            if self.inner.pending_outbound.load(Ordering::Acquire) == 0 {
+                if let Some(wire) = encode_small_wire(&small) {
+                    if self.inner.fast_write_wire(wire).await? {
+                        return Ok(OpenBatch::Ready(stream));
+                    }
+                }
+            }
             return match self.inner.enqueue_small_ack(small).await {
                 Ok(rx) => Ok(OpenBatch::Pending(stream, rx)),
                 Err(err) => {
@@ -947,6 +1336,14 @@ impl MuxConnection {
         }
         if finish {
             frames.push(MuxFrame::StreamFin { stream_id: id });
+        }
+        if self.inner.pending_outbound.load(Ordering::Acquire) == 0 {
+            let refs: Vec<&MuxFrame> = frames.iter().collect();
+            if let Some(wire) = encode_refs_wire(&refs) {
+                if self.inner.fast_write_wire(wire).await? {
+                    return Ok(OpenBatch::Ready(stream));
+                }
+            }
         }
         match self.inner.enqueue_frames_ack(frames).await {
             Ok(rx) => Ok(OpenBatch::Pending(stream, rx)),
@@ -2669,7 +3066,7 @@ async fn write_frames_scatter(
 }
 
 async fn writer_task(
-    mut write: OwnedWriteHalf,
+    write: Arc<tokio::sync::Mutex<Option<OwnedWriteHalf>>>,
     mut rx: mpsc::Receiver<Outbound>,
     conn: Arc<MuxConn>,
     write_timeout: Option<Duration>,
@@ -2689,15 +3086,34 @@ async fn writer_task(
                 None => break,
             },
         };
+        let mut guard = write.lock().await;
+        if let Some(err) = conn.closed_error() {
+            conn.unmark_outbound();
+            if let Some(ack) = out.ack {
+                let _ = ack.send(Err(err));
+            }
+            break;
+        }
+        let Some(writer) = guard.as_mut() else {
+            conn.unmark_outbound();
+            if let Some(ack) = out.ack {
+                let _ = ack.send(Err(RpcError::new(
+                    StatusCode::Unavailable,
+                    Origin::Transport,
+                )
+                .with_message("mux writer closed")));
+            }
+            break;
+        };
         let write_fut = async {
             match &out.frames {
-                OutboundFrames::Single(frame) => write_frame_scatter(&mut write, frame)
+                OutboundFrames::Single(frame) => write_frame_scatter(writer, frame)
                     .await
                     .map_err(|e| e.to_string()),
-                OutboundFrames::Small(small) => write_small_frames_scatter(&mut write, small)
+                OutboundFrames::Small(small) => write_small_frames_scatter(writer, small)
                     .await
                     .map_err(|e| e.to_string()),
-                OutboundFrames::Batch(frames) => write_frames_scatter(&mut write, frames)
+                OutboundFrames::Batch(frames) => write_frames_scatter(writer, frames)
                     .await
                     .map_err(|e| e.to_string()),
             }
@@ -2709,18 +3125,20 @@ async fn writer_task(
             },
             None => write_fut.await,
         };
-        let res: Result<(), RpcError> = match write_res {
-            Ok(()) => Ok(()),
-            Err(e) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("mux write failed: {e}"))),
-        };
-        match res {
+        match write_res {
             Ok(()) => {
+                drop(guard);
+                conn.unmark_outbound();
                 if let Some(ack) = out.ack {
                     let _ = ack.send(Ok(()));
                 }
             }
-            Err(err) => {
+            Err(e) => {
+                let _ = guard.take();
+                drop(guard);
+                conn.unmark_outbound();
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message(format!("mux write failed: {e}"));
                 if let Some(ack) = out.ack {
                     let _ = ack.send(Err(err.clone()));
                 }

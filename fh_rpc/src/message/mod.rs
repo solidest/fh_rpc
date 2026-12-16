@@ -183,6 +183,70 @@ pub fn encode_stream_frames_batch<M: Encode>(
     Ok((out, count))
 }
 
+/// Encode a message as a complete MESSAGE stream frame (6-byte header plus
+/// FhBin payload), returning owned `Bytes` for use with `send_encoded_batch`.
+#[doc(hidden)]
+pub fn encode_message_frame<M: Encode + ?Sized>(
+    msg: &M,
+    max_message_size: usize,
+) -> Result<Bytes, crate::error::RpcError> {
+    let payload = encode_message(msg, max_message_size)?;
+    let frame = crate::proto::Frame::message(Bytes::from(payload));
+    let bytes = frame.encode().map_err(|e| {
+        crate::error::RpcError::local_message(
+            crate::error::StatusCode::Internal,
+            format!("encode error: {e}"),
+        )
+    })?;
+    Ok(Bytes::from(bytes))
+}
+
+/// Validate a pre-encoded MESSAGE stream frame before sending it through a
+/// transport channel or TCP batch.
+pub(crate) fn validate_encoded_message_frame(
+    frame: &[u8],
+    max_message_size: usize,
+) -> Result<(), crate::error::RpcError> {
+    let header = crate::proto::FrameHeader::decode(frame).map_err(|e| {
+        crate::error::RpcError::local_message(
+            crate::error::StatusCode::InvalidArgument,
+            format!("invalid encoded stream frame header: {e}"),
+        )
+    })?;
+    if header.ty != crate::proto::FrameType::Message.as_u8() || header.flags != 0 {
+        return Err(crate::error::RpcError::local_message(
+            crate::error::StatusCode::InvalidArgument,
+            "encoded stream frame is not a MESSAGE frame",
+        ));
+    }
+    let len = header.len as usize;
+    if len > max_message_size {
+        return Err(crate::error::RpcError::new(
+            crate::error::StatusCode::ResourceExhausted,
+            crate::error::Origin::Local,
+        )
+        .with_message(format!(
+            "encoded message size {} exceeds max_message_size {}",
+            len, max_message_size
+        )));
+    }
+    let total = crate::proto::STREAM_FRAME_HEADER_LEN
+        .checked_add(len)
+        .ok_or_else(|| {
+            crate::error::RpcError::local_message(
+                crate::error::StatusCode::Internal,
+                "encode error: overflow",
+            )
+        })?;
+    if total != frame.len() {
+        return Err(crate::error::RpcError::local_message(
+            crate::error::StatusCode::InvalidArgument,
+            "encoded stream frame length mismatch or trailing data",
+        ));
+    }
+    Ok(())
+}
+
 /// Decode owned payload into a client-facing message type.
 #[doc(hidden)]
 pub fn decode_owned_message<T: DecodeOwned>(

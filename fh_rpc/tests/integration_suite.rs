@@ -23,6 +23,8 @@ pub trait TestService {
     async fn slow(&self, req: i64) -> Result<i64, RpcError>;
     async fn stream_n(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
     async fn stream_n_batch(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
+    async fn stream_n_encoded(&self, req: String, tx: ResponseSink<String>)
+        -> Result<(), RpcError>;
     async fn upload(&self, req: RequestStream<String>) -> Result<String, RpcError>;
     async fn bidi(
         &self,
@@ -138,6 +140,26 @@ impl TestService for TestSvc {
             msgs.push(msg);
         }
         tx.send_batch(msgs).await
+    }
+
+    async fn stream_n_encoded(
+        &self,
+        req: String,
+        tx: ResponseSink<String>,
+    ) -> Result<(), RpcError> {
+        let mut parts = req.split(',');
+        let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let size: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let mut frames = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut msg = format!("{i}:");
+            while msg.len() < size {
+                msg.push('q');
+            }
+            frames.push(tx.encode_frame(msg)?);
+        }
+        self.c.stream_sent.fetch_add(count, Ordering::SeqCst);
+        tx.send_encoded_batch(frames.as_slice()).await
     }
 
     async fn upload(&self, mut req: RequestStream<String>) -> Result<String, RpcError> {
@@ -1243,6 +1265,31 @@ async fn batch_streaming_api_roundtrip() {
         let batch: Vec<String> = (0..6).map(|i| format!("b{i}")).collect();
         let expected: String = batch.concat();
         call.send_batch(batch).await.unwrap();
+        let total = call.finish().await.unwrap();
+        assert_eq!(total, expected);
+
+        let mut stream = env
+            .stub
+            .stream_n_encoded("12,48".to_string())
+            .await
+            .unwrap();
+        let mut encoded_got = Vec::new();
+        while let Some(m) = stream.message().await {
+            encoded_got.push(m.unwrap());
+        }
+        assert_eq!(encoded_got.len(), 12);
+        for (i, m) in encoded_got.iter().enumerate() {
+            assert!(m.starts_with(&format!("{i}:")));
+        }
+
+        let mut call = env.stub.upload().await.unwrap();
+        let pre: Vec<String> = (0..5).map(|i| format!("e{i}")).collect();
+        let mut frames = Vec::new();
+        for msg in &pre {
+            frames.push(call.encode_frame(msg.clone()).unwrap());
+        }
+        let expected: String = pre.concat();
+        call.send_encoded_batch(frames.as_slice()).await.unwrap();
         let total = call.finish().await.unwrap();
         assert_eq!(total, expected);
         env.shutdown().await;

@@ -125,7 +125,7 @@ pub(crate) struct CallShared {
     pub call_id: u64,
     pub transport: TransportKind,
     pub deadline: Option<tokio::time::Instant>,
-    pub cancel_token: CancelToken,
+    pub cancel_token: Option<CancelToken>,
     pub max_message_size: usize,
     pub max_status_detail_size: usize,
     pub backend: CallBackend,
@@ -138,6 +138,32 @@ pub(crate) struct CallShared {
     pub event_level: EventLevel,
     pub terminal: std::sync::OnceLock<(StatusCode, u32, Option<String>)>,
     pub unary_response_buf: std::sync::OnceLock<Bytes>,
+}
+
+impl CallShared {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        if let Some(token) = &self.cancel_token {
+            return token.is_cancelled();
+        }
+        #[cfg(feature = "ipc")]
+        if let CallBackend::Ipc(b) = &self.backend {
+            return b.is_peer_cancelled();
+        }
+        false
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        if let Some(token) = &self.cancel_token {
+            token.cancelled().await;
+            return;
+        }
+        #[cfg(feature = "ipc")]
+        if let CallBackend::Ipc(b) = &self.backend {
+            b.wait_peer_cancelled().await;
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
 }
 
 fn encode_status_payload_fallback(status: &mut Status, max_detail: usize) -> Vec<u8> {
@@ -227,14 +253,13 @@ impl ServerCall {
         event_level: EventLevel,
     ) -> Self {
         let max_status_detail_size = limits.max_status_detail_size;
-        let _ = &cancel_token;
         let inner = Arc::new(CallShared {
             mode,
             route,
             call_id,
             transport,
             deadline,
-            cancel_token,
+            cancel_token: Some(cancel_token),
             max_message_size: limits.max_message_size,
             max_status_detail_size,
             backend: CallBackend::Tcp(TcpServerBackend {
@@ -266,7 +291,6 @@ impl ServerCall {
         route: RouteString,
         call_id: u64,
         deadline: Option<tokio::time::Instant>,
-        cancel_token: CancelToken,
         limits: FrameLimits,
         backend: crate::transport::ipc::IpcServerBackend,
         span: tracing::Span,
@@ -279,7 +303,7 @@ impl ServerCall {
             call_id,
             transport: TransportKind::Ipc,
             deadline,
-            cancel_token,
+            cancel_token: None,
             max_message_size: limits.max_message_size,
             max_status_detail_size,
             backend: CallBackend::Ipc(backend),
@@ -321,11 +345,11 @@ impl ServerCall {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancel_token.is_cancelled()
+        self.inner.is_cancelled()
     }
 
     pub async fn cancelled(&self) {
-        self.inner.cancel_token.cancelled().await
+        self.inner.cancelled().await
     }
 
     pub(crate) fn span(&self) -> &tracing::Span {
@@ -432,7 +456,7 @@ impl ServerCall {
 
     pub(crate) async fn send_encoded(&self, payload: Bytes) -> Result<(), RpcError> {
         self.check_deadline()?;
-        if self.inner.cancel_token.is_cancelled() {
+        if self.inner.is_cancelled() {
             return Err(RpcError::cancelled());
         }
         if payload.len() > self.inner.max_message_size {
@@ -481,7 +505,7 @@ impl ServerCall {
         msgs: impl IntoIterator<Item = M>,
     ) -> Result<(), RpcError> {
         self.check_deadline()?;
-        if self.inner.cancel_token.is_cancelled() {
+        if self.inner.is_cancelled() {
             return Err(RpcError::cancelled());
         }
         if self.inner.mode == CallMode::Unary {
@@ -521,6 +545,85 @@ impl ServerCall {
                         crate::message::encode_message(&msg, self.inner.max_message_size)?;
                     b.send_stream_frame(&self.inner, Bytes::from(payload))
                         .await?;
+                    count += 1;
+                }
+                self.inner.messages_sent.fetch_add(count, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    /// Send a batch of pre-encoded MESSAGE stream frames (see
+    /// `ResponseSink::send_encoded_batch`).
+    pub(crate) async fn send_encoded_stream_frames<I, F>(&self, frames: I) -> Result<(), RpcError>
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.check_deadline()?;
+        if self.inner.is_cancelled() {
+            return Err(RpcError::cancelled());
+        }
+        if self.inner.mode == CallMode::Unary {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "send_encoded_batch is not supported for unary responses",
+            ));
+        }
+        match &self.inner.backend {
+            CallBackend::Tcp(b) => {
+                let frames: Vec<F> = frames.into_iter().collect();
+                let mut total = 0usize;
+                for frame in &frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(
+                        frame,
+                        self.inner.max_message_size,
+                    )?;
+                    total = total.checked_add(frame.len()).ok_or_else(|| {
+                        RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                            .with_message("encoded batch too large")
+                    })?;
+                }
+                if frames.is_empty() {
+                    return Ok(());
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(total).map_err(|_| {
+                    RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                        .with_message("encoded batch allocation failed")
+                })?;
+                for frame in &frames {
+                    out.extend_from_slice(frame.as_ref());
+                }
+                let count = frames.len();
+                let len = out.len();
+                let _guard = b.send_lock.lock().await;
+                b.response
+                    .send_bytes_batched(Bytes::from(out), false)
+                    .await?;
+                self.inner
+                    .messages_sent
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                for _ in 0..count {
+                    trace::emit_response_decoded(
+                        &self.inner.span,
+                        self.inner.event_level,
+                        len / count,
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(feature = "ipc")]
+            CallBackend::Ipc(b) => {
+                let mut count = 0u64;
+                for frame in frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(
+                        frame,
+                        self.inner.max_message_size,
+                    )?;
+                    b.send_preencoded_frame(&self.inner, frame).await?;
                     count += 1;
                 }
                 self.inner.messages_sent.fetch_add(count, Ordering::Relaxed);
