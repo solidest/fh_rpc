@@ -550,32 +550,25 @@ impl MuxConn {
         }
     }
 
-    async fn fast_write_small_scatter(
-        self: &Arc<Self>,
-        small: &SmallFrames,
-    ) -> Result<bool, RpcError> {
+    async fn fast_write_frame_refs(self: &Arc<Self>, refs: &[&MuxFrame]) -> Result<bool, RpcError> {
         use std::io::IoSlice;
+        const MAX_SCATTER_FRAMES: usize = 16;
+        if refs.is_empty() {
+            return Ok(true);
+        }
+        if refs.len() > MAX_SCATTER_FRAMES {
+            return Ok(false);
+        }
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
         if self.pending_outbound.load(Ordering::Acquire) != 0 {
             return Ok(false);
         }
-        const EMPTY: MuxFrame = MuxFrame::Ping;
-        let mut refs: [&MuxFrame; SMALL_FRAMES] = [&EMPTY; SMALL_FRAMES];
-        let mut count = 0usize;
-        for frame in small.frames.iter().flatten() {
-            if count < SMALL_FRAMES {
-                refs[count] = frame;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            return Ok(true);
-        }
-        let mut headers = [[0u8; MUX_FRAME_HEADER_LEN]; SMALL_FRAMES];
-        let mut inline = [[0u8; 8]; SMALL_FRAMES];
-        let mut inline_len = [0usize; SMALL_FRAMES];
+        let count = refs.len();
+        let mut headers = [[0u8; MUX_FRAME_HEADER_LEN]; MAX_SCATTER_FRAMES];
+        let mut inline = [[0u8; 8]; MAX_SCATTER_FRAMES];
+        let mut inline_len = [0usize; MAX_SCATTER_FRAMES];
         let mut total = 0usize;
         for i in 0..count {
             let frame = refs[i];
@@ -636,7 +629,7 @@ impl MuxConn {
             self.close_with(err.clone());
             return Err(err);
         }
-        let mut iov = [IoSlice::new(&[]); SMALL_FRAMES * 2];
+        let mut iov = [IoSlice::new(&[]); MAX_SCATTER_FRAMES * 2];
         let mut n_iov = 0usize;
         for i in 0..count {
             iov[n_iov] = IoSlice::new(&headers[i]);
@@ -654,7 +647,7 @@ impl MuxConn {
             Ok(n) if n == total => Ok(true),
             Ok(0) => Ok(false),
             Ok(n) => {
-                let Some(wire) = encode_refs_wire(&refs[..count]) else {
+                let Some(wire) = encode_refs_wire(refs) else {
                     return Ok(false);
                 };
                 let wire_bytes = wire.as_slice();
@@ -715,6 +708,14 @@ impl MuxConn {
                 Err(err)
             }
         }
+    }
+
+    async fn fast_write_small_scatter(
+        self: &Arc<Self>,
+        small: &SmallFrames,
+    ) -> Result<bool, RpcError> {
+        let (refs, count) = small_refs(small);
+        self.fast_write_frame_refs(&refs[..count]).await
     }
 
     async fn send_frame_ack(self: &Arc<Self>, frame: MuxFrame) -> Result<(), RpcError> {
@@ -802,8 +803,15 @@ impl MuxConn {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
+        let total = frames.iter().fold(0usize, |acc, f| {
+            acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
+        });
         let refs: Vec<&MuxFrame> = frames.iter().collect();
-        if let Some(wire) = encode_refs_wire(&refs) {
+        if total > 2048 && refs.len() <= 16 {
+            if self.fast_write_frame_refs(&refs).await? {
+                return Ok(());
+            }
+        } else if let Some(wire) = encode_refs_wire(&refs) {
             if self.fast_write_wire(wire).await? {
                 return Ok(());
             }
@@ -1338,8 +1346,15 @@ impl MuxConnection {
             frames.push(MuxFrame::StreamFin { stream_id: id });
         }
         if self.inner.pending_outbound.load(Ordering::Acquire) == 0 {
+            let total = frames.iter().fold(0usize, |acc, f| {
+                acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
+            });
             let refs: Vec<&MuxFrame> = frames.iter().collect();
-            if let Some(wire) = encode_refs_wire(&refs) {
+            if total > 2048 && refs.len() <= 16 {
+                if self.inner.fast_write_frame_refs(&refs).await? {
+                    return Ok(OpenBatch::Ready(stream));
+                }
+            } else if let Some(wire) = encode_refs_wire(&refs) {
                 if self.inner.fast_write_wire(wire).await? {
                     return Ok(OpenBatch::Ready(stream));
                 }
@@ -1774,6 +1789,146 @@ impl MuxStream {
     /// frames using as few MuxFrame chunks as allowed by
     /// `max_mux_frame_payload`, awaiting credit and write completion once for
     /// the whole batch when it fits the current windows.
+    /// Send one or more byte segments as a contiguous logical stream payload
+    /// (optionally followed by FIN) in a single write transaction when window
+    /// credit allows. Segments are split into `STREAM_DATA` chunks without
+    /// copying their bytes; small frame counts are written with scatter-gather.
+    pub(crate) async fn send_bytes_parts(
+        &self,
+        parts: &[Bytes],
+        finish: bool,
+    ) -> Result<(), RpcError> {
+        let total = parts
+            .iter()
+            .fold(0usize, |acc, part| acc.saturating_add(part.len()));
+        if total == 0 {
+            return if finish { self.finish().await } else { Ok(()) };
+        }
+        let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
+        let mut chunk_count = 0usize;
+        for part in parts {
+            if !part.is_empty() {
+                chunk_count = chunk_count.saturating_add(part.len().div_ceil(chunk_limit));
+            }
+        }
+        let fits = {
+            let mut st = lock(&self.conn.inner.state);
+            if let Some(err) = st.closed.clone() {
+                return Err(err);
+            }
+            let conn_credit = st.conn_send_credit;
+            let Some(stream) = st.streams.get(&self.id) else {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("stream no longer exists"));
+            };
+            if let Some(code) = stream.reset.or(stream.stop_sending) {
+                return Err(RpcError::from_reset_code(code));
+            }
+            if stream.local_fin {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Local)
+                    .with_message("send after FIN on logical stream"));
+            }
+            let stream_credit = stream.send_credit_stream;
+            if total <= stream_credit.min(conn_credit) as usize {
+                if let Some(stream) = st.streams.get_mut(&self.id) {
+                    stream.send_credit_stream -= total as u32;
+                    if finish {
+                        stream.local_fin = true;
+                    }
+                }
+                st.conn_send_credit -= total as u32;
+                true
+            } else {
+                false
+            }
+        };
+        if !fits {
+            let data = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(total).map_err(|_| {
+                    RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                        .with_message("stream payload allocation failed")
+                })?;
+                for part in parts {
+                    buf.extend_from_slice(part);
+                }
+                Bytes::from(buf)
+            };
+            self.send_bytes(data).await?;
+            if finish {
+                self.finish().await?;
+            }
+            return Ok(());
+        }
+        if chunk_count.saturating_add(usize::from(finish)) <= SMALL_FRAMES {
+            let mut small = SmallFrames::new();
+            for part in parts {
+                if part.is_empty() {
+                    continue;
+                }
+                if part.len() <= chunk_limit {
+                    let _ = small.push(MuxFrame::StreamData {
+                        stream_id: self.id,
+                        data: part.clone(),
+                    });
+                    continue;
+                }
+                let mut rest = part.clone();
+                while !rest.is_empty() {
+                    let n = rest.len().min(chunk_limit);
+                    let chunk = if n == rest.len() {
+                        rest.split_off(0)
+                    } else {
+                        rest.split_to(n)
+                    };
+                    let _ = small.push(MuxFrame::StreamData {
+                        stream_id: self.id,
+                        data: chunk,
+                    });
+                }
+            }
+            if finish {
+                let _ = small.push(MuxFrame::StreamFin { stream_id: self.id });
+            }
+            if small.len == 0 {
+                return Ok(());
+            }
+            return self.conn.inner.send_small_ack(small).await;
+        }
+        let mut frames = Vec::with_capacity(chunk_count.saturating_add(usize::from(finish)));
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            if part.len() <= chunk_limit {
+                frames.push(MuxFrame::StreamData {
+                    stream_id: self.id,
+                    data: part.clone(),
+                });
+                continue;
+            }
+            let mut rest = part.clone();
+            while !rest.is_empty() {
+                let n = rest.len().min(chunk_limit);
+                let chunk = if n == rest.len() {
+                    rest.split_off(0)
+                } else {
+                    rest.split_to(n)
+                };
+                frames.push(MuxFrame::StreamData {
+                    stream_id: self.id,
+                    data: chunk,
+                });
+            }
+        }
+        if finish {
+            frames.push(MuxFrame::StreamFin { stream_id: self.id });
+        }
+        self.conn.inner.send_frames_ack(frames).await
+    }
+
     pub(crate) async fn send_bytes_batched(
         &self,
         data: Bytes,

@@ -767,13 +767,25 @@ impl TcpRequestWriter {
 
     async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
         self.state.check_interrupt()?;
-        let frame = message_frame(payload)?;
-        let send = self.stream.send_bytes(frame);
-        tokio::pin!(send);
-        let res = tokio::select! {
-            biased;
-            r = &mut send => r,
-            err = self.state.wait_interrupt() => Err(err),
+        let res = if payload.len() > 2048 {
+            let header = crate::message::encode_message_header(payload.len())?;
+            let parts = [header, payload];
+            let send = self.stream.send_bytes_parts(&parts, false);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                r = &mut send => r,
+                err = self.state.wait_interrupt() => Err(err),
+            }
+        } else {
+            let frame = message_frame(payload)?;
+            let send = self.stream.send_bytes(frame);
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                r = &mut send => r,
+                err = self.state.wait_interrupt() => Err(err),
+            }
         };
         match res {
             Ok(()) => {

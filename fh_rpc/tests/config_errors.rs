@@ -3,6 +3,8 @@ use fh_rpc::{Client, ClientConfig, ConfigError, Server, ServerConfig, TransportM
 
 #[tokio::test]
 async fn invalid_server_and_client_configs_error() {
+    assert_eq!(ServerConfig::default().ipc.max_borrowed_samples, 16);
+    assert_eq!(ClientConfig::default().ipc.max_borrowed_samples, 16);
     let mut scfg = ServerConfig::default();
     scfg.mux.stream_recv_window = 10;
     let err = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)

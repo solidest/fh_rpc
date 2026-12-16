@@ -1386,6 +1386,86 @@ async fn ipc_request_credit_backpressure_no_loss() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encoded_batch_validation_and_reuse() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let valid = {
+            let mut call = env.stub.upload().await.unwrap();
+            let frame = call.encode_frame("ok".to_string()).unwrap();
+            call.send_encoded_batch([frame.clone(), frame.clone()])
+                .await
+                .unwrap();
+            assert_eq!(call.finish().await.unwrap(), "okok");
+            frame
+        };
+        let max = ClientConfig::default().max_message_size;
+        let mut bad_ty = valid.to_vec();
+        bad_ty[0] = 0xFF;
+        let mut bad_flags = valid.to_vec();
+        bad_flags[1] = 1;
+        let mut trailing = valid.to_vec();
+        trailing.push(0);
+        let oversized = fh_rpc::proto::FrameHeader {
+            ty: fh_rpc::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len: (max + 1) as u32,
+        }
+        .encode()
+        .to_vec();
+        let cases = [
+            (bad_ty, StatusCode::InvalidArgument),
+            (bad_flags, StatusCode::InvalidArgument),
+            (trailing, StatusCode::InvalidArgument),
+            (oversized, StatusCode::ResourceExhausted),
+        ];
+        for (bytes, expected) in cases {
+            let mut call = env.stub.upload().await.unwrap();
+            let err = call.send_encoded_batch([bytes]).await.unwrap_err();
+            assert_eq!(err.code(), expected);
+            drop(call);
+        }
+        // Failed batches must not poison subsequent calls on the same client.
+        let mut call = env.stub.upload().await.unwrap();
+        call.send("next".to_string()).await.unwrap();
+        assert_eq!(call.finish().await.unwrap(), "next");
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_streaming_frames_roundtrip() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let mut stream = env.stub.stream_n("4,70000".to_string()).await.unwrap();
+        let mut total = 0usize;
+        let mut count = 0usize;
+        while let Some(m) = stream.message().await {
+            total += m.unwrap().len();
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        assert_eq!(total, 4 * 70_000);
+
+        let big = "x".repeat(70_000);
+        let mut call = env.stub.upload().await.unwrap();
+        call.send(big.clone()).await.unwrap();
+        assert_eq!(call.finish().await.unwrap(), big);
+
+        let mut call = env.stub.upload().await.unwrap();
+        let frames = vec![
+            call.encode_frame("a".repeat(40_000)).unwrap(),
+            call.encode_frame("b".repeat(40_000)).unwrap(),
+        ];
+        call.send_encoded_batch(frames).await.unwrap();
+        let total = call.finish().await.unwrap();
+        assert_eq!(total.len(), 80_000);
+        assert!(total.starts_with('a'));
+        assert!(total.ends_with('b'));
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_returns_unimplemented() {
     for tr in Tr::modes() {
         let env = Env::start(tr, |_, _| {}).await;

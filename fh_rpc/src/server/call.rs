@@ -472,23 +472,36 @@ impl ServerCall {
                         // Unary responses are contractually single-message; if a
                         // handler sends more than one, flush this one directly.
                         let _guard = b.send_lock.lock().await;
-                        let bytes = Frame::message(payload).encode().map_err(|e| {
-                            RpcError::local_message(
-                                StatusCode::Internal,
-                                format!("encode error: {e}"),
-                            )
-                        })?;
-                        b.response.send_bytes(Bytes::from(bytes)).await?;
+                        if payload.len() > 2048 {
+                            let header = crate::message::encode_message_header(payload.len())?;
+                            b.response
+                                .send_bytes_parts(&[header, payload], false)
+                                .await?;
+                        } else {
+                            let bytes = Frame::message(payload).encode().map_err(|e| {
+                                RpcError::local_message(
+                                    StatusCode::Internal,
+                                    format!("encode error: {e}"),
+                                )
+                            })?;
+                            b.response.send_bytes(Bytes::from(bytes)).await?;
+                        }
                     }
                     trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                     return Ok(());
                 }
                 let _guard = b.send_lock.lock().await;
-                let frame = Frame::message(payload);
-                let bytes = frame.encode().map_err(|e| {
-                    RpcError::local_message(StatusCode::Internal, format!("encode error: {e}"))
-                })?;
-                b.response.send_bytes(Bytes::from(bytes)).await?;
+                if len > 2048 {
+                    let header = crate::message::encode_message_header(len)?;
+                    b.response
+                        .send_bytes_parts(&[header, payload], false)
+                        .await?;
+                } else {
+                    let bytes = Frame::message(payload).encode().map_err(|e| {
+                        RpcError::local_message(StatusCode::Internal, format!("encode error: {e}"))
+                    })?;
+                    b.response.send_bytes(Bytes::from(bytes)).await?;
+                }
                 trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                 Ok(())
             }
@@ -699,20 +712,29 @@ impl ServerCall {
                 let status_bytes = Bytes::from(encoded_frame);
                 let res = if self.inner.mode == CallMode::Unary {
                     if let Some(p) = self.inner.unary_response_buf.get() {
-                        let mut out = Vec::with_capacity(
-                            crate::proto::STREAM_FRAME_HEADER_LEN + p.len() + status_bytes.len(),
-                        );
-                        out.extend_from_slice(
-                            &crate::proto::FrameHeader {
-                                ty: crate::proto::FrameType::Message.as_u8(),
-                                flags: 0,
-                                len: p.len() as u32,
-                            }
-                            .encode(),
-                        );
-                        out.extend_from_slice(p);
-                        out.extend_from_slice(&status_bytes);
-                        b.response.send_bytes_batched(Bytes::from(out), true).await
+                        if p.len() > 2048 {
+                            let header = crate::message::encode_message_header(p.len())?;
+                            b.response
+                                .send_bytes_parts(&[header, p.clone(), status_bytes], true)
+                                .await
+                        } else {
+                            let mut out = Vec::with_capacity(
+                                crate::proto::STREAM_FRAME_HEADER_LEN
+                                    + p.len()
+                                    + status_bytes.len(),
+                            );
+                            out.extend_from_slice(
+                                &crate::proto::FrameHeader {
+                                    ty: crate::proto::FrameType::Message.as_u8(),
+                                    flags: 0,
+                                    len: p.len() as u32,
+                                }
+                                .encode(),
+                            );
+                            out.extend_from_slice(p);
+                            out.extend_from_slice(&status_bytes);
+                            b.response.send_bytes_batched(Bytes::from(out), true).await
+                        }
                     } else {
                         b.response.send_bytes_batched(status_bytes, true).await
                     }

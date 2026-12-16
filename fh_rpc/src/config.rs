@@ -94,7 +94,7 @@ impl Default for IpcConfig {
             max_concurrent_channels: 256,
             max_inbox_publishers: 48,
             channel_queue_capacity: 64,
-            max_borrowed_samples: 8,
+            max_borrowed_samples: 16,
             channel_idle_timeout: Duration::from_secs(30),
             sample_payload_limit: DEFAULT_MAX_MESSAGE_SIZE,
             require_ipc: false,

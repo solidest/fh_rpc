@@ -457,35 +457,39 @@ pub(crate) async fn send_sample_parts(
     let total = parts
         .iter()
         .fold(0usize, |acc, p| acc.saturating_add(p.len()));
-    let contiguous: Option<Vec<u8>> = if parts.len() > 1 && total > 512 {
+    // Small multi-part frames are assembled on the stack to avoid a heap
+    // allocation; larger ones use a contiguous buffer written into the loaned
+    // shared-memory sample in one copy.
+    const STACK_PARTS_LIMIT: usize = 2048;
+    let mut stack_buf = [0u8; STACK_PARTS_LIMIT];
+    let heap_buf: Option<Vec<u8>> = if parts.len() > 1 && total > STACK_PARTS_LIMIT {
         let mut buf = Vec::with_capacity(total);
         for part in parts {
             buf.extend_from_slice(part);
         }
         Some(buf)
     } else {
+        if parts.len() > 1 {
+            let mut off = 0usize;
+            for part in parts {
+                stack_buf[off..off + part.len()].copy_from_slice(part);
+                off += part.len();
+            }
+        }
         None
+    };
+    let contiguous: &[u8] = if let Some(buf) = &heap_buf {
+        buf.as_slice()
+    } else if parts.len() == 1 {
+        parts.first().copied().unwrap_or(&[])
+    } else {
+        &stack_buf[..total]
     };
     let mut attempts = 0u32;
     loop {
         match publisher.loan_slice_uninit(total) {
             Ok(sample) => {
-                let sample = if let Some(buf) = &contiguous {
-                    sample.write_from_slice(buf)
-                } else if let [only] = parts {
-                    sample.write_from_slice(only)
-                } else {
-                    sample.write_from_fn(|i| {
-                        let mut offset = 0usize;
-                        for part in parts {
-                            if i < offset + part.len() {
-                                return part[i - offset];
-                            }
-                            offset += part.len();
-                        }
-                        0
-                    })
-                };
+                let sample = sample.write_from_slice(contiguous);
                 match sample.send() {
                     Ok(0) => {
                         attempts = attempts.saturating_add(1);

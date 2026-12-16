@@ -10,6 +10,14 @@
 
 ## [未发布]
 
+### 性能优化第 4–6 轮（PRD v1.9、DESIGN v1.8，2026-12-17）
+
+- **TCP 零拷贝分段写与分散写**：新增 `MuxStream::send_bytes_parts`，对大于 2 KiB 的流内帧把 6 字节流帧头与载荷作为独立 `STREAM_DATA` 分段零拷贝写入同一写事务（接收端 `FrameAssembler` 跨段直接产出载荷 `Bytes` 视图），小载荷保留合并帧栈编码快路径；`fast_write_frame_refs` 将 `try_write_vectored` 分散写扩展到最多 16 帧的 Batch/大 `STREAM_OPEN` 批次，部分写或竞争仍回退 writer 任务并保序。TCP 服务端流 32×1 KiB `send_batch` 由 ~431 提升到 ~484 MiB/s（~508 MB/s，达到 500 MB/s 目标），客户端流 8×4 KiB `send_batch` ~574 MiB/s，8×16 KiB ~1.30 GiB/s，8×64 KiB ~2.51 GiB/s；预编码批量保持达标。
+- **批量编码 scratch 复用**：`encode_stream_frames_batch` 复用单个 scratch 缓冲编码每条消息后追加到连续帧缓冲，消除批量发送中每条消息的临时 `Vec` 分配与拷贝。
+- **IPC 小帧栈上组装与借用样本预算**：`send_sample_parts` 对 ≤2048 字节的多段帧在栈上组装后单次 `write_from_slice` 写入共享内存，消除小帧堆分配与逐字节闭包开销，IPC 一元独立运行延迟 ~11.9 µs；`IpcConfig.max_borrowed_samples` 默认由 8 调整为 16（范围仍 1..=4096），活跃 slot（客户端+服务端）内存 ~3.44 MB 仍 <4 MiB，IPC 服务端流吞吐由 ~713 恢复到 ~931 MiB/s，预编码 ~1.55 GiB/s。
+- **测试与验证**：新增预编码批量帧校验（非法类型/flags/尾随数据/超长）与重复发送测试、70 KiB 服务端/客户端流式大帧与 80 KiB 预编码批量往返测试（TCP/IPC 双传输）、配置默认值断言；`alloc_probe` 保持 TCP ~12.2 / IPC ~11.0 次分配、空闲内存 TCP ~13.8 KB / IPC ~231.8 KB、空闲 CPU ~0–1.33%。
+- **文档**：PRD 升至 v1.9、DESIGN 升至 v1.8、BENCHMARKS 升至 5.0，同步 README/CLAUDE 的 `max_borrowed_samples` 默认值、TCP 分段/分散写与最新实测口径。
+
 ### 性能、内存与 API 优化三轮（PRD v1.8、DESIGN v1.7，2026-12-17）
 
 - **预编码流式批量 API**：新增 `ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink` 的 `encode_frame`（把单条消息编码为完整 MESSAGE 流内帧 `Bytes`）与 `send_encoded_batch`（一次校验并发送一批预编码帧，等待整批信用与写完成）；TCP 按总长精确预留一次拷贝拼接并走分散写，IPC 逐帧校验后直接写入 loaned 样本；非法帧返回 `InvalidArgument`/`ResourceExhausted`，`ResponseSink` 对 Unary 拒绝。保留原有 `send_batch`/`send`。

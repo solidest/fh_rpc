@@ -152,6 +152,23 @@ pub fn encode_message<M: Encode + ?Sized>(
     Ok(out)
 }
 
+/// Encode the 6-byte MESSAGE stream-frame header for a payload of `len` bytes.
+#[doc(hidden)]
+pub(crate) fn encode_message_header(len: usize) -> Result<Bytes, crate::error::RpcError> {
+    let len = u32::try_from(len).map_err(|_| {
+        crate::error::RpcError::local_message(
+            crate::error::StatusCode::Internal,
+            "encode error: overflow",
+        )
+    })?;
+    let header = crate::proto::FrameHeader {
+        ty: crate::proto::FrameType::Message.as_u8(),
+        flags: 0,
+        len,
+    };
+    Ok(Bytes::copy_from_slice(&header.encode()))
+}
+
 /// Encode a batch of messages directly into complete MESSAGE stream frames in
 /// one contiguous buffer, returning `(bytes, message_count)`.
 #[doc(hidden)]
@@ -162,10 +179,28 @@ pub fn encode_stream_frames_batch<M: Encode>(
     let iter = msgs.into_iter();
     let (lower, _) = iter.size_hint();
     let mut out = Vec::with_capacity(lower.saturating_mul(1024).min(256 * 1024));
+    let mut scratch = Vec::new();
     let mut count = 0usize;
     for msg in iter {
-        let payload = encode_message(&msg, max_message_size)?;
-        let len = u32::try_from(payload.len()).map_err(|_| {
+        scratch.clear();
+        if let Err(e) = msg.encode(&mut scratch) {
+            return Err(crate::error::RpcError::local_message(
+                crate::error::StatusCode::InvalidArgument,
+                format!("message encoding failed: {e}"),
+            ));
+        }
+        if scratch.len() > max_message_size {
+            return Err(crate::error::RpcError::new(
+                crate::error::StatusCode::ResourceExhausted,
+                crate::error::Origin::Local,
+            )
+            .with_message(format!(
+                "encoded message size {} exceeds max_message_size {}",
+                scratch.len(),
+                max_message_size
+            )));
+        }
+        let len = u32::try_from(scratch.len()).map_err(|_| {
             crate::error::RpcError::local_message(
                 crate::error::StatusCode::Internal,
                 "encode error: overflow",
@@ -177,7 +212,7 @@ pub fn encode_stream_frames_batch<M: Encode>(
             len,
         };
         out.extend_from_slice(&header.encode());
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(&scratch);
         count += 1;
     }
     Ok((out, count))

@@ -136,7 +136,7 @@ let mut server = Server::bind(addr, ServerConfig::default()).await?;
 register_device_control(&mut server, MyDevice)?;
 ```
 
-> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、inbox 发现发布者上限 `max_inbox_publishers`、每通道借用样本上限 `max_borrowed_samples`、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
+> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、inbox 发现发布者上限 `max_inbox_publishers`、每通道借用样本上限 `max_borrowed_samples`（默认 16）、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
 
 ### 3. 发起调用
 
@@ -267,7 +267,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.8（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.9（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -277,7 +277,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
-最新实测摘要（2026-12-17 三轮优化，Apple M5 Max）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序调用；32 并发 ~182k 次/秒）、回环 TCP ~33 µs（~31k 次/秒顺序调用；32 并发 ~99k 次/秒）；流式：TCP 服务端流 32×1 KiB 预编码批量 ~555 MiB/s、`send_batch` ~431 MiB/s、逐消息 ~253 MiB/s，TCP 客户端流 8×4 KiB `send_batch` ~538 MiB/s、预编码批量 ~626 MiB/s、逐消息 ~447 MiB/s，TCP 大消息 ~1.11–2.06 GiB/s；IPC 小消息 ~0.70–1.15 GiB/s、大消息 ~3.2–4.5 GiB/s；空闲端点堆内存 TCP ~13.8 KB / IPC ~232 KB，IPC 活跃 slot ~3.38 MB，空闲 CPU ~0.66%；稳态每调用总堆分配 TCP ~12.2 次 / IPC ~11.0 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）。TCP 单连接顺序吞吐与逐消息小消息流式偏差原因见基准报告。
+最新实测摘要（2026-12-17 第 4–6 轮优化，Apple M5 Max）：IPC 一元延迟 ~13.6 µs（~74k 次/秒顺序调用；32 并发 ~183k 次/秒；独立运行 ~11.9 µs）、回环 TCP ~32.5 µs（~31k 次/秒顺序调用；32 并发 ~98k 次/秒）；流式：TCP 服务端流 32×1 KiB `send_batch` ~484 MiB/s（~508 MB/s 达标）、预编码批量 ~556 MiB/s、逐消息 ~254 MiB/s，TCP 客户端流 8×4 KiB `send_batch` ~574 MiB/s、预编码批量 ~628 MiB/s、逐消息 ~450 MiB/s，TCP 大消息 ~1.33–2.57 GiB/s；IPC 服务端流 ~0.68–1.17 GiB/s、客户端流 ~1.0–1.74 GiB/s（大消息 ~4.52 GiB/s）；空闲端点堆内存 TCP ~13.8 KB / IPC ~232 KB，IPC 活跃 slot ~3.44 MB，空闲 CPU ~0–1.33%；稳态每调用总堆分配 TCP ~12.2 次 / IPC ~11.0 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）。TCP 单连接顺序吞吐与逐消息小消息流式偏差原因见基准报告。
 
 ---
 
