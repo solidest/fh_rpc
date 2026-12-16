@@ -1059,16 +1059,15 @@ pub(crate) async fn unary_tcp(
         inner.config.max_status_detail_size,
     );
     let send_res = {
-        let pre = preamble_frame(CallMode::Unary, call_id, opt.deadline, route, trace_ctx);
-        let send_fut = async {
-            let pre = pre?;
-            stream.send_bytes(pre).await?;
+        let frames: Result<Vec<Bytes>, RpcError> = (|| {
+            let pre = preamble_frame(CallMode::Unary, call_id, opt.deadline, route, trace_ctx)?;
             let msg = message_frame(Bytes::from(req))?;
-            stream.send_bytes(msg).await?;
-            stream.finish().await?;
-            Ok::<(), RpcError>(())
-        };
-        interruptible(&state, send_fut).await
+            Ok(vec![pre, msg])
+        })();
+        match frames {
+            Ok(frames) => interruptible(&state, stream.send_frames_and_finish(frames, true)).await,
+            Err(e) => Err(e),
+        }
     };
     if let Err(e) = send_res {
         state.finish_err(&e);

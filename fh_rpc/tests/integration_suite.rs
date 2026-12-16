@@ -1066,6 +1066,149 @@ async fn tcp_concurrent_streams_and_reset_credit_recovery() {
     env.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_connection_window_backpressure_and_resume() {
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            // A large stream window makes the stream itself non-limiting;
+            // the small connection window must bound total in-flight bytes.
+            cfg.stream_recv_window = 1024 * 1024;
+            cfg.conn_recv_window = 64 * 1024;
+            cfg.max_mux_frame_payload = 4096;
+        }
+    })
+    .await;
+    let mut stream = env.stub.stream_n("20,10000".to_string()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let sent_blocked = env.c.stream_sent.load(Ordering::SeqCst);
+    assert!(
+        sent_blocked > 0 && sent_blocked < 20,
+        "connection window did not bound aggregate sends: sent={sent_blocked}"
+    );
+    let mut got = 0usize;
+    while let Some(msg) = stream.message().await {
+        msg.unwrap();
+        got += 1;
+    }
+    assert_eq!(got, 20);
+    assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 20);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_keepalive_preserves_idle_connection() {
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            cfg.keepalive_interval = Some(Duration::from_millis(30));
+            cfg.keepalive_timeout = Duration::from_millis(400);
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let resp = env
+        .stub
+        .echo_with(deadline_opts(), build_doc(41))
+        .await
+        .unwrap();
+    assert_eq!(doc_value(&resp.as_doc()), 41);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_drains_inflight_call() {
+    let mut env = Env::start(Tr::Tcp, |s, _| {
+        s.graceful_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move { stub.slow(200).await });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    let server = env.server.take().unwrap();
+    let shutdown = tokio::spawn(async move { server.shutdown().await });
+    let res = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("in-flight call did not finish during graceful shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res, 200);
+    tokio::time::timeout(Duration::from_secs(3), shutdown)
+        .await
+        .expect("shutdown hung")
+        .unwrap();
+    // After shutdown the endpoint is closed; new calls must fail (not hang).
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.stub.echo_with(deadline_opts(), build_doc(7)),
+    )
+    .await
+    .expect("call after shutdown hung")
+    .unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    env.client.close().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.channel_idle_timeout = Duration::from_millis(80);
+        c.ipc.channel_idle_timeout = Duration::from_millis(80);
+    })
+    .await;
+    let first = env
+        .stub
+        .echo_with(deadline_opts(), build_doc(1))
+        .await
+        .unwrap();
+    assert_eq!(doc_value(&first.as_doc()), 1);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.stub.echo_with(deadline_opts(), build_doc(2)),
+    )
+    .await
+    .expect("call after IPC slot idle timeout hung")
+    .unwrap();
+    assert_eq!(doc_value(&second.as_doc()), 2);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_stream_cancellation_keeps_credits_healthy() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        for i in 0..12 {
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(2),
+                env.stub.slow_stream("x".to_string()),
+            )
+            .await
+            .expect("slow_stream start hung")
+            .unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.message())
+                .await
+                .expect("first stream message hung");
+            assert!(first.is_some());
+            drop(stream);
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                env.stub.echo_with(deadline_opts(), build_doc(i)),
+            )
+            .await
+            .expect("echo after cancellation hung")
+            .unwrap();
+            assert_eq!(doc_value(&resp.as_doc()), i);
+        }
+        env.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_returns_unimplemented() {
     for tr in Tr::modes() {

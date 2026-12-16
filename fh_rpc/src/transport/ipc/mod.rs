@@ -44,11 +44,14 @@ pub(crate) type IpcRawSample = Sample<iceoryx2::prelude::ipc_threadsafe::Service
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Discovery {
     pub client_instance_id: u64,
+    /// First call id of the slot (used for rejection channel id).
     pub call_id: u64,
+    /// Reusable channel slot identifier owned by the client instance.
+    pub slot_id: u64,
 }
 
 pub(crate) const DISCOVERY_MAGIC: [u8; 4] = *b"FHDS";
-pub(crate) const DISCOVERY_LEN: usize = 20;
+pub(crate) const DISCOVERY_LEN: usize = 28;
 
 impl Discovery {
     pub fn encode(&self) -> [u8; DISCOVERY_LEN] {
@@ -56,6 +59,7 @@ impl Discovery {
         out[0..4].copy_from_slice(&DISCOVERY_MAGIC);
         out[4..12].copy_from_slice(&self.client_instance_id.to_le_bytes());
         out[12..20].copy_from_slice(&self.call_id.to_le_bytes());
+        out[20..28].copy_from_slice(&self.slot_id.to_le_bytes());
         out
     }
 
@@ -67,9 +71,12 @@ impl Discovery {
         cid.copy_from_slice(&src[4..12]);
         let mut call = [0u8; 8];
         call.copy_from_slice(&src[12..20]);
+        let mut slot = [0u8; 8];
+        slot.copy_from_slice(&src[20..28]);
         Some(Discovery {
             client_instance_id: u64::from_le_bytes(cid),
             call_id: u64::from_le_bytes(call),
+            slot_id: u64::from_le_bytes(slot),
         })
     }
 }
@@ -97,23 +104,21 @@ pub(crate) struct ChannelNames {
     pub resp: String,
     pub c2s: String,
     pub s2c: String,
-    pub inbox: String,
 }
 
 pub(crate) fn channel_names(
     config: &IpcConfig,
     port: u16,
     client_id: u64,
-    call_id: u64,
+    slot_id: u64,
 ) -> ChannelNames {
     let ns = namespace_for(config, port);
-    let base = format!("{ns}/c/{client_id}/{call_id}");
+    let base = format!("{ns}/c/{client_id}/s{slot_id}");
     ChannelNames {
         req: format!("{base}/req"),
         resp: format!("{base}/resp"),
         c2s: format!("{base}/c2s"),
         s2c: format!("{base}/s2c"),
-        inbox: format!("{ns}/inbox"),
     }
 }
 
@@ -147,6 +152,7 @@ pub(crate) fn create_service(
     node.service_builder(&sname)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(buffer_capacity.max(1))
+        .subscriber_max_borrowed_samples(buffer_capacity.max(4))
         .max_publishers(max_publishers.max(1))
         .max_subscribers(max_subscribers.max(1))
         .max_nodes(64)
@@ -167,6 +173,7 @@ pub(crate) fn create_or_open_service(
     node.service_builder(&sname)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(buffer_capacity.max(1))
+        .subscriber_max_borrowed_samples(buffer_capacity.max(4))
         .max_publishers(max_publishers.max(1))
         .max_subscribers(max_subscribers.max(1))
         .max_nodes(64)
@@ -216,8 +223,21 @@ pub enum IpcSample {
         sample: Box<IpcRawSample>,
         start: usize,
         len: usize,
+        borrow_counter: Option<Arc<AtomicUsize>>,
     },
     Bytes(Bytes),
+}
+
+impl Drop for IpcSample {
+    fn drop(&mut self) {
+        if let IpcSample::Raw {
+            borrow_counter: Some(counter),
+            ..
+        } = self
+        {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl std::fmt::Debug for IpcSample {
@@ -229,13 +249,25 @@ impl std::fmt::Debug for IpcSample {
 }
 
 impl IpcSample {
-    pub(crate) fn from_raw(sample: Box<IpcRawSample>, start: usize, len: usize) -> Self {
-        IpcSample::Raw { sample, start, len }
+    pub(crate) fn from_raw_with_counter(
+        sample: Box<IpcRawSample>,
+        start: usize,
+        len: usize,
+        borrow_counter: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        IpcSample::Raw {
+            sample,
+            start,
+            len,
+            borrow_counter,
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            IpcSample::Raw { sample, start, len } => {
+            IpcSample::Raw {
+                sample, start, len, ..
+            } => {
                 let bytes: &[u8] = &sample[..];
                 let end = start.saturating_add(*len).min(bytes.len());
                 if *start > end {
@@ -265,6 +297,7 @@ pub(crate) struct ReceivedFrame {
 
 pub(crate) struct RawEnvelope {
     pub kind: FrameKind,
+    pub channel_id: u64,
     pub sample: Box<IpcRawSample>,
     pub payload_start: usize,
     pub payload_len: usize,
@@ -329,6 +362,7 @@ pub(crate) fn parse_raw_sample(
     }
     Ok(RawEnvelope {
         kind,
+        channel_id,
         sample,
         payload_start: ENVELOPE_HEADER_LEN,
         payload_len,
@@ -339,6 +373,7 @@ pub(crate) fn decode_stream_frame_from_raw(
     raw: RawEnvelope,
     limits: &FrameLimits,
     sample_payload_limit: usize,
+    borrow_counter: Option<Arc<AtomicUsize>>,
 ) -> Result<ReceivedFrame, ProtoError> {
     if raw.kind != FrameKind::StreamFrame {
         return Err(ProtoError::Inconsistent);
@@ -364,7 +399,15 @@ pub(crate) fn decode_stream_frame_from_raw(
     }
     let data_start = raw.payload_start + crate::proto::STREAM_FRAME_HEADER_LEN;
     let result_payload = if header.ty == crate::proto::FrameType::Message.as_u8() {
-        OwnedPayload::Ipc(IpcSample::from_raw(raw.sample, data_start, len))
+        if let Some(counter) = &borrow_counter {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+        OwnedPayload::Ipc(IpcSample::from_raw_with_counter(
+            raw.sample,
+            data_start,
+            len,
+            borrow_counter,
+        ))
     } else {
         OwnedPayload::Bytes(Bytes::copy_from_slice(
             &payload[crate::proto::STREAM_FRAME_HEADER_LEN..],
@@ -440,10 +483,22 @@ pub(crate) async fn send_sample_bytes(
         match publisher.loan_slice_uninit(bytes.len()) {
             Ok(sample) => {
                 let sample = sample.write_from_fn(|i| bytes[i]);
-                return match sample.send() {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(IpcSendError::SendFailed(format!("{e:?}"))),
-                };
+                match sample.send() {
+                    Ok(0) => {
+                        // No subscriber accepted the sample (full queue or
+                        // transiently disconnected connection); never treat it
+                        // as delivered. Retry within the bounded budget.
+                        attempts = attempts.saturating_add(1);
+                        if attempts > 20_000 {
+                            return Err(IpcSendError::SendFailed(
+                                "no IPC subscriber accepted the sample".into(),
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_micros(100)).await;
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(e) => return Err(IpcSendError::SendFailed(format!("{e:?}"))),
+                }
             }
             Err(_) => {
                 attempts = attempts.saturating_add(1);
@@ -468,9 +523,36 @@ pub(crate) fn try_receive(
     }
 }
 
+/// Bounded-spin poll helper used while a call or channel is active: yields
+/// briefly so hand-offs stay sub-millisecond, then sleeps to avoid burning CPU.
+pub(crate) struct PollWaiter {
+    start: std::time::Instant,
+}
+
+impl PollWaiter {
+    pub(crate) fn new() -> Self {
+        PollWaiter {
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn activity(&mut self) {
+        self.start = std::time::Instant::now();
+    }
+
+    pub(crate) async fn wait(&mut self) {
+        if self.start.elapsed() < Duration::from_micros(300) {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_micros(50)).await;
+            self.start = std::time::Instant::now();
+        }
+    }
+}
+
 pub(crate) async fn poll_idle() {
     tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_micros(100)).await;
+    tokio::time::sleep(Duration::from_micros(50)).await;
 }
 
 /// Shared control state for one IPC call direction.

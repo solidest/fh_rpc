@@ -8,10 +8,10 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 
 ## 权威文档与同步规则
 
-- `docs/PRD.md`（v1.5）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
-- `docs/DESIGN.md`（v1.4）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
+- `docs/PRD.md`（v1.6）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
+- `docs/DESIGN.md`（v1.5）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
 - `README.md` 面向用户（概览、示例、不包含项声明、安全警示）；`CHANGELOG.md` 记录版本与文档变更。
-- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.5 ↔ DESIGN v1.4）。
+- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.6 ↔ DESIGN v1.5）。
 - 实现新能力前先查 DESIGN 对应章节与 PRD 追溯矩阵，不要自行发明与设计冲突的 API 或线格式。
 
 ## 公共 API 边界（不可越线）
@@ -40,7 +40,7 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 - 服务 trait 经 `#[fh_rpc::service]` 属性宏规范化为 RPITIT（`impl Future + Send`）并生成客户端 stub 与服务端分发器；四种调用模式由方法签名判定，流式消息类型由 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型参数携带（不得缺失；DESIGN 4.1）；同时必须支持**不用宏的手工注册与分发**（AC-01，`macros` feature 关闭路径）。
 - 客户端返回值类型由服务端返回类型映射：`Doc<'a>` → `DocBuf`（通过 `as_doc(&self) -> Doc<'_>` 访问，不实现 `Deref`），裸类型不变，自定义类型需实现 `Encode`/`Decode`/`DecodeOwned`/`ServerMessage`（DESIGN 4.4、5.1、5.4）。客户端流式句柄的 `send`/`finish`/`finish_send`/`message` 均为 `async fn`。
 - 流布局：Unary 用一条双向逻辑流；三种流式模式请求/响应各用一条单向逻辑流，响应流由服务端以 PREAMBLE 中 `call_id` 关联打开。传输为 TCP 上的自定义多路复用：22 字节连接前导（含窗口/流上限与 `reject_reason`）→ 14 字节头 MuxFrame（`STREAM_OPEN/DATA/FIN/RESET`、`STOP_SENDING`、`WINDOW_UPDATE`、`PING/PONG`、`GOAWAY`）→ 逻辑流内 6 字节头 StreamFrame（`PREAMBLE/MESSAGE/STATUS`）；流首帧必须为 PREAMBLE，响应方向末帧必须为 STATUS。连接窗口耗尽时会形成连接级背压，“互不阻塞”仅以连接窗口未耗尽为前提（DESIGN 6.2–6.9）。
-- 双传输统一抽象：调用协议（`PREAMBLE`/`MESSAGE`/`STATUS`、状态码、取消错误码、截止时间、四种模式）与传输无关（DESIGN 6.3–6.8）；TCP 绑定 = 22 字节连接前导 + 14 字节头 MuxFrame + 逻辑流窗口流控（6.2.1–6.2.3、6.9）；iceoryx2 绑定 = 每调用独立请求/响应通道 + 受检 `IpcEnvelope`（6.10）。服务端默认同时暴露 IPC 与 TCP 入口，共用 `ServiceRegistry`/运行时；`Server::bind` 以实际 TCP 端口派生 IPC 命名空间 `fh_rpc/<namespace>/<port>`。传输选择器为纯逻辑组件（`LocalAddressProvider`/`IpcAvailabilityProbe` 可注入以便单测）；Span 带 `rpc.transport = "ipc" | "tcp"`。
+- 双传输统一抽象：调用协议（`PREAMBLE`/`MESSAGE`/`STATUS`、状态码、取消错误码、截止时间、四种模式）与传输无关（DESIGN 6.3–6.8）；TCP 绑定 = 22 字节连接前导 + 14 字节头 MuxFrame + 逻辑流窗口流控（6.2.1–6.2.3、6.9）；iceoryx2 绑定 = 有界通道 slot 池（逻辑按调用 `channel_id` 隔离、物理 `req/resp/c2s/s2c` 复用） + 受检 `IpcEnvelope`/28 字节 `Discovery`（6.10）。服务端默认同时暴露 IPC 与 TCP 入口，共用 `ServiceRegistry`/运行时；`Server::bind` 以实际 TCP 端口派生 IPC 命名空间 `fh_rpc/<namespace>/<port>`。传输选择器为纯逻辑组件（`LocalAddressProvider`/`IpcAvailabilityProbe` 可注入以便单测）；Span 带 `rpc.transport = "ipc" | "tcp"`。
 - 截止时间只传剩余毫秒（不信赖两端时钟同步）；两端均用 `Instant::now().checked_add(deadline)` 计算且溢出时按无截止处理，绝不 panic；`u64::MAX` 约定为无截止哨兵（DESIGN 9.1–9.2，两种传输一致）。
 - tracing 为必需依赖（不依赖 `tracing-subscriber`）：Span 命名/字段/事件与 `EventLevel` 过滤按 DESIGN 11.1–11.2；链路上下文由框架运行时生成 trace_id/span_id 并写入 Span 字段（`fh.trace_id`/`fh.span_id`/`fh.parent_span_id`）与 PREAMBLE `TRACE_CONTEXT`（`propagate_trace_context` 默认 true）；关闭传播时服务端 Span 为根 Span（11.3）。
 - 保留方法名前缀 `__fh_rpc/`（健康检查）；用户注册保留名或重复路由必须在注册时报错（DESIGN 4.3、10.3）。

@@ -247,6 +247,62 @@ impl MuxFrame {
         Ok(Some((frame, end)))
     }
 
+    /// Decode a frame body from an owned payload buffer, moving the buffer into
+    /// `StreamData` frames without an extra copy.
+    pub fn decode_owned(header: &MuxFrameHeader, payload: Bytes) -> Result<MuxFrame, MuxError> {
+        header.validate()?;
+        if payload.len() != header.payload_len as usize {
+            return Err(MuxError::InvalidPayloadLength);
+        }
+        let frame = match header.ty {
+            FRAME_STREAM_OPEN => {
+                let kind =
+                    StreamKind::from_u8(payload[0]).ok_or(MuxError::InvalidKind(payload[0]))?;
+                MuxFrame::StreamOpen {
+                    stream_id: header.stream_id,
+                    kind,
+                }
+            }
+            FRAME_STREAM_DATA => MuxFrame::StreamData {
+                stream_id: header.stream_id,
+                data: payload,
+            },
+            FRAME_STREAM_FIN => MuxFrame::StreamFin {
+                stream_id: header.stream_id,
+            },
+            FRAME_STREAM_RESET => MuxFrame::StreamReset {
+                stream_id: header.stream_id,
+                error_code: u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+            },
+            FRAME_STOP_SENDING => MuxFrame::StopSending {
+                stream_id: header.stream_id,
+                error_code: u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+            },
+            FRAME_WINDOW_UPDATE => {
+                let increment =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                if increment == 0 {
+                    return Err(MuxError::ZeroWindowUpdate);
+                }
+                MuxFrame::WindowUpdate {
+                    stream_id: header.stream_id,
+                    increment,
+                }
+            }
+            FRAME_PING => MuxFrame::Ping,
+            FRAME_PONG => MuxFrame::Pong,
+            FRAME_GOAWAY => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&payload);
+                MuxFrame::GoAway {
+                    last_accepted_stream_id: u64::from_le_bytes(b),
+                }
+            }
+            _ => return Err(MuxError::UnknownFrameType(header.ty)),
+        };
+        Ok(frame)
+    }
+
     /// Decode a frame body given an already validated header and payload.
     pub fn decode_body(header: &MuxFrameHeader, payload: &[u8]) -> Result<MuxFrame, MuxError> {
         header.validate()?;

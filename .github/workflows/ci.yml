@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
+
+jobs:
+  test:
+    name: fmt, clippy, tests, benches (stable ${{ env.RUST_TOOLCHAIN }})
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (all targets, all features, deny warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Test (all features)
+        run: cargo test --all-features
+      - name: Test (no default features: TCP only, manual dispatch)
+        run: cargo test --no-default-features
+      - name: Test (macros without IPC)
+        run: cargo test --no-default-features --features macros
+      - name: Test (IPC without macros)
+        run: cargo test --no-default-features --features ipc
+      - name: Compile benchmarks
+        run: cargo bench --no-run
+
+  fuzz-smoke:
+    name: fuzz smoke (nightly, bounded time)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz decode entry points (30s each)
+        working-directory: fuzz
+        run: |
+          for target in frame_decode ipc_envelope_decode mux_decode doc_decode; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=30
+          done
+
+  bench-gate:
+    name: benchmark smoke (nightly-scheduled/full run)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build and run short benchmark calibration
+        run: |
+          cargo bench --bench rpc_bench --no-run
+          cargo bench --bench rpc_bench -- --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot
+          cargo run --release --example alloc_probe --all-features

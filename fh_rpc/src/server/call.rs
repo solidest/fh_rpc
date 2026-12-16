@@ -53,6 +53,7 @@ pub(crate) struct CallShared {
     pub span: tracing::Span,
     pub event_level: EventLevel,
     pub terminal: std::sync::Mutex<Option<(StatusCode, u32, Option<String>)>>,
+    pub unary_response_buf: std::sync::Mutex<Vec<Bytes>>,
 }
 
 /// Handle passed to service dispatch functions (public API for manual
@@ -118,6 +119,7 @@ impl ServerCall {
             span,
             event_level,
             terminal: std::sync::Mutex::new(None),
+            unary_response_buf: std::sync::Mutex::new(Vec::new()),
         });
         ServerCall { inner }
     }
@@ -154,6 +156,7 @@ impl ServerCall {
             span,
             event_level,
             terminal: std::sync::Mutex::new(None),
+            unary_response_buf: std::sync::Mutex::new(Vec::new()),
         });
         ServerCall { inner }
     }
@@ -305,6 +308,37 @@ impl ServerCall {
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let len = payload.len();
+                if self.inner.mode == CallMode::Unary {
+                    let flush = {
+                        let mut guard = match self.inner.unary_response_buf.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.push(payload);
+                        let total: usize = guard.iter().map(|p| p.len()).sum();
+                        if guard.len() < 8 && total < 64 * 1024 {
+                            None
+                        } else {
+                            Some(std::mem::take(&mut *guard))
+                        }
+                    };
+                    if let Some(pending) = flush {
+                        let _guard = b.send_lock.lock().await;
+                        let mut frames = Vec::with_capacity(pending.len());
+                        for p in pending {
+                            let bytes = Frame::message(p).encode().map_err(|e| {
+                                RpcError::local_message(
+                                    StatusCode::Internal,
+                                    format!("encode error: {e}"),
+                                )
+                            })?;
+                            frames.push(Bytes::from(bytes));
+                        }
+                        b.response.send_frames_and_finish(frames, false).await?;
+                    }
+                    trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
+                    return Ok(());
+                }
                 let _guard = b.send_lock.lock().await;
                 let frame = Frame::message(payload);
                 let bytes = frame.encode().map_err(|e| {
@@ -389,16 +423,33 @@ impl ServerCall {
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let _guard = b.send_lock.lock().await;
+                let mut frames = Vec::new();
+                if self.inner.mode == CallMode::Unary {
+                    let pending = {
+                        let mut guard = match self.inner.unary_response_buf.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        std::mem::take(&mut *guard)
+                    };
+                    for p in pending {
+                        let bytes = Frame::message(p).encode().map_err(|e| {
+                            RpcError::local_message(
+                                StatusCode::Internal,
+                                format!("encode error: {e}"),
+                            )
+                        })?;
+                        frames.push(Bytes::from(bytes));
+                    }
+                }
                 let frame = Frame::status(Bytes::from(std::mem::take(&mut encoded)));
                 let bytes = frame.encode().map_err(|e| {
                     RpcError::local_message(StatusCode::Internal, format!("encode error: {e}"))
                 })?;
-                let res = b.response.send_bytes(Bytes::from(bytes)).await;
+                frames.push(Bytes::from(bytes));
+                let res = b.response.send_frames_and_finish(frames, true).await;
                 if res.is_ok() {
-                    let fin_res = b.response.finish().await;
-                    if fin_res.is_ok() {
-                        self.inner.terminal_sent.store(true, Ordering::Release);
-                    }
+                    self.inner.terminal_sent.store(true, Ordering::Release);
                 }
                 b.status_done.store(true, Ordering::Release);
                 res

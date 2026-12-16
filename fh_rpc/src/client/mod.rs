@@ -109,7 +109,7 @@ impl std::fmt::Debug for CallOptions {
 }
 
 pub(crate) struct CachedEndpoints {
-    entries: Vec<Arc<EndpointEntry>>,
+    entries: Arc<Vec<Arc<EndpointEntry>>>,
     fetched_at: Instant,
 }
 
@@ -189,12 +189,12 @@ impl ClientInner {
     pub(crate) async fn resolve_entries(
         &self,
         name: &str,
-    ) -> Result<Vec<Arc<EndpointEntry>>, RpcError> {
+    ) -> Result<Arc<Vec<Arc<EndpointEntry>>>, RpcError> {
         {
             let cache = lock(&self.cache);
             if let Some(c) = cache.get(name) {
                 if c.fetched_at.elapsed() < RESOLVER_CACHE_TTL {
-                    return Ok(c.entries.clone());
+                    return Ok(Arc::clone(&c.entries));
                 }
             }
         }
@@ -206,7 +206,7 @@ impl ClientInner {
         let mut cache = lock(&self.cache);
         let previous = cache
             .get(name)
-            .map(|c| c.entries.clone())
+            .map(|c| Arc::clone(&c.entries))
             .unwrap_or_default();
         let mut entries = Vec::with_capacity(addrs.len());
         for addr in addrs {
@@ -216,10 +216,11 @@ impl ClientInner {
                 entries.push(Arc::new(EndpointEntry::new(addr)));
             }
         }
+        let entries = Arc::new(entries);
         cache.insert(
             name.to_owned(),
             CachedEndpoints {
-                entries: entries.clone(),
+                entries: Arc::clone(&entries),
                 fetched_at: Instant::now(),
             },
         );
@@ -228,10 +229,16 @@ impl ClientInner {
 
     pub(crate) async fn pick_endpoint(&self, name: &str) -> Result<Arc<EndpointEntry>, RpcError> {
         let entries = self.resolve_entries(name).await?;
+        if entries.len() == 1 {
+            let only = &entries[0];
+            if only.is_healthy() || self.config.fallback_to_all_endpoints {
+                return Ok(Arc::clone(only));
+            }
+        }
         let mut candidates: Vec<Arc<EndpointEntry>> =
             entries.iter().filter(|e| e.is_healthy()).cloned().collect();
         if candidates.is_empty() && self.config.fallback_to_all_endpoints {
-            candidates = entries;
+            candidates = entries.iter().cloned().collect();
         }
         let picked = self.config.load_balancer.pick(&candidates).ok_or_else(|| {
             RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -342,11 +349,11 @@ impl Client {
     /// Pre-resolve a service name and establish/prepare endpoints.
     pub async fn connect(&self, name: &str) -> Result<(), RpcError> {
         let entries = self.inner.resolve_entries(name).await?;
-        for entry in entries {
-            let kind = self.inner.select_transport(&entry)?;
+        for entry in entries.iter() {
+            let kind = self.inner.select_transport(entry)?;
             match kind {
                 TransportKind::Tcp => {
-                    call::get_tcp_client(&self.inner, &entry).await?;
+                    call::get_tcp_client(&self.inner, entry).await?;
                 }
                 TransportKind::Ipc => {
                     // IPC channels are created per call; verify service discovery.
@@ -479,7 +486,12 @@ impl ClientHandle {
             if result.is_err() && kind == TransportKind::Ipc {
                 if let Err(e) = &result {
                     if e.code() == StatusCode::Unavailable {
-                        // Re-evaluate transport selection on next call.
+                        // Re-evaluate transport selection on next call and drop
+                        // cached IPC slots belonging to the failed endpoint.
+                        #[cfg(feature = "ipc")]
+                        if let Some(rt) = &self.inner.ipc {
+                            rt.clear_endpoint_pool(entry.addr().port());
+                        }
                         entry.set_transport(None);
                     }
                 }

@@ -50,9 +50,12 @@ fn dispatch_stream(
                 .recv_message()
                 .await?
                 .ok_or_else(|| RpcError::invalid_argument().with_message("missing request"))?;
-            let count: usize = decode_string(msg)?.parse().unwrap_or(0);
+            let spec = decode_string(msg)?;
+            let mut parts = spec.split(',');
+            let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+            let size: usize = parts.next().unwrap_or("1024").parse().unwrap_or(1024);
             let tx = ResponseSink::<Vec<u8>>::new(call.clone());
-            let payload = vec![0u8; 1024];
+            let payload = vec![0u8; size];
             for _ in 0..count {
                 tx.send(payload.clone()).await?;
             }
@@ -151,6 +154,26 @@ fn bench_unary(c: &mut Criterion) {
                 })
             });
         });
+        // Concurrent in-flight calls on the same connection/channel.
+        group.throughput(Throughput::Elements(32));
+        group.bench_function("echo_small_message_32_concurrent", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let mut set = tokio::task::JoinSet::new();
+                    for _ in 0..32 {
+                        let h = handle.clone();
+                        let req = req.clone();
+                        set.spawn(async move {
+                            let opts = CallOptions::deadline(Duration::from_secs(5));
+                            h.call_unary_bytes("Bench/echo", req, opts).await
+                        });
+                    }
+                    while let Some(res) = set.join_next().await {
+                        res.unwrap().unwrap();
+                    }
+                })
+            });
+        });
         group.finish();
         rt.block_on(async {
             client.close().await;
@@ -193,6 +216,26 @@ fn bench_streaming(c: &mut Criterion) {
             });
         });
 
+        let req_large = handle.encode_request(&"8,16384".to_string()).unwrap();
+        group.throughput(Throughput::Bytes(8 * 16 * 1024));
+        group.bench_function("server_stream_8x16k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut stream = handle
+                        .start_server_stream::<Vec<u8>>("Bench/stream", req_large.clone(), opts)
+                        .await
+                        .unwrap();
+                    let mut count = 0usize;
+                    while let Some(m) = stream.message().await {
+                        let m = m.unwrap();
+                        count += m.len();
+                    }
+                    assert_eq!(count, 8 * 16 * 1024);
+                })
+            });
+        });
+
         let req_clients = handle.encode_request(&"4".to_string()).unwrap();
         group.throughput(Throughput::Bytes(32 * 1024));
         group.bench_function("client_stream_8x4k", |b| {
@@ -209,6 +252,25 @@ fn bench_streaming(c: &mut Criterion) {
                     }
                     let total = call.finish().await.unwrap();
                     assert_eq!(total, 8 * 4096);
+                })
+            });
+        });
+
+        group.throughput(Throughput::Bytes(8 * 64 * 1024));
+        group.bench_function("client_stream_8x64k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut call = handle
+                        .start_client_stream::<i64>("Bench/upload", opts)
+                        .await
+                        .unwrap();
+                    let payload = vec![7u8; 64 * 1024];
+                    for _ in 0..8 {
+                        call.send(payload.clone()).await.unwrap();
+                    }
+                    let total = call.finish().await.unwrap();
+                    assert_eq!(total, 8 * 64 * 1024);
                 })
             });
         });

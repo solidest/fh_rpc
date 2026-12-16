@@ -3,10 +3,10 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.5 |
-| 文档版本 | v1.4 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.6 |
+| 文档版本 | v1.5 |
 | 状态 | 已实现同步 |
-| 日期 | 2026-12-16 |
+| 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
 
 ### 修订记录
@@ -18,6 +18,7 @@
 | v1.2 | 2026-12-16 | 文档审阅修正：流式方法类型参数化（`RequestStream<Req>`/`ResponseSink<Resp>`）与客户端流式 async API；PREAMBLE `trace_context` 25 字节布局与总长上限；未知版本/模式统一使用 `0x07 UNIMPLEMENTED` 并定义 STATUS/RESET 优先级；修正连接窗口公平性表述与重置流信用回收规则；统一 `max_mux_frame_payload` 发送配置/接收硬上限；重写 `max_message_size`/STATUS 上限与溢出处理；`DocBuf::as_doc` 替代不可实现的 `Deref`；明确分发 future 生命周期方案；修正 `RpcError` 大小/分配与 `raw_code`；移除 `PropagatorLayer`/`tracing-subscriber` 依赖并改为框架字段关联；新增 Cargo feature 表；补全 MuxFrame flags/控制帧长度/校验规则、连接前导拒绝原因、配置边界、健康检查字段、Random 种子、截止时间饱和处理、大端编译期报错；清理编辑残留与里程碑/Stub 路径不一致。 |
 | v1.3 | 2026-12-16 | 传输层升级为自适应双传输：新增统一传输抽象与传输选择器（6.10、8.4、8.5 节）；同主机使用 iceoryx2 共享内存 IPC 绑定（调用信封、每调用独立通道、零拷贝解码、有界队列背压、取消与进程退出清理）；跨主机保留 TCP 多路复用绑定；新增 `TransportMode`/`IpcConfig` 配置、平台兼容与 feature `ipc`、自动选择/回退算法、依赖与鲁棒性/测试/追溯矩阵更新；新增开放问题裁决第 7 项。 |
 | v1.4 | 2026-12-16 | 实现同步与基准校准：补充 IPC 通道服务布局（`req/resp/c2s/s2c` + `<ns>/inbox` 发现）与内部 `CREDIT` 控制消息（`reserved` 携带信用数）；说明 `RequestStream<Req>::next()` 返回 `Req`（流式请求 `Doc` 以拥有缓冲解码保生命周期安全）；明确 `ipc.sample_payload_limit` 按流内帧载荷上限校验；说明 Span 元数据静态名 `fh_rpc.client`/`fh_rpc.server`（完整逻辑名见 `span.name` 字段），健康探测在客户端与服务端均不创建调用级 Span；补充基准报告 [`BENCHMARKS.md`](BENCHMARKS.md) 引用；对应 PRD v1.5。 |
+| v1.5 | 2026-12-17 | 性能与池化实现同步：IPC 物理服务改为按 `(client_instance_id, slot_id)` 复用的有界通道 slot 池（逻辑 `channel_id` 仍按调用唯一，`Discovery` 扩展为 28 字节携带 `slot_id`），补充样本借用计数防复用、控制通道 pending 暂存与跨通道 FIN/数据竞态重查；TCP 增加一元请求/响应帧批量写入、缓冲读端与并发 OPEN 顺序串行化；补充 `alloc_probe` 计数分配器探针、基准报告新口径（并发吞吐/大消息流式/小消息偏差）与 CI/fuzz 工作流；对应 PRD v1.6。 |
 
 ---
 
@@ -80,7 +81,7 @@ flowchart TB
     subgraph DEP["核心依赖"]
         FD["fh_data（Doc / FhBin v2）"]
         TM["TCP 后端：tokio TCP + 多路复用层（逻辑流 / 窗口流控）"]
-        IX["IPC 后端：iceoryx2 共享内存（每调用通道 / 有界队列）"]
+        IX["IPC 后端：iceoryx2 共享内存（通道 slot 池 / 有界队列）"]
         TR["tracing"]
     end
 
@@ -150,7 +151,7 @@ fh_rpc/src/
 │   │   └── handshake.rs  TCP 连接前导与参数校验
 │   ├── ipc/
 │   │   ├── mod.rs    iceoryx2 传输后端、IpcConfig、服务生命周期
-│   │   ├── channel.rs 每调用通道（请求/响应方向、有界队列、控制消息）
+│   │   ├── channel.rs 通道 slot 池（请求/响应方向、有界队列、控制消息）
 │   │   └── envelope.rs IPC 调用信封编解码（受检）
 │   └── pool.rs       端点连接/通道管理、重连与退避
 ├── client/
@@ -497,7 +498,7 @@ TCP 字节流
             └─ 消息载荷：默认 FhBin v2 编码字节
 
 iceoryx2 IPC 绑定（6.10）：
-iceoryx2 服务/通道（每调用独立请求/响应通道）
+iceoryx2 服务/通道（逻辑按调用隔离、物理 slot 池复用）
   └─ 有界共享内存样本：IPC 调用信封（类型 + 流内帧：PREAMBLE / MESSAGE / STATUS）
        └─ 消息载荷：默认 FhBin v2 编码字节（接收侧零拷贝借用共享内存切片）
 ```
@@ -808,13 +809,13 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
 #### 6.10.1 服务命名与通道模型
 
 - 每个 fh_rpc 服务端实例（以 TCP 监听实际端口 `port` 与配置的 `ipc.namespace` 标识）对应一个 IPC 实例命名空间：`fh_rpc/<namespace>/<port>`。命名空间在服务端 `bind` 成功后确定（端口 0 时取实际绑定端口），客户端通过解析后的端点地址 `ip:port` 得到同一命名空间。
-- 每次调用建立一对**调用通道**（请求方向、响应方向），通道承载流内帧；调用通道由客户端生成全局唯一标识 `channel_id = (client_instance_id: u64, call_id: u64)`（`client_instance_id` 来自 `getrandom`，避免同主机多客户端冲突）：
-  - 请求通道（client→server）：客户端打开/发布 `call_id` 对应的请求通道，服务端发现并接入；
-  - 响应通道（server→client）：服务端在接受调用后创建响应通道，客户端接入；
-  - 通道命名：`fh_rpc/<namespace>/<port>/c/<client_instance_id>/<call_id>/req` 与 `.../resp`（实现使用 iceoryx2 的 service name 机制；具体服务构建 API 以实现阶段验证后的 iceoryx2 固定版本为准）。
-- 通道复用：实现维护一个有界通道池（`ipc.max_concurrent_channels`，默认 256），对已结束调用及时回收/复用通道资源；超过上限时拒绝新调用并返回 `ResourceExhausted`（与 TCP 并发流上限语义一致）。
-- 数据面与控制面分离：数据面为共享内存样本（`PREAMBLE`/`MESSAGE`/`STATUS` 流内帧）；控制面为小型固定结构控制消息（调用打开/取消/停止发送/通道关闭），使用同一通道的控制端点或独立小型控制样本，保证取消可及时送达。
-- 实现说明（v1.4）：每个调用实际建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、`FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、`FIN`、取消）；频道服务名沿用 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/<call_id>/{req|resp|c2s|s2c}`。服务端另在 `fh_rpc/<namespace>/<port>/inbox` 上接收客户端发现消息（`client_instance_id` + `call_id`），据此接入/创建通道并在达到 `max_concurrent_channels` 时回送 `ResourceExhausted` 状态。数据面与控制面的有界队列均通过信用令牌实现异步等待背压（初始令牌数 = `channel_queue_capacity`），接收端每消费一个样本归还一个 `CREDIT`，发送端在无令牌时异步挂起而不丢弃样本。
+- 每次调用使用一对**调用逻辑通道**（请求方向、响应方向），通道承载流内帧；调用逻辑通道由客户端生成全局唯一标识 `channel_id = (client_instance_id: u64, call_id: u64)`（`client_instance_id` 来自 `getrandom`，避免同主机多客户端冲突）：
+  - 请求方向（client→server）：客户端在物理 slot 的 `req` 端点发布该调用样本，服务端按 PREAMBLE 接入；
+  - 响应方向（server→client）：服务端在物理 slot 的 `resp` 端点发布响应样本，客户端按 `channel_id` 匹配当前调用；
+  - 逻辑通道与物理 slot 分离：物理 slot 维护四个 iceoryx2 发布-订阅服务，调用结束后 slot 回到有界池复用于后续调用；每次调用的流控信用、控制状态与信封 `channel_id` 独立初始化，保证调用语义隔离。
+- 通道复用：实现维护一个有界通道 slot 池（`ipc.max_concurrent_channels`，默认 256），对已结束调用及时回收/复用 slot 资源；超过上限时拒绝新调用并返回 `ResourceExhausted`（与 TCP 并发流上限语义一致）。客户端与服务端均按 slot 持久化端口与订阅者，slot 空闲超过 `ipc.channel_idle_timeout`（默认 30s）或对端发布者消失时回收；客户端在等待响应期间持有共享内存样本（`DocBuf`）时通过借用计数阻止该 slot 被复用，并在检出时校验发布者存活。
+- 数据面与控制面分离：数据面为共享内存样本（`PREAMBLE`/`MESSAGE`/`STATUS` 流内帧）；控制面为小型固定结构控制消息（调用打开/取消/停止发送/通道关闭），使用同一 slot 的独立控制端点样本，保证取消可及时送达。
+- 实现说明（v1.5）：每个物理 slot 建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、请求 `FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、响应 `FIN`、取消）；slot 服务名为 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/s<slot_id>/{req|resp|c2s|s2c}`。客户端在 `fh_rpc/<namespace>/<port>/inbox` 发送 28 字节发现消息 `Discovery { magic, client_instance_id: u64, call_id: u64, slot_id: u64 }`，服务端按 `(client_instance_id, slot_id)` 去重接入并创建/打开 slot；达到 `max_concurrent_channels` 时以 `ResourceExhausted` 状态拒绝（不建立持久 slot）。数据面与控制面通过信用令牌实现异步等待背压（每调用初始令牌数 = `channel_queue_capacity`，接收端每消费一个样本归还一个 `CREDIT`，发送端在无可用 token 时异步挂起）；跨控制/数据通道的 `FIN` 与数据样本采用到达竞态重查，服务端对 slot 切换窗口内提前到达的控制消息做有界暂存并在下一调用匹配后应用，避免丢失 `FIN`/`CREDIT`。
 
 #### 6.10.2 调用信封（IPC Envelope）
 
@@ -836,25 +837,26 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 ```
 
 - 每个样本的 `payload_len` 与 iceoryx2 样本实际长度必须一致且不超过对应 `max_message_size` / `max_status_detail_size` 限制，否则丢弃该样本并记录协议错误（不 panic）；样本超限在发送侧本地返回 `ResourceExhausted`。实现将 `ipc.sample_payload_limit` 作为单个流内帧载荷（不含 16 字节信封头与 6 字节流内帧头）的上限校验。
-- IPC 下不使用 `STREAM_DATA`/`STREAM_FIN` 等多路复用帧：逻辑流由通道边界天然隔离，每个样本对应一个流内帧或控制消息；四种调用模式仍使用相同的 PREAMBLE/MESSAGE/STATUS 顺序与 `call_id` 字段。
+- IPC 下不使用 `STREAM_DATA`/`STREAM_FIN` 等多路复用帧：逻辑流由调用通道边界天然隔离，每个样本对应一个流内帧或控制消息；四种调用模式仍使用相同的 PREAMBLE/MESSAGE/STATUS 顺序与 `call_id` 字段。
 - 版本校验：`envelope_ver != 1` 或 `PREAMBLE` 内 `proto_version` 不支持 → 按 `Unimplemented` 返回错误并关闭/销毁通道，不做降级。
+- 信封 `channel_id` 始终为逻辑调用标识（`channel_id_for(client_instance_id, call_id)`），与物理 `slot_id` 无关；同一 slot 上的不同调用通过 `channel_id` 区分，旧调用残留样本/控制消息因通道 ID 不匹配被安全丢弃。`Discovery` 不计入调用信封，固定 28 字节：`magic: 4`（`FHDS`）、`client_instance_id: u64 LE`、`call_id: u64 LE`、`slot_id: u64 LE`。
 
 #### 6.10.3 零拷贝与数据路径
 
 - **接收零拷贝**：客户端/服务端从 iceoryx2 收到共享内存样本后，直接以样本的 `&[u8]` 切片（`frame_bytes` 部分）作为 `Decode<'de>` 的输入进行 FhBin 解码；`Doc<'a>` 直接借用共享内存中的文本/二进制/对象键，无需网络层拷贝。样本生命周期由 `Doc`/调用状态持有，直到解码与业务访问结束后释放。
 - **发送路径**：`Encode` 结果写入 iceoryx2 loaned 共享内存样本（`loan` → 写入信封与流内帧 → `publish/send`）；内容只需在生产者处写入一次，消费者直接读取同一共享内存。若自定义 `Encode` 仅能写入 `Vec<u8>`，允许一次拷贝回退，不改变契约。
-- **背压**：每个调用的通道配置有界队列（`ipc.channel_queue_capacity`，默认 64 个样本；受 `max_message_size` 与 iceoryx2 样本配置共同约束；subscriber 缓冲与 publisher 可借样本数匹配）。发送方在通道无可投递空间/无可借样本时异步等待（**不丢弃最旧样本**——配置 iceoryx2 的溢出策略为阻塞/不可投递时阻塞；若所用 iceoryx2 版本无法保证阻塞语义，则通过控制端点实现信用令牌等待），等待期间响应截止时间与取消信号；达到截止时间返回 `DeadlineExceeded`。由于每个调用独立通道，单调用背压不影响其他调用。
-- **取消**：通过控制消息 `CANCEL`/`STOP_SENDING(error_code)` 通知对端，对端处理任务 drop 并释放通道与共享内存样本；客户端丢弃调用 future 时发送取消控制消息并关闭本端通道；尽力通知语义与 TCP 一致（见 9.2）。
-- **对端退出与清理**：iceoryx2 服务连接状态变化/发布者消失时，进行中的调用以 `Unavailable` 结束（或若已收到 STATUS 则按 STATUS 结束），并回收通道与样本资源；服务端定期/事件驱动清理过期通道（`ipc.channel_idle_timeout`，默认 30s），防止崩溃客户端遗留资源。
+- **背压**：每个 slot 的请求/响应方向配置有界队列（`ipc.channel_queue_capacity`，默认 64 个样本；受 `max_message_size` 与 iceoryx2 样本配置共同约束；subscriber 缓冲与 publisher 可借样本数匹配），发送前等待本调用信用 token 且要求样本实际投递（零接收者/满队列时重试，不静默丢弃）。发送方在通道无可投递空间/无可借样本时异步等待（**不丢弃最旧样本**；通过控制端点信用令牌等待），等待期间响应截止时间与取消信号；达到截止时间返回 `DeadlineExceeded`。并发调用占用不同 slot（或同 slot 串行轮换），慢调用背压只占用其 slot，不影响其他 slot 上的调用。
+- **取消**：通过控制消息 `CANCEL`/`STOP_SENDING(error_code)` 通知对端，对端处理任务 drop 并释放调用与共享内存样本；客户端丢弃调用 future 时发送取消控制消息并结束本端调用状态；被拒绝通道的客户端控制发送按最佳努力处理，尽力通知语义与 TCP 一致（见 9.2）。
+- **对端退出与清理**：iceoryx2 服务连接状态变化/发布者消失时，进行中的调用以 `Unavailable` 结束（或若已收到 STATUS 则按 STATUS 结束），并回收调用与样本资源；客户端检出 slot 时校验发布者存活，失败则新建 slot；服务端定期/事件驱动清理空闲 slot（`ipc.channel_idle_timeout`，默认 30s），防止崩溃客户端遗留资源。
 
 #### 6.10.4 IPC 与 TCP 调用语义对照
 
 | 语义 | TCP 绑定 | iceoryx2 IPC 绑定 |
 |---|---|---|
 | 一元调用 | 双向逻辑流（逻辑流 ID + PREAMBLE） | 单对请求/响应通道，请求/响应信封 |
-| 服务端流/客户端流/双向流 | 一对单向逻辑流（`call_id` 关联） | 一对请求/响应通道（天然按调用隔离） |
+| 服务端流/客户端流/双向流 | 一对单向逻辑流（`call_id` 关联） | 一对请求/响应方向（slot 复用但 `channel_id` 按调用隔离） |
 | 消息边界 | 流内帧长度前缀（跨 MuxFrame 重组） | 一个样本对应一个流内帧/控制消息 |
-| 流控与背压 | 每流/连接接收窗口信用 | 每调用通道有界队列 + 阻塞投递 |
+| 流控与背压 | 每流/连接接收窗口信用 | slot 通道有界队列 + 信用令牌阻塞投递 |
 | 取消 | `STREAM_RESET`/`STOP_SENDING` MuxFrame | `CONTROL` 消息 + 通道关闭 + 服务断开感知 |
 | 截止时间 | PREAMBLE `deadline_remaining_ms` | PREAMBLE `deadline_remaining_ms`（相同语义） |
 | 状态码与详情 | STATUS 帧 | STATUS 帧（同一编码） |
@@ -1309,16 +1311,16 @@ struct EndpointEntry {
 
 | 对象 | 策略 | 目标 |
 |---|---|---|
-| 空闲端点 | `Server`/`Client` 仅持有 `TcpListener`/可选 iceoryx2 端点句柄、注册表、配置、LB/Resolver/选择器状态；无预分配大缓冲（IPC 通道池按需分配或少量预置，受 `max_concurrent_channels` 约束） | < 256 KB（不含进程外共享内存） |
-| 每在途调用额外堆分配 | ① 分发 future 的 `Box::pin`（1 次）；② 连接池/登记表条目（Unary 路径不进入流式挂起表）；流式路径额外 `Arc<CallState>`（1 次） | ≤ 2 次 |
-| 编码缓冲 | 每个连接/任务维护 `BufferPool`（`Vec<u8>` 复用）；响应编码借用后归还 | 稳态 0 新增 |
+| 空闲端点 | `Server`/`Client` 仅持有 `TcpListener`/可选 iceoryx2 端点句柄、注册表、配置、LB/Resolver/选择器状态；无预分配大缓冲（IPC slot 池按需创建，受 `max_concurrent_channels` 约束） | < 256 KB（不含进程外共享内存与第三方 iceoryx2 节点/服务元数据） |
+| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；TCP 读端/编码批次与异步原语分配另见 `BENCHMARKS.md` 计数分配器实测 | ≤ 2 次（调用状态口径；总堆分配口径当前偏高并记录偏差） |
+| 编码缓冲 | 一元调用将 PREAMBLE/MESSAGE/STATUS 等帧合并为单次写入批次；后续可复用连接/任务级 `BufferPool`（`Vec<u8>`） | 稳态尽量 0 新增（当前每批次分配，偏差见基准报告） |
 | 解码 | `Doc`/`DocBuf` 零拷贝借用 `Bytes` 帧负载，无中间 `Vec` | 0 拷贝 |
 | 帧读缓冲 | 多路复用层读任务将 `STREAM_DATA` 载荷以 `Bytes` 片段挂入逻辑流的受窗口约束缓冲；流内帧读取直接消费片段，跨片段帧用 `BytesMut` 拼接一次 | 仅跨片段时 1 次 |
 
 ### 12.2 热路径优化点
 
-- 一元热路径（客户端）：`pick endpoint`（无锁读）→ 取 `Ready` 连接（无锁读/快速路径）→ 生成 `call_id`（原子）→ 编码到复用缓冲 → 写 PREAMBLE 与帧 → 读响应 → 解码 → 状态检查。避免不必要的 channel 与 spawn（客户端一元调用直接在调用方任务上驱动）。
-- 服务端一元路径：任务 spawn 是必要的隔离/panic 边界；除 `Box::pin` 外不额外分配调用状态对象（把 `call_id`、deadline 等放入任务栈上局部变量）。
+- 一元热路径（客户端）：端点缓存返回 `Arc<Vec<EndpointEntry>>`（单端点无候选 Vec 分配）→ 取 `Ready` 连接 → 生成 `call_id`（原子）→ 编码 PREAMBLE/MESSAGE → 单次写批次发送（含 `STREAM_FIN`）→ 读响应 → 解码 → 状态检查。避免不必要的 channel 与 spawn（客户端一元调用直接在调用方任务上驱动）；`STREAM_OPEN` 分配在串行化打开锁内按 ID 顺序入队，保证并发调用下服务端接收到的流 ID 单调递增。
+- 服务端一元路径：任务 spawn 是必要的隔离/panic 边界；除 `Box::pin` 外不额外分配调用状态对象（把 `call_id`、deadline 等放入任务栈上局部变量）。一元响应 MESSAGE 在 `unary_response_buf` 暂存，与 STATUS + `STREAM_FIN` 合并为单次写入批次，减少写确认与调度切换。TCP 读端使用 16 KiB `BufReader` 缓冲以合并帧头/载荷读取；IPC 端通过 slot 池复用 iceoryx2 服务与端口。
 - 帧头固定 6 字节，使用小端手写读写（`to_le_bytes`），避免 `serde`/反射类开销；IPC 信封头同样固定小端手写，共享内存样本接收路径不做中间缓冲复制。
 - `Bytes`/`BytesMut` 的共享切片使响应文档无需复制即可编码；`DocBuf` 持有 `Bytes` 不复制。
 - 编码与解码热路径全部在编译期内联友好；不使用 `dyn Any` 之外的动态分派（分发仅一次函数指针调用）。
@@ -1331,8 +1333,8 @@ struct EndpointEntry {
 
 ### 12.4 基准与性能目标（对应 PRD 6.1）
 
-- 基准脚本置于 `benches/`（M1 加入），用 criterion（dev-dependency）运行：一元延迟（同主机 IPC 与回环 TCP 分别测量、< 1 KB）、一元吞吐（单连接/单 IPC 通道）、流式吞吐（单向流持续发送）、编解码开销对比 fh_data 自身基准、内存占用（分配计数用自定义 global allocator 计数或 `dhat` 仅在基准构建启用）。
-- 6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；实测环境、复现命令、结果与偏差原因见 [`BENCHMARKS.md`](BENCHMARKS.md)。
+- 基准脚本置于 `benches/rpc_bench.rs`（criterion）：一元顺序延迟、32 并发在途吞吐、单向/双向流式（小消息 32×1KB 与大消息 8×16KB / 8×64KB 两种口径）、编解码开销对比 fh_data 自身基准；内存占用由 `examples/alloc_probe.rs`（基准辅助 `GlobalAlloc` 计数探针，审查边界见报告）测量空闲端点存活字节与稳态每调用分配次数。
+- 6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；2026-12-17 优化后重新测量结果、并发吞吐/大消息流式口径与偏差原因见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 ---
 
@@ -1413,14 +1415,14 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 | # | 问题 | 裁决 | 依据 |
 |---|---|---|---|
 | 1 | 无元数据约束下如何关联客户端/服务端 Span | 在 PREAMBLE 中增加框架私有固定字段 `trace_context`（`trace_id`/`span_id`/`trace_flags`，25 字节），由框架运行时生成并写入 Span 字段（`fh.trace_id`/`fh.span_id`/`fh.parent_span_id`）与 PREAMBLE；`propagate_trace_context=false` 时不注入，服务端 Span 为根 Span | 不引入任何业务可写的通用键值字段，不暴露 API；字段为固定结构，不具备携带业务参数的表达能力（满足 BR-12）；不依赖 `tracing-subscriber` 或外部 OTel 桥接（FR-13.6） |
-| 2 | 流式帧边界与流控：显式消息边界还是长度前缀 + 流控 | 调用协议统一为**显式消息边界（流内帧长度前缀）**；TCP 绑定由多路复用层每流/连接窗口信用流控承担背压；IPC 绑定由每调用独立通道的有界样本队列承担背压；不引入消息级流控协议 | 长度前缀提供边界与畸形输入校验（IPC 样本边界进一步天然隔离消息）；TCP 流控与 IPC 通道队列分别满足 BR-03 且状态机可测；基准阶段若发现小消息开销显著仅调整实现（不破坏线格式兼容性） |
+| 2 | 流式帧边界与流控：显式消息边界还是长度前缀 + 流控 | 调用协议统一为**显式消息边界（流内帧长度前缀）**；TCP 绑定由多路复用层每流/连接窗口信用流控承担背压；IPC 绑定由通道 slot 池的有界样本队列与每调用信用令牌承担背压；不引入消息级流控协议 | 长度前缀提供边界与畸形输入校验（IPC 样本边界进一步天然隔离消息）；TCP 流控与 IPC 通道队列分别满足 BR-03 且状态机可测；基准阶段若发现小消息开销显著仅调整实现（不破坏线格式兼容性） |
 | 3 | 性能数字校准 | 第 12.4 节基准体系在 M1 建立，6.1 节数字作为初稿目标；校准结果回填 PRD 并保留历史记录 | 与 PRD M1 里程碑一致 |
 | 4 | 单消息大小上限 | MESSAGE 载荷默认 **64 MiB**、可配置上限 `u32::MAX` 字节；STATUS 固定开销最大 522 字节，详情文档默认上限 64 KiB、可配至 `u32::MAX - 522`；FhBin 文档结构上限仍遵循 fh_data 的 4 GiB / 深度 128 | 帧长度字段 u32，按帧类型分别校验避免加法溢出；默认值限制单次分配峰值，大载荷推荐流式多消息；与 AC-11/内存预算一致 |
 | 5 | TCP 传输如何承载多条独立 RPC 与独立流控（PRD v1.2） | 在 TCP 之上实现**轻量多路复用层**：22 字节连接前导 + 14 字节固定头 MuxFrame + 逻辑流 ID 空间 + 每流/连接窗口信用流控（含重置/丢弃信用回收与连接级公平性边界）；四种模式流布局保持不变（一元双向逻辑流，流式一对单向逻辑流） | 保留 PRD 核心能力（单连接多并发、独立流取消、不丢消息背压、无界缓冲防护）；不引入 HTTP/2 等重量级协议栈依赖（PRD 6.4.3 依赖最小化） |
 | 6 | 传输安全如何在 TCP 上落地（PRD v1.2） | 直接使用**明文 TCP**，不提供 `CryptoConfig`；TLS/加密/鉴权由调用方或部署层（TLS 终止代理、服务网格、VPN、应用层鉴权）承担；IPC 依赖操作系统共享内存权限 | 与 PRD “不内置 TLS、认证与加密”的边界一致；避免此前 QUIC 强制 TLS 1.3 握手带来的匿名模式语义歧义 |
 | 7 | 同主机 IPC 与跨主机 TCP 如何统一并自动选择（PRD v1.4） | 调用协议（PREAMBLE/MESSAGE/STATUS/状态码/取消/截止时间）置于传输绑定之上共享；同主机走 iceoryx2 每调用独立通道（有界队列背压、共享内存零拷贝解码）；跨主机走 TCP + 多路复用；选择器按 `EndpointScope`（loopback/本机地址枚举）+ iceoryx2 服务探测自动选择，`TransportMode::{Auto,Tcp,Ipc}` 显式覆盖，IPC 不可用按配置回退 TCP 或报错，判定不确定保守走 TCP | 同时满足同主机低延迟零拷贝与跨主机可达性；IPC 通道隔离天然避免 TCP 连接级窗口公平性问题；纯逻辑选择器可单测全部环境矩阵；`ipc` 可选 feature 保证平台兼容（6.10、8.4–8.6） |
 
-**传输层变更说明（PRD v1.2）**：传输层已由 QUIC（quinn）整体切换为 TCP + 框架内置轻量多路复用层。原先为适配 QUIC 强制 TLS 1.3 握手而设计的 `CryptoConfig::Anonymous` 匿名自签证书方案随之移除：TCP 无传输层加密强制要求，默认即真正的明文 TCP，安全声明更简单直接。需要明确的代价：TCP 网络层丢包会导致同一连接上的所有逻辑流在传输层发生队头阻塞（不同于 QUIC 的每流独立丢包恢复），这是 TCP 的固有限制；逻辑流层的窗口流控仍保证应用层慢流不会无界占用缓冲；连接窗口充足时慢流不阻塞其他流，连接窗口耗尽时形成连接级背压（见 6.9.2），重置/丢弃会立即归还连接信用而不泄漏。**同主机场景**默认通过 iceoryx2 共享内存 IPC 规避内核网络栈与上述连接级共享窗口问题（每调用独立通道）；跨主机仍为 TCP。若未来需要多连接分摊队头阻塞，可在客户端连接池内按调用哈希扩展多条 TCP 连接，不影响线格式。
+**传输层变更说明（PRD v1.2）**：传输层已由 QUIC（quinn）整体切换为 TCP + 框架内置轻量多路复用层。原先为适配 QUIC 强制 TLS 1.3 握手而设计的 `CryptoConfig::Anonymous` 匿名自签证书方案随之移除：TCP 无传输层加密强制要求，默认即真正的明文 TCP，安全声明更简单直接。需要明确的代价：TCP 网络层丢包会导致同一连接上的所有逻辑流在传输层发生队头阻塞（不同于 QUIC 的每流独立丢包恢复），这是 TCP 的固有限制；逻辑流层的窗口流控仍保证应用层慢流不会无界占用缓冲；连接窗口充足时慢流不阻塞其他流，连接窗口耗尽时形成连接级背压（见 6.9.2），重置/丢弃会立即归还连接信用而不泄漏。**同主机场景**默认通过 iceoryx2 共享内存 IPC 规避内核网络栈与上述连接级共享窗口问题（逻辑按调用隔离、物理 slot 池复用）；跨主机仍为 TCP。若未来需要多连接分摊队头阻塞，可在客户端连接池内按调用哈希扩展多条 TCP 连接，不影响线格式。
 
 ---
 

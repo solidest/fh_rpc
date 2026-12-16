@@ -10,6 +10,19 @@
 
 ## [未发布]
 
+### 性能与实现优化（PRD v1.6、DESIGN v1.5，2026-12-17）
+
+- **IPC 通道 slot 池化**：将物理 iceoryx2 服务从“每调用创建/销毁”改为按 `(client_instance_id, slot_id)` 持久化的有界通道 slot 池；逻辑 `channel_id` 仍按调用唯一，`Discovery` 扩展为 28 字节（`FHDS` magic + client/call/slot id）。同一 slot 上每次调用独立初始化信用与控制状态；客户端借用计数阻止仍被 `DocBuf` 持有的共享内存样本所在 slot 被复用，并在检出时校验发布者存活；空闲 slot 超时回收并可在下一调用重建。修复池化切换窗口内的控制消息丢失（服务端有界 pending 暂存）、控制/数据跨通道 `FIN` 与数据帧到达竞态（接收端重查一次）、样本零接收者重试不静默丢弃，以及 `c2s` 未建订阅者时拒绝通道控制最佳努力处理。IPC 一元延迟由 ~9.3 ms 降至 ~20 µs，流式吞吐提升至 GiB/s 量级。
+- **TCP 热路径优化**：一元请求 `PREAMBLE/MESSAGE/STREAM_FIN` 与服务端一元响应 `MESSAGE/STATUS/STREAM_FIN` 合并为单次写入批次（`MuxConnection::send_frames_ack` / `MuxStream::send_frames_and_finish`）；读端使用 16 KiB `BufReader`；连接级 `WINDOW_UPDATE` 按半窗口批处理；客户端端点缓存改为 `Arc<Vec<EndpointEntry>>` 且单端点选择不构造候选 `Vec`；并发 `STREAM_OPEN` 通过打开锁保证流 ID 单调入队（修复并发调用下服务端拒绝乱序流 ID 的问题）；连接关闭时优先排空已入队响应帧再上报关闭错误（修复优雅关闭/快速关闭竞态）。TCP 一元顺序延迟 ~60 µs → ~35 µs，32 并发吞吐 ~78k 次/秒，大消息流式 ~0.8–1.0 GiB/s。
+- **内存/分配探针**：新增 `fh_rpc/examples/alloc_probe.rs`（基准辅助计数 `GlobalAlloc`，审查边界见 `docs/BENCHMARKS.md` §6），量化空闲端点存活字节与稳态每调用分配；TCP 空闲端点约 13.8 KB，IPC Server 端点含 iceoryx2 运行时约 1.47 MB（偏差记录于报告）。
+- **测试与 CI**：新增集成测试覆盖连接窗口背压与恢复、keepalive 保活、优雅关闭排空在途调用、IPC slot 空闲超时后重绑、重复流取消后的信用健康；新增 `.github/workflows/ci.yml`（固定 Rust 1.95.0，fmt/clippy/all-features/no-default-features/macros/ipc 测试矩阵、bench 编译、nightly cargo-fuzz smoke、短采样基准与 alloc_probe 校准）。
+
+### 文档
+
+- 更新 `docs/PRD.md` v1.5 → v1.6：同步 6.1 节最新性能校准口径与偏差；澄清 IPC “逻辑按调用隔离、物理 slot 池复用”表述（BR-02/BR-09、开放问题 2/7）。
+- 更新 `docs/DESIGN.md` v1.4 → v1.5：同步 IPC slot 池服务命名/28 字节发现消息/复用安全机制、TCP 批量化与读缓冲、资源预算与实测口径；同步 `README.md`、`CLAUDE.md` 版本与说明。
+- 更新 `docs/BENCHMARKS.md` 至 2.0：新环境/命令、优化前后对比、并发与大消息流式口径、`alloc_probe` 结果与未达标项偏差。
+
 ### 新增（0.1.0 实现交付）
 
 - 实现 `fh_rpc` 核心库：`RpcError`/`StatusCode`、消息编解码契约与内建类型、流内帧/PREAMBLE/STATUS/连接前导/MuxFrame/IPC 信封编解码、TCP 多路复用（逻辑流、每流/连接窗口信用流控、重置/取消/迟到数据信用回收）、iceoryx2 IPC 后端（每调用 `req/resp/c2s/s2c` 通道 + inbox 发现、有界样本队列信用背压、共享内存样本零拷贝解码、对端退出与遗留通道清理）、端点并发/速率拒绝、截止时间与取消、panic 兜底、连接池/退避重连、Resolver/LoadBalancer（RoundRobin、Random）/被动+主动健康检查、原生 tracing Span/事件、`serde-adapter`。
