@@ -3,9 +3,9 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.4 |
-| 文档版本 | v1.3 |
-| 状态 | 草案（待评审） |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.5 |
+| 文档版本 | v1.4 |
+| 状态 | 已实现同步 |
 | 日期 | 2026-12-16 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
 
@@ -17,6 +17,7 @@
 | v1.1 | 2026-12-16 | 传输层由 QUIC（quinn）改为 TCP + 框架内置轻量多路复用层：新增连接前导、多路复用帧、逻辑流生命周期、每流/连接窗口信用流控（6.2、6.9 节）；重写第 7、8 章为 TCP 连接与运行时设计；移除 `CryptoConfig`/匿名 TLS 方案，默认明文 TCP；同步错误映射、资源预算、鲁棒性、测试与开放问题裁决。 |
 | v1.2 | 2026-12-16 | 文档审阅修正：流式方法类型参数化（`RequestStream<Req>`/`ResponseSink<Resp>`）与客户端流式 async API；PREAMBLE `trace_context` 25 字节布局与总长上限；未知版本/模式统一使用 `0x07 UNIMPLEMENTED` 并定义 STATUS/RESET 优先级；修正连接窗口公平性表述与重置流信用回收规则；统一 `max_mux_frame_payload` 发送配置/接收硬上限；重写 `max_message_size`/STATUS 上限与溢出处理；`DocBuf::as_doc` 替代不可实现的 `Deref`；明确分发 future 生命周期方案；修正 `RpcError` 大小/分配与 `raw_code`；移除 `PropagatorLayer`/`tracing-subscriber` 依赖并改为框架字段关联；新增 Cargo feature 表；补全 MuxFrame flags/控制帧长度/校验规则、连接前导拒绝原因、配置边界、健康检查字段、Random 种子、截止时间饱和处理、大端编译期报错；清理编辑残留与里程碑/Stub 路径不一致。 |
 | v1.3 | 2026-12-16 | 传输层升级为自适应双传输：新增统一传输抽象与传输选择器（6.10、8.4、8.5 节）；同主机使用 iceoryx2 共享内存 IPC 绑定（调用信封、每调用独立通道、零拷贝解码、有界队列背压、取消与进程退出清理）；跨主机保留 TCP 多路复用绑定；新增 `TransportMode`/`IpcConfig` 配置、平台兼容与 feature `ipc`、自动选择/回退算法、依赖与鲁棒性/测试/追溯矩阵更新；新增开放问题裁决第 7 项。 |
+| v1.4 | 2026-12-16 | 实现同步与基准校准：补充 IPC 通道服务布局（`req/resp/c2s/s2c` + `<ns>/inbox` 发现）与内部 `CREDIT` 控制消息（`reserved` 携带信用数）；说明 `RequestStream<Req>::next()` 返回 `Req`（流式请求 `Doc` 以拥有缓冲解码保生命周期安全）；明确 `ipc.sample_payload_limit` 按流内帧载荷上限校验；说明 Span 元数据静态名 `fh_rpc.client`/`fh_rpc.server`（完整逻辑名见 `span.name` 字段），健康探测在客户端与服务端均不创建调用级 Span；补充基准报告 [`BENCHMARKS.md`](BENCHMARKS.md) 引用；对应 PRD v1.5。 |
 
 ---
 
@@ -296,6 +297,7 @@ pub enum Origin {
 - 入参为 `RequestStream<Req>`、无 `tx` → ClientStream；
 - 两者都有 → Bidi。
 - 所有出现的 `Req`/`Resp` 必须是具体消息类型（可带生命周期参数，如 `Doc<'a>`），且分别满足 `Decode`/`Encode`（及 `ServerMessage`/`DecodeOwned`）约束；泛型参数缺失（直接写 `ResponseSink`/`RequestStream`）为编译错误。
+- 实现说明：`RequestStream<Req>` 为流式请求接收端，`next()` 返回 `Option<Result<Req, RpcError>>`。由于安全 Rust 无法让返回的借用视图指向 `&mut self` 内部缓冲，流式请求的 `Doc<'a>` 消息由拥有缓冲（`fh_data::decode_owned`）解码为 `Doc<'static>` 并协变为请求生命周期；非流式请求及响应侧 `DocBuf` 仍保持零拷贝（持有 `Bytes` 切片或 iceoryx2 共享内存样本，经 `as_doc()` 访问）。
 
 ### 4.2 宏的输入与展开
 
@@ -368,7 +370,7 @@ pub trait DeviceControl {
    ```
 
    每个方法在分发函数内以 `async move` 块完成：按模式读取请求消息——**请求载荷（`Bytes`/`Vec<u8>`）在读入后由该 `async` 块自身持有** → 在块内 `Decode::decode(&buf)` 得到零拷贝 `Doc<'a>` → 调用业务实现并 `await` → 写响应帧/状态帧。由于缓冲与借用它的 `Doc` 同处于这一个由 `Box::pin` 装箱的 future 内部，Rust 生成的状态机（编译器内部实现的自引用）允许借用跨越 `.await`，而对外类型仍满足 `'static`；**不需要自引用结构体或 `unsafe`**。分发入口不得把借用局部变量（声明在 future 外部）的 `Doc` 传入装箱 future；生成的代码由宏保证这一点，手工实现 `DispatchFn` 时须遵守同一约束。
-   - `RequestStream<Req>::next()` 采用同类方案：内部接收缓冲由流状态持有，返回的 `Req` 借用该缓冲并受 `&mut self` 借用约束，下一次读取前必须释放。
+   - `RequestStream<Req>::next()` 返回拥有解码结果 `Req`（`Doc<'_>` 由 `fh_data::decode_owned` 构造，保持安全 Rust 生命周期约束）；流式请求方向不要求多次借用同一缓冲，因而不需要自引用结构。
    - **每次调用一次 `Box::pin`（1 次堆分配），这是每在途调用额外分配预算（PRD 6.1：≤ 2 次）的主要构成。**
 
 宏不执行类型系统之外的推断、不解析其他文件、不做运行时反射。**禁用/不写宏时**，用户可手工实现 `ServiceDescriptor` 与 `DispatchFn`（均为公共 API），框架行为完全一致（对应 AC-01）。
@@ -812,6 +814,7 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
   - 通道命名：`fh_rpc/<namespace>/<port>/c/<client_instance_id>/<call_id>/req` 与 `.../resp`（实现使用 iceoryx2 的 service name 机制；具体服务构建 API 以实现阶段验证后的 iceoryx2 固定版本为准）。
 - 通道复用：实现维护一个有界通道池（`ipc.max_concurrent_channels`，默认 256），对已结束调用及时回收/复用通道资源；超过上限时拒绝新调用并返回 `ResourceExhausted`（与 TCP 并发流上限语义一致）。
 - 数据面与控制面分离：数据面为共享内存样本（`PREAMBLE`/`MESSAGE`/`STATUS` 流内帧）；控制面为小型固定结构控制消息（调用打开/取消/停止发送/通道关闭），使用同一通道的控制端点或独立小型控制样本，保证取消可及时送达。
+- 实现说明（v1.4）：每个调用实际建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、`FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、`FIN`、取消）；频道服务名沿用 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/<call_id>/{req|resp|c2s|s2c}`。服务端另在 `fh_rpc/<namespace>/<port>/inbox` 上接收客户端发现消息（`client_instance_id` + `call_id`），据此接入/创建通道并在达到 `max_concurrent_channels` 时回送 `ResourceExhausted` 状态。数据面与控制面的有界队列均通过信用令牌实现异步等待背压（初始令牌数 = `channel_queue_capacity`），接收端每消费一个样本归还一个 `CREDIT`，发送端在无令牌时异步挂起而不丢弃样本。
 
 #### 6.10.2 调用信封（IPC Envelope）
 
@@ -829,9 +832,10 @@ EnvelopeHeader:
 
 STREAM_FRAME 载荷：一个完整的 StreamFrame（PREAMBLE/MESSAGE/STATUS，见 6.2.4）；IPC 下按帧一消息发送，MESSAGE 一帧一样本
 CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CLOSE), error_code: u32 LE, reserved: u32 }
+  内部实现额外使用 kind = 0x06 (CREDIT)，reserved 携带信用令牌数量（实现细节，见 6.10.1 实现说明）。
 ```
 
-- 每个样本的 `payload_len` 与 iceoryx2 样本实际长度必须一致且不超过对应 `max_message_size` / `max_status_detail_size` 限制，否则丢弃该样本并记录协议错误（不 panic）；样本超限在发送侧本地返回 `ResourceExhausted`。
+- 每个样本的 `payload_len` 与 iceoryx2 样本实际长度必须一致且不超过对应 `max_message_size` / `max_status_detail_size` 限制，否则丢弃该样本并记录协议错误（不 panic）；样本超限在发送侧本地返回 `ResourceExhausted`。实现将 `ipc.sample_payload_limit` 作为单个流内帧载荷（不含 16 字节信封头与 6 字节流内帧头）的上限校验。
 - IPC 下不使用 `STREAM_DATA`/`STREAM_FIN` 等多路复用帧：逻辑流由通道边界天然隔离，每个样本对应一个流内帧或控制消息；四种调用模式仍使用相同的 PREAMBLE/MESSAGE/STATUS 顺序与 `call_id` 字段。
 - 版本校验：`envelope_ver != 1` 或 `PREAMBLE` 内 `proto_version` 不支持 → 按 `Unimplemented` 返回错误并关闭/销毁通道，不做降级。
 
@@ -1048,7 +1052,7 @@ pub struct HealthCheckConfig {
 | `unhealthy_threshold` / `healthy_threshold` / `passive_unhealthy_threshold` | 2 / 1 / 3 | 1 ..= u32::MAX |
 | `ipc.max_concurrent_channels` | 256 | 1 ..= 65535 |
 | `ipc.channel_queue_capacity` | 64 | 1 ..= 4096 |
-| `ipc.sample_payload_limit` | 64 MiB | 1 ..= `max_message_size` 对应的帧上限（超界配置错误） |
+| `ipc.sample_payload_limit` | 64 MiB | 1 ..= `max_message_size` 对应的帧上限（超界配置错误）；默认值 64 MiB 在仅调小 `max_message_size` 时仍视为有效，框架按帧载荷上限校验 |
 | `ipc.channel_idle_timeout` | 30s | > 0 |
 
 - 服务端/客户端均提供 `with_tcp`、`with_mux`、`with_ipc` 便捷构造闭包，可直接调整字段。
@@ -1260,6 +1264,8 @@ struct EndpointEntry {
 | 客户端 | `fh_rpc.client <Service>/<method>` | `rpc.system="fh_rpc"`, `rpc.transport="tcp"\|"ipc"`, `rpc.service`, `rpc.method`, `rpc.call_mode`, `rpc.call_id`, `rpc.status_code`, `rpc.success`, `rpc.duration_ms`, `fh.trace_id`, `fh.span_id`, `fh.parent_span_id` |
 | 服务端 | `fh_rpc.server <Service>/<method>` | 同上（服务端从接入入口确定 `rpc.transport`；`rpc.status_code`/`success`/`duration_ms` 在结束时记录） |
 
+> 实现说明（v1.4）：`tracing` 的 Span 元数据名称在 callsite 上必须为静态字符串，因此元数据名固定为 `fh_rpc.client` / `fh_rpc.server`；完整逻辑名 `fh_rpc.client <Service>/<method>`（或 server）同时写入 Span 字段 `span.name`，并配合 `rpc.service`/`rpc.method` 字段供订阅者检索。活跃健康探测（`__fh_rpc/health`）在客户端与服务端均使用 disabled Span，不产出调用级 Span/事件，仅在 Debug 级别记录 `health.probe_result`。
+
 - 流式调用的 `rpc.duration_ms` 为整个调用（从建立到 STATUS/取消）耗时，另记录 `rpc.messages_sent`、`rpc.messages_received` 两个计数（在调用结束时写入）。
 - Span 生命周期：客户端 Span 从调用开始到解码完成/错误返回；服务端 Span 从解析 PREAMBLE 到处理结束（含错误/取消/panic 兜底路径）。
 
@@ -1326,7 +1332,7 @@ struct EndpointEntry {
 ### 12.4 基准与性能目标（对应 PRD 6.1）
 
 - 基准脚本置于 `benches/`（M1 加入），用 criterion（dev-dependency）运行：一元延迟（同主机 IPC 与回环 TCP 分别测量、< 1 KB）、一元吞吐（单连接/单 IPC 通道）、流式吞吐（单向流持续发送）、编解码开销对比 fh_data 自身基准、内存占用（分配计数用自定义 global allocator 计数或 `dhat` 仅在基准构建启用）。
-- 6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）。
+- 6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；实测环境、复现命令、结果与偏差原因见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 ---
 
@@ -1456,5 +1462,7 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 | M4 | Resolver、RoundRobin/Random、被动+主动健康检查（跨传输、按端点选择结果）；多后端同主机/跨主机混合选择与回退验证 | `client/resolver.rs`、`client/lb.rs`、`client/health.rs`、`transport/selector.rs` |
 | M5 | Span/事件完整化、`EventLevel` 控制、`fh.trace_id`/`fh.parent_span_id` 字段关联 | `trace.rs`、运行时各调用点 |
 | M6 | 模糊测试（含 IPC 信封）、TCP/IPC 双传输基准门禁与性能调优（分配与热路径）、平台/feature 构建矩阵、README/PRD/DESIGN 一致性收尾 | 全仓库、`tests/`、`fuzz/`、`benches/`、CI 配置 |
+
+> 实现状态（v1.4）：M1～M6 已按上表交付代码、测试、模糊测试目标、基准与示例；基准实测与偏差见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 > 本文档与 PRD 同为需求基线的一部分：实现中发现设计偏差时，应先修订本文档与 PRD 并记录于 CHANGELOG，再修改代码。

@@ -1,0 +1,557 @@
+//! iceoryx2 IPC transport backend (DESIGN 6.10, 8.4).
+
+pub mod client;
+pub mod envelope;
+pub mod server;
+
+pub(crate) use client::IpcClientRuntime;
+pub use envelope::{
+    ControlKind, ControlMessage, Envelope, EnvelopeError, FrameKind, ENVELOPE_HEADER_LEN,
+    ENVELOPE_MAGIC, ENVELOPE_VERSION,
+};
+pub(crate) use server::{IpcServerBackend, IpcServerRuntime};
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use iceoryx2::port::publisher::Publisher;
+use iceoryx2::port::subscriber::Subscriber;
+use iceoryx2::prelude::{
+    AllocationStrategy, BackpressureStrategy, Node, NodeBuilder, ServiceName, SignalHandlingMode,
+};
+use iceoryx2::sample::Sample;
+use tokio::sync::Notify;
+
+use crate::cancel::CancelHandle;
+use crate::config::IpcConfig;
+use crate::error::{Origin, RpcError, StatusCode};
+use crate::message::OwnedPayload;
+use crate::proto::{FrameHeader, FrameLimits, ProtoError};
+
+pub(crate) type IpcNode = Node<iceoryx2::prelude::ipc_threadsafe::Service>;
+pub(crate) type IpcServiceFactory = iceoryx2::service::port_factory::publish_subscribe::PortFactory<
+    iceoryx2::prelude::ipc_threadsafe::Service,
+    [u8],
+    (),
+>;
+pub(crate) type IpcPublisher = Publisher<iceoryx2::prelude::ipc_threadsafe::Service, [u8], ()>;
+pub(crate) type IpcSubscriber = Subscriber<iceoryx2::prelude::ipc_threadsafe::Service, [u8], ()>;
+pub(crate) type IpcRawSample = Sample<iceoryx2::prelude::ipc_threadsafe::Service, [u8], ()>;
+
+/// Fixed discovery message sent on `<namespace>/inbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Discovery {
+    pub client_instance_id: u64,
+    pub call_id: u64,
+}
+
+pub(crate) const DISCOVERY_MAGIC: [u8; 4] = *b"FHDS";
+pub(crate) const DISCOVERY_LEN: usize = 20;
+
+impl Discovery {
+    pub fn encode(&self) -> [u8; DISCOVERY_LEN] {
+        let mut out = [0u8; DISCOVERY_LEN];
+        out[0..4].copy_from_slice(&DISCOVERY_MAGIC);
+        out[4..12].copy_from_slice(&self.client_instance_id.to_le_bytes());
+        out[12..20].copy_from_slice(&self.call_id.to_le_bytes());
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Discovery> {
+        if src.len() != DISCOVERY_LEN || src[0..4] != DISCOVERY_MAGIC {
+            return None;
+        }
+        let mut cid = [0u8; 8];
+        cid.copy_from_slice(&src[4..12]);
+        let mut call = [0u8; 8];
+        call.copy_from_slice(&src[12..20]);
+        Some(Discovery {
+            client_instance_id: u64::from_le_bytes(cid),
+            call_id: u64::from_le_bytes(call),
+        })
+    }
+}
+
+pub(crate) fn channel_id_for(client_id: u64, call_id: u64) -> u64 {
+    let mut x = client_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ call_id.rotate_left(17);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    if x == 0 {
+        1
+    } else {
+        x
+    }
+}
+
+/// Namespace prefix derived from configured namespace and TCP port.
+pub(crate) fn namespace_for(config: &IpcConfig, port: u16) -> String {
+    format!("fh_rpc/{}/{port}", config.namespace)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChannelNames {
+    pub req: String,
+    pub resp: String,
+    pub c2s: String,
+    pub s2c: String,
+    pub inbox: String,
+}
+
+pub(crate) fn channel_names(
+    config: &IpcConfig,
+    port: u16,
+    client_id: u64,
+    call_id: u64,
+) -> ChannelNames {
+    let ns = namespace_for(config, port);
+    let base = format!("{ns}/c/{client_id}/{call_id}");
+    ChannelNames {
+        req: format!("{base}/req"),
+        resp: format!("{base}/resp"),
+        c2s: format!("{base}/c2s"),
+        s2c: format!("{base}/s2c"),
+        inbox: format!("{ns}/inbox"),
+    }
+}
+
+pub(crate) fn inbox_name(config: &IpcConfig, port: u16) -> String {
+    format!("{}/inbox", namespace_for(config, port))
+}
+
+pub(crate) fn ipc_supported() -> bool {
+    crate::transport::ipc_feature_enabled()
+}
+
+pub(crate) fn create_node() -> Result<IpcNode, String> {
+    NodeBuilder::new()
+        .signal_handling_mode(SignalHandlingMode::Disabled)
+        .create::<iceoryx2::prelude::ipc_threadsafe::Service>()
+        .map_err(|e| format!("iceoryx2 node creation failed: {e:?}"))
+}
+
+fn service_name(name: &str) -> Result<ServiceName, String> {
+    ServiceName::new(name).map_err(|e| format!("invalid IPC service name '{name}': {e:?}"))
+}
+
+pub(crate) fn create_service(
+    node: &IpcNode,
+    name: &str,
+    buffer_capacity: usize,
+    max_publishers: usize,
+    max_subscribers: usize,
+) -> Result<IpcServiceFactory, String> {
+    let sname = service_name(name)?;
+    node.service_builder(&sname)
+        .publish_subscribe::<[u8]>()
+        .subscriber_max_buffer_size(buffer_capacity.max(1))
+        .max_publishers(max_publishers.max(1))
+        .max_subscribers(max_subscribers.max(1))
+        .max_nodes(64)
+        .history_size(0)
+        .enable_safe_overflow(false)
+        .create()
+        .map_err(|e| format!("create service '{name}' failed: {e:?}"))
+}
+
+pub(crate) fn create_or_open_service(
+    node: &IpcNode,
+    name: &str,
+    buffer_capacity: usize,
+    max_publishers: usize,
+    max_subscribers: usize,
+) -> Result<IpcServiceFactory, String> {
+    let sname = service_name(name)?;
+    node.service_builder(&sname)
+        .publish_subscribe::<[u8]>()
+        .subscriber_max_buffer_size(buffer_capacity.max(1))
+        .max_publishers(max_publishers.max(1))
+        .max_subscribers(max_subscribers.max(1))
+        .max_nodes(64)
+        .history_size(0)
+        .enable_safe_overflow(false)
+        .open_or_create()
+        .map_err(|e| format!("open_or_create service '{name}' failed: {e:?}"))
+}
+
+pub(crate) fn open_service(node: &IpcNode, name: &str) -> Result<IpcServiceFactory, String> {
+    let sname = service_name(name)?;
+    node.service_builder(&sname)
+        .publish_subscribe::<[u8]>()
+        .open()
+        .map_err(|e| format!("open service '{name}' failed: {e:?}"))
+}
+
+pub(crate) fn create_publisher(
+    factory: &IpcServiceFactory,
+    initial_slice_len: usize,
+    queue_capacity: usize,
+) -> Result<IpcPublisher, String> {
+    factory
+        .publisher_builder()
+        .initial_max_slice_len(initial_slice_len.max(64))
+        .allocation_strategy(AllocationStrategy::BestFit)
+        .max_loaned_samples(queue_capacity.max(4))
+        .backpressure_strategy(BackpressureStrategy::DiscardData)
+        .create()
+        .map_err(|e| format!("create publisher failed: {e:?}"))
+}
+
+pub(crate) fn create_subscriber(
+    factory: &IpcServiceFactory,
+    buffer_capacity: usize,
+) -> Result<IpcSubscriber, String> {
+    factory
+        .subscriber_builder()
+        .buffer_size(buffer_capacity.max(1))
+        .create()
+        .map_err(|e| format!("create subscriber failed: {e:?}"))
+}
+
+/// Owned iceoryx2 shared-memory sample backing a message payload.
+pub enum IpcSample {
+    Raw {
+        sample: Box<IpcRawSample>,
+        start: usize,
+        len: usize,
+    },
+    Bytes(Bytes),
+}
+
+impl std::fmt::Debug for IpcSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcSample")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl IpcSample {
+    pub(crate) fn from_raw(sample: Box<IpcRawSample>, start: usize, len: usize) -> Self {
+        IpcSample::Raw { sample, start, len }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            IpcSample::Raw { sample, start, len } => {
+                let bytes: &[u8] = &sample[..];
+                let end = start.saturating_add(*len).min(bytes.len());
+                if *start > end {
+                    &[]
+                } else {
+                    &bytes[*start..end]
+                }
+            }
+            IpcSample::Bytes(b) => b,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+/// Received stream frame whose payload may reference shared memory.
+pub(crate) struct ReceivedFrame {
+    pub ty: u8,
+    pub payload: OwnedPayload,
+}
+
+pub(crate) struct RawEnvelope {
+    pub kind: FrameKind,
+    pub sample: Box<IpcRawSample>,
+    pub payload_start: usize,
+    pub payload_len: usize,
+}
+
+impl RawEnvelope {
+    pub(crate) fn payload_slice(&self) -> &[u8] {
+        let bytes: &[u8] = &self.sample[..];
+        let end = self
+            .payload_start
+            .saturating_add(self.payload_len)
+            .min(bytes.len());
+        if self.payload_start > end {
+            &[]
+        } else {
+            &bytes[self.payload_start..end]
+        }
+    }
+}
+
+/// Parse and validate envelope header directly on a received sample.
+pub(crate) fn parse_raw_sample(
+    sample: Box<IpcRawSample>,
+    expected_channel: Option<u64>,
+    max_payload: usize,
+) -> Result<RawEnvelope, EnvelopeError> {
+    let bytes: &[u8] = &sample[..];
+    if bytes.len() < ENVELOPE_HEADER_LEN {
+        return Err(EnvelopeError::Truncated);
+    }
+    let magic = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if magic != ENVELOPE_MAGIC {
+        return Err(EnvelopeError::BadMagic(magic));
+    }
+    if bytes[2] != ENVELOPE_VERSION {
+        return Err(EnvelopeError::UnsupportedVersion(bytes[2]));
+    }
+    let kind = FrameKind::from_u8(bytes[3]).ok_or(EnvelopeError::UnknownFrameKind(bytes[3]))?;
+    let mut cid = [0u8; 8];
+    cid.copy_from_slice(&bytes[4..12]);
+    let channel_id = u64::from_le_bytes(cid);
+    let payload_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if payload_len > max_payload {
+        return Err(EnvelopeError::PayloadTooLarge);
+    }
+    let total = ENVELOPE_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or(EnvelopeError::PayloadTooLarge)?;
+    if total != bytes.len() {
+        return Err(EnvelopeError::LengthMismatch {
+            expected: total,
+            actual: bytes.len(),
+        });
+    }
+    if let Some(expected) = expected_channel {
+        if expected != channel_id {
+            return Err(EnvelopeError::ChannelMismatch {
+                expected,
+                actual: channel_id,
+            });
+        }
+    }
+    Ok(RawEnvelope {
+        kind,
+        sample,
+        payload_start: ENVELOPE_HEADER_LEN,
+        payload_len,
+    })
+}
+
+pub(crate) fn decode_stream_frame_from_raw(
+    raw: RawEnvelope,
+    limits: &FrameLimits,
+    sample_payload_limit: usize,
+) -> Result<ReceivedFrame, ProtoError> {
+    if raw.kind != FrameKind::StreamFrame {
+        return Err(ProtoError::Inconsistent);
+    }
+    let payload = raw.payload_slice();
+    if payload.len() < crate::proto::STREAM_FRAME_HEADER_LEN {
+        return Err(ProtoError::Truncated);
+    }
+    let header = FrameHeader::decode(payload)?;
+    header.validate(limits)?;
+    let len = header.len as usize;
+    if len > sample_payload_limit {
+        return Err(ProtoError::TooLarge {
+            len,
+            max: sample_payload_limit,
+        });
+    }
+    let total = crate::proto::STREAM_FRAME_HEADER_LEN
+        .checked_add(len)
+        .ok_or(ProtoError::EncodeOverflow)?;
+    if total != payload.len() {
+        return Err(ProtoError::TrailingData);
+    }
+    let data_start = raw.payload_start + crate::proto::STREAM_FRAME_HEADER_LEN;
+    let result_payload = if header.ty == crate::proto::FrameType::Message.as_u8() {
+        OwnedPayload::Ipc(IpcSample::from_raw(raw.sample, data_start, len))
+    } else {
+        OwnedPayload::Bytes(Bytes::copy_from_slice(
+            &payload[crate::proto::STREAM_FRAME_HEADER_LEN..],
+        ))
+    };
+    Ok(ReceivedFrame {
+        ty: header.ty,
+        payload: result_payload,
+    })
+}
+
+pub(crate) fn parse_control_from_raw(raw: RawEnvelope) -> Result<ControlMessage, EnvelopeError> {
+    if raw.kind != FrameKind::Control {
+        return Err(EnvelopeError::UnknownFrameKind(raw.kind as u8));
+    }
+    ControlMessage::decode(raw.payload_slice())
+}
+
+/// Encode a stream frame into an envelope sample payload with channel header.
+pub(crate) fn encode_stream_envelope(channel_id: u64, frame_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + frame_bytes.len());
+    out.extend_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
+    out.push(ENVELOPE_VERSION);
+    out.push(FrameKind::StreamFrame as u8);
+    out.extend_from_slice(&channel_id.to_le_bytes());
+    out.extend_from_slice(&(frame_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(frame_bytes);
+    out
+}
+
+pub(crate) fn encode_control_envelope(channel_id: u64, msg: &ControlMessage) -> Vec<u8> {
+    let payload = msg.encode();
+    let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + payload.len());
+    out.extend_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
+    out.push(ENVELOPE_VERSION);
+    out.push(FrameKind::Control as u8);
+    out.extend_from_slice(&channel_id.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Error sending an IPC sample.
+#[derive(Debug)]
+pub(crate) enum IpcSendError {
+    LoanFailed,
+    SendFailed(String),
+}
+
+impl IpcSendError {
+    pub(crate) fn to_rpc(&self) -> RpcError {
+        match self {
+            IpcSendError::LoanFailed => {
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("IPC sample loan failed")
+            }
+            IpcSendError::SendFailed(msg) => {
+                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message(format!("IPC send failed: {msg}"))
+            }
+        }
+    }
+}
+
+/// Loan a publisher slice and copy `bytes` into shared memory, retrying
+/// asynchronously when no loan is immediately available.
+pub(crate) async fn send_sample_bytes(
+    publisher: &IpcPublisher,
+    bytes: &[u8],
+) -> Result<(), IpcSendError> {
+    let mut attempts = 0u32;
+    loop {
+        match publisher.loan_slice_uninit(bytes.len()) {
+            Ok(sample) => {
+                let sample = sample.write_from_fn(|i| bytes[i]);
+                return match sample.send() {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(IpcSendError::SendFailed(format!("{e:?}"))),
+                };
+            }
+            Err(_) => {
+                attempts = attempts.saturating_add(1);
+                if attempts > 20_000 {
+                    return Err(IpcSendError::LoanFailed);
+                }
+                tokio::time::sleep(Duration::from_micros(100)).await;
+            }
+        }
+    }
+}
+
+/// Try to receive immediately one sample.
+pub(crate) fn try_receive(
+    subscriber: &IpcSubscriber,
+) -> Result<Option<Box<IpcRawSample>>, RpcError> {
+    match subscriber.receive() {
+        Ok(Some(sample)) => Ok(Some(Box::new(sample))),
+        Ok(None) => Ok(None),
+        Err(e) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+            .with_message(format!("IPC receive failed: {e:?}"))),
+    }
+}
+
+pub(crate) async fn poll_idle() {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_micros(100)).await;
+}
+
+/// Shared control state for one IPC call direction.
+pub(crate) struct IpcControlState {
+    pub remote_fin: AtomicBool,
+    /// `u32::MAX` means no error/cancel received.
+    pub error_code: AtomicU32,
+    pub peer_gone: AtomicBool,
+    pub notify: Notify,
+    pub cancel_handle: Option<CancelHandle>,
+}
+
+impl IpcControlState {
+    pub(crate) fn new(cancel_handle: Option<CancelHandle>) -> Self {
+        IpcControlState {
+            remote_fin: AtomicBool::new(false),
+            error_code: AtomicU32::new(u32::MAX),
+            peer_gone: AtomicBool::new(false),
+            notify: Notify::new(),
+            cancel_handle,
+        }
+    }
+
+    pub(crate) fn is_remote_fin(&self) -> bool {
+        self.remote_fin.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_error(&self, code: u32) {
+        self.error_code.store(code, Ordering::Release);
+        if let Some(h) = &self.cancel_handle {
+            h.cancel();
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn set_peer_gone(&self) {
+        self.peer_gone.store(true, Ordering::Release);
+        if let Some(h) = &self.cancel_handle {
+            h.cancel();
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_peer_gone(&self) -> bool {
+        self.peer_gone.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn error(&self) -> Option<u32> {
+        let v = self.error_code.load(Ordering::Acquire);
+        if v == u32::MAX {
+            None
+        } else {
+            Some(v)
+        }
+    }
+}
+
+/// RAII slot counting active concurrent channels.
+pub(crate) struct ChannelSlot {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ChannelSlot {
+    pub(crate) fn try_acquire(counter: Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        loop {
+            let current = counter.load(Ordering::Acquire);
+            if current >= max {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(ChannelSlot { counter });
+            }
+        }
+    }
+}
+
+impl Drop for ChannelSlot {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}

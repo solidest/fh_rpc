@@ -4,11 +4,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本规则。
 
-> 当前项目处于**设计阶段**：尚无已发布的代码版本，以下条目均为文档与计划记录。
+> 项目尚未发布正式版本；以下记录设计演进与首版实现交付。
 
 ---
 
 ## [未发布]
+
+### 新增（0.1.0 实现交付）
+
+- 实现 `fh_rpc` 核心库：`RpcError`/`StatusCode`、消息编解码契约与内建类型、流内帧/PREAMBLE/STATUS/连接前导/MuxFrame/IPC 信封编解码、TCP 多路复用（逻辑流、每流/连接窗口信用流控、重置/取消/迟到数据信用回收）、iceoryx2 IPC 后端（每调用 `req/resp/c2s/s2c` 通道 + inbox 发现、有界样本队列信用背压、共享内存样本零拷贝解码、对端退出与遗留通道清理）、端点并发/速率拒绝、截止时间与取消、panic 兜底、连接池/退避重连、Resolver/LoadBalancer（RoundRobin、Random）/被动+主动健康检查、原生 tracing Span/事件、`serde-adapter`。
+- 实现 `fh_rpc_macros`：`#[fh_rpc::service]` 属性宏，trait RPITIT 规范化（显式生命周期）、客户端 stub、服务端分发器与注册函数；支持 `name`/`register_fn` 覆盖以及禁用宏时的手工注册分发。
+- 添加测试：单元（编解码、流控/流状态机、传输选择器矩阵、配置边界、LB/Resolver、取消、错误模型、消息契约）、回环 TCP 与真实 iceoryx2 IPC 双传输集成矩阵（四种调用模式、状态码/详情、背压与信用回收、取消/超时/丢弃清理、拒绝路径、panic 隔离、重连、IPC 通道隔离/池上限/样本上限/对端退出、自动选择与回退、LB/健康恢复）、trace 关联与级别测试、协议违例测试、手工分发测试、配置/feature 降级测试、`serde-adapter` 测试。
+- 添加 `fuzz/` 目标（`frame_decode`、`ipc_envelope_decode`、`mux_decode`、`doc_decode`）、`benches/rpc_bench.rs` criterion 基准与示例（`examples/basic.rs`、`examples/tracing_lb.rs`）。
 
 ### 文档
 
@@ -19,6 +26,10 @@
 
 ### 变更
 
+- **实现同步与基准校准（PRD v1.5、DESIGN v1.4）**
+  - PRD v1.4 → v1.5：补充 6.1 节基准校准说明与 `docs/BENCHMARKS.md` 引用，记录开放问题 3 的校准结果（目标保留并记录偏差原因）。
+  - DESIGN v1.3 → v1.4：同步实现细节——IPC 通道服务包含 `req/resp/c2s/s2c` 与 `<ns>/inbox` 发现、控制消息内部新增 `CREDIT`（`reserved` 携带信用数）、`RequestStream<Req>::next()` 返回 `Req`（流式请求 `Doc` 以拥有缓冲解码）、`ipc.sample_payload_limit` 按帧载荷上限校验、tracing Span 元数据静态名 `fh_rpc.client`/`fh_rpc.server` 与完整逻辑名 `span.name` 字段、健康探测不创建调用级 Span、基准报告路径。
+  - 新增 `docs/BENCHMARKS.md`：环境快照、复现命令、实测结果与未达标项偏差说明。
 - **传输层升级为同主机 iceoryx2 IPC / 跨主机 TCP 自适应双传输（PRD v1.4、DESIGN v1.3）**
   - PRD v1.3 → v1.4：传输层改为双传输自适应架构；重写 FR-04（同主机 iceoryx2 共享内存 IPC、跨主机 TCP + 多路复用、自动识别与选择规则、双入口服务端、IPC 有界队列背压、零拷贝、取消与进程退出感知、安全边界）；新增 BR-15（自动选择规则）与 AC-13（自适应传输选择）；同步术语、架构图、场景、FR-05/FR-09、5.8 不包含能力、性能条件、鲁棒性/兼容性/依赖、风险表与开放问题裁决第 7 项、交付物与里程碑。
   - DESIGN v1.2 → v1.3：新增统一传输抽象与传输选择器（6.10、8.4、8.5）；新增 iceoryx2 IPC 传输绑定设计（服务命名空间、每调用独立请求/响应通道、受检 `IpcEnvelope`、共享内存零拷贝解码、有界队列阻塞投递背压、控制消息取消、对端退出清理）；保留 TCP 多路复用绑定并明确公共调用协议与传输绑定分层；扩展配置（`TransportMode`、`IpcConfig`、`local_ips`、`allow_ipc_fallback_to_tcp`、平台/feature 降级）、依赖（iceoryx2、if-addrs）、错误映射、Span 字段 `rpc.transport`、资源预算、鲁棒性、测试矩阵与追溯矩阵。

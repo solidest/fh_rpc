@@ -1,0 +1,700 @@
+#![forbid(unsafe_code)]
+use proc_macro::TokenStream;
+use proc_macro2::Span;
+use quote::{format_ident, quote};
+use syn::visit_mut::VisitMut;
+use syn::{
+    parse_macro_input, Attribute, FnArg, GenericArgument, Ident, ItemTrait, LitStr, PatType,
+    PathArguments, ReturnType, Signature, TraitItem, TraitItemFn, Type,
+};
+
+struct ReplaceLifetime;
+
+impl VisitMut for ReplaceLifetime {
+    fn visit_lifetime_mut(&mut self, l: &mut syn::Lifetime) {
+        if l.ident == "_" {
+            l.ident = Ident::new("a", l.ident.span());
+        }
+    }
+}
+
+fn replace_lifetimes_in_type(ty: &mut Type) {
+    let mut r = ReplaceLifetime;
+    r.visit_type_mut(ty);
+}
+
+fn replace_lifetimes_in_sig(sig: &mut Signature) {
+    for arg in &mut sig.inputs {
+        match arg {
+            FnArg::Receiver(recv) => {
+                if let Some((_amp, lt)) = &mut recv.reference {
+                    *lt = Some(syn::Lifetime::new("'a", Span::call_site()));
+                }
+            }
+            FnArg::Typed(pat) => replace_lifetimes_in_type(&mut pat.ty),
+        }
+    }
+    if let ReturnType::Type(_, ty) = &mut sig.output {
+        replace_lifetimes_in_type(ty);
+    }
+}
+
+fn last_segment_ident(ty: &Type) -> Option<&Ident> {
+    match ty {
+        Type::Path(tp) => tp.path.segments.last().map(|s| &s.ident),
+        _ => None,
+    }
+}
+
+fn generic_type_arg(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Path(tp) => {
+            let seg = tp.path.segments.last()?;
+            if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                for a in &args.args {
+                    if let GenericArgument::Type(t) = a {
+                        return Some(t.clone());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_named(ty: &Type, name: &str) -> bool {
+    last_segment_ident(ty).map(|i| i == name).unwrap_or(false)
+}
+
+fn extract_result_ok(ty: &Type) -> Option<Type> {
+    if !is_named(ty, "Result") {
+        return None;
+    }
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    for a in &args.args {
+        if let GenericArgument::Type(t) = a {
+            return Some(t.clone());
+        }
+    }
+    None
+}
+
+struct ParsedMethod {
+    original: TraitItemFn,
+    mode: Mode,
+    req_ty: Type,
+    resp_ty: Type,
+    normalized: TraitItemFn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Unary,
+    ServerStream,
+    ClientStream,
+    Bidi,
+}
+
+impl Mode {
+    fn call_mode_tokens(self) -> proc_macro2::TokenStream {
+        match self {
+            Mode::Unary => quote!(fh_rpc::CallMode::Unary),
+            Mode::ServerStream => quote!(fh_rpc::CallMode::ServerStream),
+            Mode::ClientStream => quote!(fh_rpc::CallMode::ClientStream),
+            Mode::Bidi => quote!(fh_rpc::CallMode::Bidi),
+        }
+    }
+}
+
+fn parse_method(method: &TraitItemFn, service_name: &str) -> Result<ParsedMethod, syn::Error> {
+    let sig = &method.sig;
+    if sig.receiver().is_none() {
+        return Err(syn::Error::new_spanned(
+            sig,
+            "service methods must take &self",
+        ));
+    }
+    let mut req_stream_ty: Option<Type> = None;
+    let mut sink_ty: Option<Type> = None;
+    let mut regular_args: Vec<Type> = Vec::new();
+    for arg in &sig.inputs {
+        let FnArg::Typed(PatType { ty, .. }) = arg else {
+            continue;
+        };
+        if is_named(ty, "RequestStream") {
+            let inner = generic_type_arg(ty).ok_or_else(|| {
+                syn::Error::new_spanned(
+                    ty,
+                    "RequestStream must carry a message type parameter: RequestStream<Req>",
+                )
+            })?;
+            req_stream_ty = Some(inner);
+        } else if is_named(ty, "ResponseSink") {
+            let inner = generic_type_arg(ty).ok_or_else(|| {
+                syn::Error::new_spanned(
+                    ty,
+                    "ResponseSink must carry a message type parameter: ResponseSink<Resp>",
+                )
+            })?;
+            sink_ty = Some(inner);
+        } else {
+            regular_args.push((**ty).clone());
+        }
+    }
+    let has_stream = req_stream_ty.is_some();
+    let has_sink = sink_ty.is_some();
+    let mode = match (has_stream, has_sink) {
+        (true, true) => Mode::Bidi,
+        (true, false) => Mode::ClientStream,
+        (false, true) => Mode::ServerStream,
+        (false, false) => Mode::Unary,
+    };
+    let ret_ty = match &sig.output {
+        ReturnType::Type(_, ty) => (**ty).clone(),
+        ReturnType::Default => {
+            return Err(syn::Error::new_spanned(
+                sig,
+                "service methods must return Result<_, RpcError>",
+            ))
+        }
+    };
+    let ok_ty = extract_result_ok(&ret_ty).ok_or_else(|| {
+        syn::Error::new_spanned(&ret_ty, "service methods must return Result<_, RpcError>")
+    })?;
+    let req_ty = match mode {
+        Mode::Unary | Mode::ServerStream => {
+            if regular_args.len() != 1 {
+                return Err(syn::Error::new_spanned(
+                    sig,
+                    "unary/server-stream methods take exactly one request parameter",
+                ));
+            }
+            regular_args[0].clone()
+        }
+        Mode::ClientStream | Mode::Bidi => {
+            if !regular_args.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    sig,
+                    "client-stream/bidi methods take the request as RequestStream<Req>",
+                ));
+            }
+            req_stream_ty.clone().unwrap_or_else(parse_quote_unit)
+        }
+    };
+    let resp_ty = match mode {
+        Mode::Unary | Mode::ClientStream => ok_ty.clone(),
+        Mode::ServerStream | Mode::Bidi => {
+            if !is_named(&ok_ty, "()") && !matches!(&ok_ty, Type::Tuple(t) if t.elems.is_empty()) {
+                return Err(syn::Error::new_spanned(
+                    &ok_ty,
+                    "streaming methods with ResponseSink must return Result<(), RpcError>",
+                ));
+            }
+            sink_ty.clone().unwrap_or_else(parse_quote_unit)
+        }
+    };
+    let _ = service_name;
+
+    // Build normalized trait method.
+    let mut norm = method.clone();
+    norm.default = None;
+    norm.semi_token = Some(Default::default());
+    norm.sig.asyncness = None;
+    let orig_ret = match norm.sig.output.clone() {
+        ReturnType::Type(_, ty) => *ty,
+        ReturnType::Default => syn::parse_quote!(()),
+    };
+    replace_lifetimes_in_sig(&mut norm.sig);
+    let mut orig_ret_for_bound = orig_ret;
+    replace_lifetimes_in_type(&mut orig_ret_for_bound);
+    let lifetime = syn::LifetimeParam::new(syn::Lifetime::new("'a", Span::call_site()));
+    norm.sig
+        .generics
+        .params
+        .insert(0, syn::GenericParam::Lifetime(lifetime));
+    // Ensure the future is Send and tied to 'a.
+    norm.sig.output = syn::parse_quote!(
+        -> impl ::core::future::Future<Output = #orig_ret_for_bound> + ::core::marker::Send + 'a
+    );
+
+    Ok(ParsedMethod {
+        original: method.clone(),
+        mode,
+        req_ty,
+        resp_ty,
+        normalized: norm,
+    })
+}
+
+fn parse_quote_unit() -> Type {
+    syn::parse_quote!(())
+}
+
+fn to_snake_case(name: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).map(|n| n.is_lowercase()).unwrap_or(false);
+                if prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_uppercase() && next_lower)
+                {
+                    out.push('_');
+                }
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+fn owned_type(ty: &Type) -> proc_macro2::TokenStream {
+    if is_named(ty, "Doc") {
+        quote!(::fh_rpc::DocBuf)
+    } else {
+        quote!(#ty)
+    }
+}
+
+fn parse_service_attrs(attrs: &[Attribute]) -> (Option<String>, Option<String>, Vec<Attribute>) {
+    let mut name = None;
+    let mut register_fn = None;
+    let mut kept = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("fh_rpc") {
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    if let Ok(v) = meta.value().and_then(|v| v.parse::<LitStr>()) {
+                        name = Some(v.value());
+                    }
+                } else if meta.path.is_ident("register_fn") {
+                    if let Ok(v) = meta.value().and_then(|v| v.parse::<LitStr>()) {
+                        register_fn = Some(v.value());
+                    }
+                }
+                Ok(())
+            });
+        } else {
+            kept.push(attr.clone());
+        }
+    }
+    (name, register_fn, kept)
+}
+
+fn parse_macro_args(attr: TokenStream) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut register_fn = None;
+    if attr.is_empty() {
+        return (name, register_fn);
+    }
+    let ts: proc_macro2::TokenStream = attr.into();
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("name") {
+            let v: LitStr = meta.value()?.parse()?;
+            name = Some(v.value());
+        } else if meta.path.is_ident("register_fn") {
+            let v: LitStr = meta.value()?.parse()?;
+            register_fn = Some(v.value());
+        } else {
+            return Err(meta.error("unsupported service attribute"));
+        }
+        Ok(())
+    });
+    if let Err(e) = syn::parse::Parser::parse2(parser, ts) {
+        return (Some(format!("__PARSE_ERROR__:{e}")), None);
+    }
+    (name, register_fn)
+}
+
+fn compile_error(msg: &str) -> TokenStream {
+    syn::Error::new(Span::call_site(), msg)
+        .to_compile_error()
+        .into()
+}
+
+#[proc_macro_attribute]
+pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_args(attr);
+    let trait_item = parse_macro_input!(item as ItemTrait);
+    let (attr_name, mut register_override) = args;
+    if let Some(name) = &attr_name {
+        if let Some(err) = name.strip_prefix("__PARSE_ERROR__:") {
+            return compile_error(err);
+        }
+    }
+    let (inner_name, inner_register, trait_attrs) = parse_service_attrs(&trait_item.attrs);
+    let service_name = attr_name
+        .or(inner_name)
+        .unwrap_or_else(|| trait_item.ident.to_string());
+    if register_override.is_none() {
+        register_override = inner_register;
+    }
+    let trait_ident = trait_item.ident.clone();
+    let vis = trait_item.vis.clone();
+    let snake = to_snake_case(&trait_ident.to_string());
+    let module_ident = format_ident!("__fh_rpc_{}", snake);
+    let client_ident = format_ident!("{}Client", trait_ident);
+    let service_struct_ident = format_ident!("{}Service", trait_ident);
+    let register_ident = match register_override {
+        Some(name) => Ident::new(&name, Span::call_site()),
+        None => format_ident!("register_{}", snake),
+    };
+
+    let mut parsed_methods = Vec::new();
+    let mut normalized_items: Vec<TraitItem> = Vec::new();
+    // Preserve any non-function items and other functions' attrs.
+    for item in &trait_item.items {
+        match item {
+            TraitItem::Fn(m) => match parse_method(m, &service_name) {
+                Ok(p) => {
+                    let mut norm = p.normalized.clone();
+                    // Keep all original function items in order.
+                    normalized_items.push(TraitItem::Fn(norm.clone()));
+                    let _ = &mut norm;
+                    parsed_methods.push(p);
+                }
+                Err(e) => return e.to_compile_error().into(),
+            },
+            other => normalized_items.push(other.clone()),
+        }
+    }
+
+    // Trait supertraits: ensure Send + Sync + 'static.
+    let mut supertraits = trait_item.supertraits.clone();
+    let has_bound =
+        |name: &str, st: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>| {
+            st.iter().any(|b| match b {
+                syn::TypeParamBound::Trait(tb) => tb
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident == name)
+                    .unwrap_or(false),
+                _ => false,
+            })
+        };
+    if !has_bound("Send", &supertraits) {
+        supertraits.push(syn::parse_quote!(::core::marker::Send));
+    }
+    if !has_bound("Sync", &supertraits) {
+        supertraits.push(syn::parse_quote!(::core::marker::Sync));
+    }
+    let has_static = supertraits
+        .iter()
+        .any(|b| matches!(b, syn::TypeParamBound::Lifetime(l) if l.ident == "static"));
+    if !has_static {
+        supertraits.push(syn::parse_quote!('static));
+    }
+
+    let trait_generics = &trait_item.generics;
+    let trait_where = &trait_item.generics.where_clause;
+    let trait_unsafety = &trait_item.unsafety;
+    let trait_colon = if supertraits.is_empty() {
+        quote!()
+    } else {
+        quote!(: #supertraits)
+    };
+    let trait_vis = vis.clone();
+    let trait_attrs_tokens = quote!(#(#trait_attrs)*);
+    let trait_name_lit = LitStr::new(&service_name, Span::call_site());
+
+    let normalized_trait = quote! {
+        #trait_attrs_tokens
+        #trait_vis #trait_unsafety trait #trait_ident #trait_generics #trait_colon #trait_where {
+            #(#normalized_items)*
+        }
+    };
+
+    // Generate client methods.
+    let mut client_methods = Vec::new();
+    for m in &parsed_methods {
+        let method_ident = m.original.sig.ident.clone();
+        let with_ident = format_ident!("{}_with", method_ident);
+        let route = format!("{service_name}/{method_ident}");
+        let route_lit = LitStr::new(&route, Span::call_site());
+        let resp_owned = owned_type(&m.resp_ty);
+        let req_owned = owned_type(&m.req_ty);
+        let mode = m.mode;
+        let method_docs = &m.original.attrs;
+        match mode {
+            Mode::Unary => {
+                client_methods.push(quote! {
+                    #(#method_docs)*
+                    pub async fn #method_ident(
+                        &self,
+                        req: impl ::fh_rpc::Encode + ::core::marker::Send,
+                    ) -> ::core::result::Result<#resp_owned, ::fh_rpc::RpcError> {
+                        self.#with_ident(::fh_rpc::CallOptions::default(), req).await
+                    }
+                    #(#method_docs)*
+                    pub async fn #with_ident(
+                        &self,
+                        opts: ::fh_rpc::CallOptions,
+                        req: impl ::fh_rpc::Encode + ::core::marker::Send,
+                    ) -> ::core::result::Result<#resp_owned, ::fh_rpc::RpcError> {
+                        let __bytes = self.inner.encode_request(&req)?;
+                        drop(req);
+                        let __msg = self
+                            .inner
+                            .call_unary_bytes(#route_lit, __bytes, opts)
+                            .await?;
+                        ::fh_rpc::message::decode_owned_message::<#resp_owned>(
+                            __msg.into_payload(),
+                        )
+                    }
+                });
+            }
+            Mode::ServerStream => {
+                client_methods.push(quote! {
+                    #(#method_docs)*
+                    pub async fn #method_ident(
+                        &self,
+                        req: impl ::fh_rpc::Encode + ::core::marker::Send,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::ResponseStream<#resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        self.#with_ident(::fh_rpc::CallOptions::default(), req).await
+                    }
+                    #(#method_docs)*
+                    pub async fn #with_ident(
+                        &self,
+                        opts: ::fh_rpc::CallOptions,
+                        req: impl ::fh_rpc::Encode + ::core::marker::Send,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::ResponseStream<#resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        let __bytes = self.inner.encode_request(&req)?;
+                        drop(req);
+                        self.inner
+                            .start_server_stream::<#resp_owned>(#route_lit, __bytes, opts)
+                            .await
+                    }
+                });
+            }
+            Mode::ClientStream => {
+                client_methods.push(quote! {
+                    #(#method_docs)*
+                    pub async fn #method_ident(
+                        &self,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::ClientStreamCall<#resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        self.#with_ident(::fh_rpc::CallOptions::default()).await
+                    }
+                    #(#method_docs)*
+                    pub async fn #with_ident(
+                        &self,
+                        opts: ::fh_rpc::CallOptions,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::ClientStreamCall<#resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        self.inner
+                            .start_client_stream::<#resp_owned>(#route_lit, opts)
+                            .await
+                    }
+                });
+            }
+            Mode::Bidi => {
+                client_methods.push(quote! {
+                    #(#method_docs)*
+                    pub async fn #method_ident(
+                        &self,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::BidiCall<#req_owned, #resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        self.#with_ident(::fh_rpc::CallOptions::default()).await
+                    }
+                    #(#method_docs)*
+                    pub async fn #with_ident(
+                        &self,
+                        opts: ::fh_rpc::CallOptions,
+                    ) -> ::core::result::Result<
+                        ::fh_rpc::BidiCall<#req_owned, #resp_owned>,
+                        ::fh_rpc::RpcError,
+                    > {
+                        self.inner
+                            .start_bidi::<#req_owned, #resp_owned>(#route_lit, opts)
+                            .await
+                    }
+                });
+            }
+        }
+    }
+
+    // Generate dispatch functions.
+    let mut dispatch_fns = Vec::new();
+    let mut method_descriptors = Vec::new();
+    for m in &parsed_methods {
+        let method_ident = m.original.sig.ident.clone();
+        let dispatch_ident = format_ident!("__dispatch_{}", method_ident);
+        let method_name_lit = LitStr::new(&method_ident.to_string(), Span::call_site());
+        let mode = m.mode;
+        let req_ty = &m.req_ty;
+        let resp_ty = &m.resp_ty;
+        let body = match mode {
+            Mode::Unary => quote! {
+                let __msg = __call.recv_unary_message().await?;
+                let __req = <#req_ty as ::fh_rpc::Decode>::decode(__msg.as_slice())
+                    .map_err(|e| {
+                        ::fh_rpc::RpcError::local_message(
+                            ::fh_rpc::StatusCode::InvalidArgument,
+                            ::std::format!("request decoding failed: {e}"),
+                        )
+                    })?;
+                let __resp = __service.#method_ident(__req).await?;
+                __call.send_message(&__resp).await?;
+                Ok(())
+            },
+            Mode::ServerStream => quote! {
+                let __msg = __call
+                    .recv_message()
+                    .await?
+                    .ok_or_else(|| {
+                        ::fh_rpc::RpcError::local_message(
+                            ::fh_rpc::StatusCode::InvalidArgument,
+                            "missing request message",
+                        )
+                    })?;
+                let __req = <#req_ty as ::fh_rpc::Decode>::decode(__msg.as_slice())
+                    .map_err(|e| {
+                        ::fh_rpc::RpcError::local_message(
+                            ::fh_rpc::StatusCode::InvalidArgument,
+                            ::std::format!("request decoding failed: {e}"),
+                        )
+                    })?;
+                let __tx = ::fh_rpc::ResponseSink::<#resp_ty>::new(__call.clone());
+                __service.#method_ident(__req, __tx).await?;
+                Ok(())
+            },
+            Mode::ClientStream => quote! {
+                let __stream = ::fh_rpc::RequestStream::<#req_ty>::new(__call.clone());
+                let __resp = __service.#method_ident(__stream).await?;
+                __call.send_message(&__resp).await?;
+                Ok(())
+            },
+            Mode::Bidi => quote! {
+                let __stream = ::fh_rpc::RequestStream::<#req_ty>::new(__call.clone());
+                let __tx = ::fh_rpc::ResponseSink::<#resp_ty>::new(__call.clone());
+                __service.#method_ident(__stream, __tx).await?;
+                Ok(())
+            },
+        };
+        dispatch_fns.push(quote! {
+            fn #dispatch_ident<S: #trait_ident + 'static>(
+                __svc_any: ::std::sync::Arc<dyn ::std::any::Any + ::core::marker::Send + ::core::marker::Sync>,
+                __call: ::fh_rpc::ServerCall,
+            ) -> ::std::pin::Pin<
+                ::std::boxed::Box<
+                    dyn ::core::future::Future<Output = ()> + ::core::marker::Send + 'static,
+                >,
+            > {
+                ::std::boxed::Box::pin(async move {
+                    let __service: ::std::sync::Arc<S> =
+                        match __svc_any.downcast::<S>() {
+                            Ok(__arc) => __arc,
+                            Err(_) => {
+                                let __err = ::fh_rpc::RpcError::internal()
+                                    .with_message("service type mismatch");
+                                let _ = __call.finish_error(&__err).await;
+                                return;
+                            }
+                        };
+                    let __result: ::core::result::Result<(), ::fh_rpc::RpcError> = async {
+                        #body
+                    }
+                    .await;
+                    match __result {
+                        Ok(()) => {
+                            let _ = __call.finish_ok().await;
+                        }
+                        Err(__err) => {
+                            let _ = __call.finish_error(&__err).await;
+                        }
+                    }
+                })
+            }
+        });
+        let mode_tokens = mode.call_mode_tokens();
+        method_descriptors.push(quote! {
+            .method(#method_name_lit, #mode_tokens, #dispatch_ident::<S>)
+        });
+    }
+
+    let generated_module = quote! {
+        #[allow(non_snake_case, dead_code, unused_imports, unused_variables)]
+        mod #module_ident {
+            use super::*;
+
+            #[derive(Clone)]
+            pub struct #client_ident {
+                pub inner: ::fh_rpc::ClientHandle,
+            }
+
+            impl #client_ident {
+                pub fn new(inner: ::fh_rpc::ClientHandle) -> Self {
+                    Self { inner }
+                }
+                #(#client_methods)*
+            }
+
+            impl ::core::convert::From<::fh_rpc::ClientHandle> for #client_ident {
+                fn from(inner: ::fh_rpc::ClientHandle) -> Self {
+                    Self::new(inner)
+                }
+            }
+
+            pub struct #service_struct_ident<S>(pub S);
+
+            impl<S: #trait_ident + 'static> ::fh_rpc::server::ServiceSet
+                for #service_struct_ident<S>
+            {
+                fn register_into(
+                    self,
+                    server: &mut ::fh_rpc::Server,
+                ) -> ::core::result::Result<(), ::fh_rpc::RegisterError> {
+                    #register_ident(server, self.0)
+                }
+            }
+
+            #(#dispatch_fns)*
+
+            pub fn #register_ident<S: #trait_ident + 'static>(
+                server: &mut ::fh_rpc::Server,
+                __service: S,
+            ) -> ::core::result::Result<(), ::fh_rpc::RegisterError> {
+                let __any: ::std::sync::Arc<
+                    dyn ::std::any::Any + ::core::marker::Send + ::core::marker::Sync,
+                > = ::std::sync::Arc::new(__service);
+                let __descriptor = ::fh_rpc::ServiceDescriptor::new(
+                    #trait_name_lit,
+                    __any,
+                )
+                #(#method_descriptors)*;
+                server.register_descriptor(__descriptor)
+            }
+        }
+
+        #vis use #module_ident::{ #client_ident, #register_ident, #service_struct_ident };
+    };
+
+    let expanded = quote! {
+        #normalized_trait
+        #generated_module
+    };
+    expanded.into()
+}

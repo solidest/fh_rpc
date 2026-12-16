@@ -1,0 +1,44 @@
+[package]
+name = "fh_rpc_fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+fh_rpc = { path = "../fh_rpc", default-features = false, features = ["ipc"] }
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_envelope_decode"
+path = "fuzz_targets/ipc_envelope_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_decode"
+path = "fuzz_targets/mux_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "doc_decode"
+path = "fuzz_targets/doc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

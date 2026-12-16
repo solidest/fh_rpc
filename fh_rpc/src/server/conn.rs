@@ -1,0 +1,623 @@
+//! TCP connection drive and incoming stream dispatch (DESIGN 7.1, 9.3–9.4).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+
+use crate::cancel::CancelToken;
+use crate::config::EventLevel;
+use crate::error::{Origin, RpcError, StatusCode};
+use crate::message::Message;
+use crate::mux::{incoming_stream_channel, MuxConnection, MuxStream, StreamKind};
+use crate::proto::{
+    reset_code, CallMode, Frame, FrameLimits, FrameType, Preamble, Status, PROTOCOL_VERSION,
+};
+use crate::trace;
+use crate::transport::tcp::handshake::server_handshake;
+use crate::transport::TransportKind;
+
+use super::call::ServerCall;
+use super::{CallGuard, ServerShared};
+
+pub(crate) async fn handle_connection(stream: TcpStream, shared: Arc<ServerShared>) {
+    if let Err(_e) = stream.set_nodelay(shared.config.tcp.no_delay) {
+        // non-fatal; continue with defaults
+    }
+    let mut stream = stream;
+    let peer_preface = match server_handshake(&mut stream, &shared.config).await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let (incoming_tx, mut incoming_rx) =
+        incoming_stream_channel(shared.config.mux.max_incoming_streams);
+    let conn = MuxConnection::start(
+        stream,
+        &shared.config.mux,
+        &peer_preface,
+        false,
+        incoming_tx,
+        shared.config.mux.keepalive_interval.is_some(),
+    );
+    let conn_id = shared.register_connection(conn.clone());
+    if shared.is_shutdown() {
+        conn.send_goaway(conn.last_inbound_stream_id());
+        conn.close(RpcError::unavailable());
+        shared.remove_connection(conn_id);
+        return;
+    }
+    let conn_sem = Arc::new(Semaphore::new(
+        shared.config.max_concurrent_streams_per_conn,
+    ));
+    while let Some(stream) = incoming_rx.recv().await {
+        if shared.is_shutdown() {
+            stream.reset(reset_code::CANCELLED).await;
+            continue;
+        }
+        let shared2 = Arc::clone(&shared);
+        let sem2 = Arc::clone(&conn_sem);
+        tokio::spawn(async move {
+            handle_incoming_stream(stream, shared2, sem2).await;
+        });
+    }
+    let _ = conn.closed().await;
+    shared.remove_connection(conn_id);
+}
+
+fn deadline_from_remaining(remaining_ms: u64) -> Option<tokio::time::Instant> {
+    if remaining_ms == u64::MAX {
+        return None;
+    }
+    tokio::time::Instant::now().checked_add(Duration::from_millis(remaining_ms))
+}
+
+fn remaining_ms_ceil(deadline: tokio::time::Instant) -> u64 {
+    let now = tokio::time::Instant::now();
+    if deadline <= now {
+        return 0;
+    }
+    let d = deadline - now;
+    let ms = d.as_millis();
+    let ceil = if !d.subsec_nanos().is_multiple_of(1_000_000) {
+        ms.saturating_add(1)
+    } else {
+        ms
+    };
+    ceil.min((u64::MAX - 1) as u128) as u64
+}
+
+fn reset_code_for_rpc(e: &RpcError) -> u32 {
+    match e.code() {
+        StatusCode::ResourceExhausted => reset_code::MESSAGE_TOO_LARGE,
+        StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
+        StatusCode::Cancelled => reset_code::CANCELLED,
+        StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
+        StatusCode::Unavailable => reset_code::INTERNAL,
+        _ => reset_code::PROTOCOL_ERROR,
+    }
+}
+
+async fn send_status_and_fin(
+    stream: &Arc<MuxStream>,
+    code: StatusCode,
+    message: &str,
+    limits: &FrameLimits,
+) -> Result<(), RpcError> {
+    let status = Status::new(code).with_message(message);
+    let payload = status
+        .encode(limits.max_status_detail_size)
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    let frame = Frame::status(Bytes::from(payload))
+        .encode()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    stream.send_bytes(Bytes::from(frame)).await?;
+    stream.finish().await?;
+    Ok(())
+}
+
+async fn send_response_preamble(
+    response: &Arc<MuxStream>,
+    mode: CallMode,
+    call_id: u64,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), RpcError> {
+    let remaining = deadline.map(remaining_ms_ceil).unwrap_or(u64::MAX);
+    let pre = Preamble::response(mode, call_id, remaining, None);
+    let flags = pre.flags;
+    let payload = pre
+        .encode()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    let frame = Frame::preamble(flags, Bytes::from(payload))
+        .encode()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    response.send_bytes(Bytes::from(frame)).await
+}
+
+async fn handle_unimplemented(stream: Arc<MuxStream>, preamble: &Preamble, limits: &FrameLimits) {
+    let msg = "unsupported protocol version or call mode";
+    if stream.kind() == StreamKind::Bidi {
+        let _ = send_status_and_fin(&stream, StatusCode::Unimplemented, msg, limits).await;
+        stream.release().await;
+        return;
+    }
+    match stream.connection().open_stream(StreamKind::Uni).await {
+        Ok(response) => {
+            let pre = Preamble {
+                proto_version: PROTOCOL_VERSION,
+                mode: preamble.mode,
+                flags: 0,
+                call_id: preamble.call_id,
+                deadline_remaining_ms: preamble.deadline_remaining_ms,
+                method_name: None,
+                trace_context: None,
+            };
+            if let Ok(encoded) = pre.encode() {
+                let flags = if pre.trace_context.is_some() { 0x02 } else { 0 };
+                if let Ok(frame) = Frame::preamble(flags, Bytes::from(encoded)).encode() {
+                    let _ = response.send_bytes(Bytes::from(frame)).await;
+                }
+            }
+            let _ = send_status_and_fin(&response, StatusCode::Unimplemented, msg, limits).await;
+            response.finish().await.ok();
+            response.release().await;
+        }
+        Err(_) => {
+            stream.reset(reset_code::UNIMPLEMENTED).await;
+        }
+    }
+    stream.release().await;
+}
+
+async fn handle_incoming_stream(
+    stream: Arc<MuxStream>,
+    shared: Arc<ServerShared>,
+    conn_sem: Arc<Semaphore>,
+) {
+    let cfg = &shared.config;
+    let limits = FrameLimits::new(cfg.max_message_size, cfg.max_status_detail_size);
+    let first = match stream.read_frame(&limits).await {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            stream.release().await;
+            return;
+        }
+        Err(e) => {
+            if e.code() == StatusCode::ResourceExhausted {
+                stream.reset(reset_code::MESSAGE_TOO_LARGE).await;
+            } else if e.code() == StatusCode::Internal {
+                stream.reset(reset_code::PROTOCOL_ERROR).await;
+            }
+            stream.release().await;
+            return;
+        }
+    };
+    if first.ty != FrameType::Preamble.as_u8() {
+        stream.reset(reset_code::PROTOCOL_ERROR).await;
+        stream.release().await;
+        return;
+    }
+    let preamble = match Preamble::decode(&first.payload) {
+        Ok(p) => p,
+        Err(_) => {
+            stream.reset(reset_code::PROTOCOL_ERROR).await;
+            stream.release().await;
+            return;
+        }
+    };
+    let mode_opt = preamble.call_mode();
+    let layout_ok = match mode_opt {
+        Some(CallMode::Unary) => stream.kind() == StreamKind::Bidi,
+        Some(_) => stream.kind() == StreamKind::Uni,
+        None => false,
+    };
+    if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() || !layout_ok {
+        handle_unimplemented(stream, &preamble, &limits).await;
+        return;
+    }
+    let mode = match mode_opt {
+        Some(m) => m,
+        None => return,
+    };
+    let call_id = preamble.call_id;
+    let deadline = deadline_from_remaining(preamble.deadline_remaining_ms);
+    let method = preamble.method_name.clone().unwrap_or_default();
+    let route = method.clone();
+
+    // For streaming modes, open the response unidirectional logical stream and
+    // write its PREAMBLE before authorization/handler execution.
+    let response_stream: Option<Arc<MuxStream>> = if mode == CallMode::Unary {
+        None
+    } else {
+        match stream.connection().open_stream(StreamKind::Uni).await {
+            Ok(resp) => {
+                if send_response_preamble(&resp, mode, call_id, deadline)
+                    .await
+                    .is_err()
+                {
+                    stream.reset(reset_code::PROTOCOL_ERROR).await;
+                    resp.release().await;
+                    stream.release().await;
+                    return;
+                }
+                Some(resp)
+            }
+            Err(e) => {
+                let code = reset_code_for_rpc(&e);
+                stream.reset(code).await;
+                stream.release().await;
+                return;
+            }
+        }
+    };
+    let response_for_frames = response_stream.as_ref().unwrap_or(&stream);
+
+    let (trace_id, span_id, parent_span_id, sampled) = match preamble.trace_context {
+        Some(tc) => (
+            tc.trace_id,
+            trace::generate_span_id(),
+            Some(tc.span_id),
+            tc.sampled(),
+        ),
+        None => (
+            trace::generate_trace_id(),
+            trace::generate_span_id(),
+            None,
+            true,
+        ),
+    };
+    let is_health_route = route == "__fh_rpc/health";
+    let span = if is_health_route {
+        tracing::Span::none()
+    } else {
+        trace::make_span(
+            true,
+            &route,
+            mode,
+            call_id,
+            TransportKind::Tcp,
+            trace_id,
+            span_id,
+            parent_span_id,
+            sampled,
+        )
+    };
+    let started = std::time::Instant::now();
+    trace::emit_call_start(&span, cfg.event_level, call_id, &route);
+
+    // Concurrency limits and rate limiting (DESIGN 9.3).
+    let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = send_status_and_fin(
+                response_for_frames,
+                StatusCode::ResourceExhausted,
+                "endpoint concurrency limit exceeded",
+                &limits,
+            )
+            .await;
+            response_for_frames.release().await;
+            stream.release().await;
+            trace::finish_span(
+                &span,
+                cfg.event_level,
+                trace::FinishInfo {
+                    code: StatusCode::ResourceExhausted,
+                    raw_code: StatusCode::ResourceExhausted.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("endpoint concurrency limit exceeded".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    };
+    if let Some(rl) = &shared.rate_limiter {
+        if !rl.try_acquire() {
+            drop(endpoint_permit);
+            let _ = send_status_and_fin(
+                response_for_frames,
+                StatusCode::ResourceExhausted,
+                "rate limit exceeded",
+                &limits,
+            )
+            .await;
+            response_for_frames.release().await;
+            stream.release().await;
+            trace::finish_span(
+                &span,
+                cfg.event_level,
+                trace::FinishInfo {
+                    code: StatusCode::ResourceExhausted,
+                    raw_code: StatusCode::ResourceExhausted.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("rate limit exceeded".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    }
+    let conn_permit = match conn_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            drop(endpoint_permit);
+            let _ = send_status_and_fin(
+                response_for_frames,
+                StatusCode::ResourceExhausted,
+                "connection concurrency limit exceeded",
+                &limits,
+            )
+            .await;
+            response_for_frames.release().await;
+            stream.release().await;
+            trace::finish_span(
+                &span,
+                cfg.event_level,
+                trace::FinishInfo {
+                    code: StatusCode::ResourceExhausted,
+                    raw_code: StatusCode::ResourceExhausted.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("connection concurrency limit exceeded".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    };
+
+    let is_health = route == "__fh_rpc/health";
+    let entry = if is_health {
+        None
+    } else {
+        shared.lookup_method(&route)
+    };
+    if !is_health && entry.is_none() {
+        drop(conn_permit);
+        drop(endpoint_permit);
+        let _ = send_status_and_fin(
+            response_for_frames,
+            StatusCode::Unimplemented,
+            "method not found",
+            &limits,
+        )
+        .await;
+        response_for_frames.release().await;
+        stream.release().await;
+        trace::finish_span(
+            &span,
+            cfg.event_level,
+            trace::FinishInfo {
+                code: StatusCode::Unimplemented,
+                raw_code: StatusCode::Unimplemented.as_u32(),
+                success: false,
+                duration_ms: trace::elapsed_ms(started),
+                messages_sent: 0,
+                messages_received: 0,
+                reason: Some("method not found".into()),
+                cancelled: false,
+            },
+        );
+        return;
+    }
+
+    let (handle, cancel_token) = CancelToken::new();
+    stream.attach_cancel(handle.clone());
+    response_for_frames.attach_cancel(handle.clone());
+
+    let response_arc = response_for_frames.clone();
+    let same_stream = mode == CallMode::Unary;
+    let call = ServerCall::new_tcp(
+        mode,
+        route,
+        call_id,
+        TransportKind::Tcp,
+        deadline,
+        cancel_token.clone(),
+        limits,
+        stream.clone(),
+        response_arc.clone(),
+        same_stream,
+        stream.connection().clone(),
+        span.clone(),
+        cfg.event_level,
+    );
+    let _call_guard = CallGuard::new(Arc::clone(&shared), endpoint_permit, conn_permit);
+
+    let dispatch_fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>> = if is_health {
+        Box::pin(run_health(call.clone()))
+    } else {
+        let entry = match entry {
+            Some(e) => e,
+            None => return,
+        };
+        (entry.dispatch)(Arc::clone(&entry.service), call.clone())
+    };
+    let mut task = tokio::spawn(dispatch_fut);
+    let deadline_fut = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(deadline_fut);
+
+    enum Outcome {
+        Done(Result<(), tokio::task::JoinError>),
+        Cancelled,
+        Deadline,
+    }
+    let outcome = tokio::select! {
+        res = &mut task => Outcome::Done(res),
+        _ = cancel_token.cancelled() => {
+            task.abort();
+            let _ = task.await;
+            Outcome::Cancelled
+        }
+        _ = &mut deadline_fut => {
+            task.abort();
+            let _ = task.await;
+            Outcome::Deadline
+        }
+    };
+
+    match outcome {
+        Outcome::Done(Ok(())) => {
+            if !call.status_done_flag() {
+                let _ = call.finish_ok().await;
+            }
+            let (code, raw, reason) = call.terminal_status_info();
+            let success = code == StatusCode::Ok;
+            trace::finish_span(
+                call.span(),
+                call.event_level(),
+                trace::FinishInfo {
+                    code,
+                    raw_code: raw,
+                    success,
+                    duration_ms: trace::elapsed_ms(call.started()),
+                    messages_sent: call.messages_sent(),
+                    messages_received: call.messages_received(),
+                    reason,
+                    cancelled: code == StatusCode::Cancelled,
+                },
+            );
+        }
+        Outcome::Done(Err(join_err)) => {
+            if join_err.is_panic() {
+                let err = RpcError::new(StatusCode::Internal, Origin::Remote)
+                    .with_message("service handler panicked");
+                if !call.status_done_flag() {
+                    let _ = call.finish_error(&err).await;
+                }
+                if cfg.event_level >= EventLevel::Error {
+                    tracing::error!(target: "fh_rpc", call_id = call_id, "service handler panicked");
+                }
+                trace::finish_span(
+                    call.span(),
+                    call.event_level(),
+                    trace::FinishInfo {
+                        code: StatusCode::Internal,
+                        raw_code: StatusCode::Internal.as_u32(),
+                        success: false,
+                        duration_ms: trace::elapsed_ms(call.started()),
+                        messages_sent: call.messages_sent(),
+                        messages_received: call.messages_received(),
+                        reason: Some("service handler panicked".into()),
+                        cancelled: false,
+                    },
+                );
+            } else {
+                trace::finish_span(
+                    call.span(),
+                    call.event_level(),
+                    trace::FinishInfo {
+                        code: StatusCode::Cancelled,
+                        raw_code: StatusCode::Cancelled.as_u32(),
+                        success: false,
+                        duration_ms: trace::elapsed_ms(call.started()),
+                        messages_sent: call.messages_sent(),
+                        messages_received: call.messages_received(),
+                        reason: Some("handler aborted".into()),
+                        cancelled: true,
+                    },
+                );
+            }
+        }
+        Outcome::Cancelled => {
+            let err = call
+                .peer_reset_code()
+                .map(RpcError::from_reset_code)
+                .unwrap_or_else(RpcError::cancelled);
+            trace::finish_span(
+                call.span(),
+                call.event_level(),
+                trace::FinishInfo {
+                    code: err.code(),
+                    raw_code: err.raw_code(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(call.started()),
+                    messages_sent: call.messages_sent(),
+                    messages_received: call.messages_received(),
+                    reason: Some("cancelled by peer".into()),
+                    cancelled: true,
+                },
+            );
+        }
+        Outcome::Deadline => {
+            let err = RpcError::deadline_exceeded();
+            if !call.terminal_sent_flag() {
+                if !call.status_done_flag() {
+                    let status =
+                        Status::new(StatusCode::DeadlineExceeded).with_message("deadline exceeded");
+                    if call.finish_status(status).await.is_err() {
+                        call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
+                    }
+                } else {
+                    call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
+                }
+            }
+            trace::finish_span(
+                call.span(),
+                call.event_level(),
+                trace::FinishInfo {
+                    code: StatusCode::DeadlineExceeded,
+                    raw_code: StatusCode::DeadlineExceeded.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(call.started()),
+                    messages_sent: call.messages_sent(),
+                    messages_received: call.messages_received(),
+                    reason: Some(err.message().unwrap_or("deadline exceeded").into()),
+                    cancelled: false,
+                },
+            );
+        }
+    }
+
+    call.cleanup().await;
+    drop(_call_guard);
+}
+
+fn empty_doc_fhbin() -> Result<Vec<u8>, RpcError> {
+    let mut b = fh_data::DocBuilder::new();
+    b.begin_object()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    b.end_object()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    let doc = b
+        .finish()
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    let mut out = Vec::new();
+    doc.encode_fhbin_into(&mut out)
+        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    Ok(out)
+}
+
+async fn run_health(call: ServerCall) {
+    let result: Result<(), RpcError> = async {
+        let _req = call.recv_unary_message().await?;
+        let bytes = empty_doc_fhbin()?;
+        call.send_encoded(Bytes::from(bytes)).await?;
+        call.finish_ok().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        let _ = call.finish_error(&e).await;
+    }
+}
+
+#[allow(dead_code)]
+fn _msg_ref(_m: Message) {}

@@ -1,0 +1,257 @@
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use fh_rpc::message::Decode;
+use fh_rpc::proto::CallMode;
+use fh_rpc::server::ServerCall;
+use fh_rpc::{
+    CallOptions, Client, ClientConfig, RequestStream, ResponseSink, RpcError, Server, ServerConfig,
+    TransportMode,
+};
+
+static NS_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn decode_string(msg: fh_rpc::message::Message) -> Result<String, RpcError> {
+    let bytes = msg.as_slice().to_vec();
+    <String as Decode>::decode(&bytes)
+        .map_err(|e| RpcError::invalid_argument().with_message(format!("{e}")))
+}
+
+fn dispatch_echo(
+    _svc: Arc<dyn Any + Send + Sync>,
+    call: ServerCall,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), RpcError> = async {
+            let msg = call.recv_unary_message().await?;
+            let req = decode_string(msg)?;
+            call.send_message(&req).await?;
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+fn dispatch_stream(
+    _svc: Arc<dyn Any + Send + Sync>,
+    call: ServerCall,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), RpcError> = async {
+            let msg = call
+                .recv_message()
+                .await?
+                .ok_or_else(|| RpcError::invalid_argument().with_message("missing request"))?;
+            let count: usize = decode_string(msg)?.parse().unwrap_or(0);
+            let tx = ResponseSink::<Vec<u8>>::new(call.clone());
+            let payload = vec![0u8; 1024];
+            for _ in 0..count {
+                tx.send(payload.clone()).await?;
+            }
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+fn dispatch_upload(
+    _svc: Arc<dyn Any + Send + Sync>,
+    call: ServerCall,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), RpcError> = async {
+            let mut stream = RequestStream::<Vec<u8>>::new(call.clone());
+            let mut total = 0usize;
+            while let Some(msg) = stream.next().await {
+                total += msg?.len();
+            }
+            call.send_message(&(total as i64)).await?;
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+async fn start_pair(ipc: bool) -> (Server, Client, fh_rpc::ClientHandle, String) {
+    let ns = format!(
+        "bench_{}_{}",
+        std::process::id(),
+        NS_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.namespace = ns.clone();
+    scfg.ipc.enabled = ipc;
+    let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let svc: Arc<dyn Any + Send + Sync> = Arc::new(());
+    server
+        .register_descriptor(
+            fh_rpc::ServiceDescriptor::new("Bench", Arc::clone(&svc))
+                .method("echo", CallMode::Unary, dispatch_echo)
+                .method("stream", CallMode::ServerStream, dispatch_stream)
+                .method("upload", CallMode::ClientStream, dispatch_upload),
+        )
+        .unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("Bench", vec![addr]);
+    let mut ccfg = ClientConfig::default();
+    ccfg.ipc.namespace = ns.clone();
+    ccfg.transport_mode = if ipc {
+        TransportMode::Ipc
+    } else {
+        TransportMode::Tcp
+    };
+    ccfg.resolver = resolver;
+    ccfg.connect_timeout = Duration::from_secs(5);
+    let client = Client::new(ccfg).await.unwrap();
+    let handle = client.handle();
+    (server, client, handle, ns)
+}
+
+fn bench_unary(c: &mut Criterion) {
+    for &ipc in &[false, true] {
+        #[cfg(not(feature = "ipc"))]
+        if ipc {
+            continue;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server, client, handle, _ns) = rt.block_on(async { start_pair(ipc).await });
+        let req = handle.encode_request(&"hello".to_string()).unwrap();
+        let label = if ipc { "ipc" } else { "tcp" };
+        let mut group = c.benchmark_group(format!("unary_{label}"));
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("echo_small_message", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    handle
+                        .call_unary_bytes("Bench/echo", req.clone(), opts)
+                        .await
+                        .unwrap()
+                })
+            });
+        });
+        group.finish();
+        rt.block_on(async {
+            client.close().await;
+            server.shutdown().await;
+        });
+    }
+}
+
+fn bench_streaming(c: &mut Criterion) {
+    for &ipc in &[false, true] {
+        #[cfg(not(feature = "ipc"))]
+        if ipc {
+            continue;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server, client, handle, _ns) = rt.block_on(async { start_pair(ipc).await });
+        let req = handle.encode_request(&"32".to_string()).unwrap();
+        let label = if ipc { "ipc" } else { "tcp" };
+        let mut group = c.benchmark_group(format!("stream_{label}"));
+        group.throughput(Throughput::Bytes(32 * 1024));
+        group.bench_function("server_stream_32x1k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut stream = handle
+                        .start_server_stream::<Vec<u8>>("Bench/stream", req.clone(), opts)
+                        .await
+                        .unwrap();
+                    let mut count = 0usize;
+                    while let Some(m) = stream.message().await {
+                        let m = m.unwrap();
+                        count += m.len();
+                    }
+                    assert_eq!(count, 32 * 1024);
+                })
+            });
+        });
+
+        let req_clients = handle.encode_request(&"4".to_string()).unwrap();
+        group.throughput(Throughput::Bytes(32 * 1024));
+        group.bench_function("client_stream_8x4k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut call = handle
+                        .start_client_stream::<i64>("Bench/upload", opts)
+                        .await
+                        .unwrap();
+                    let payload = vec![7u8; 4096];
+                    for _ in 0..8 {
+                        call.send(payload.clone()).await.unwrap();
+                    }
+                    let total = call.finish().await.unwrap();
+                    assert_eq!(total, 8 * 4096);
+                })
+            });
+        });
+        let _ = req_clients;
+        group.finish();
+        rt.block_on(async {
+            client.close().await;
+            server.shutdown().await;
+        });
+    }
+}
+
+fn bench_codec(c: &mut Criterion) {
+    let mut b = fh_data::DocBuilder::new();
+    b.begin_object().unwrap();
+    b.key(b"sensor").unwrap();
+    b.str("sensor-1").unwrap();
+    b.key(b"values").unwrap();
+    b.begin_array().unwrap();
+    for i in 0..8 {
+        b.int(i).unwrap();
+    }
+    b.end_array().unwrap();
+    b.end_object().unwrap();
+    let doc = b.finish().unwrap();
+    let encoded = doc.encode_fhbin().unwrap();
+
+    let mut group = c.benchmark_group("codec");
+    group.bench_function("fhbin_encode", |bencher| {
+        bencher.iter(|| {
+            let mut out = Vec::with_capacity(encoded.len());
+            doc.encode_fhbin_into(&mut out).unwrap();
+            out
+        });
+    });
+    group.bench_function("fhbin_decode", |bencher| {
+        bencher.iter(|| {
+            let d = fh_data::decode(&encoded).unwrap();
+            std::hint::black_box(d.node_count())
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_unary, bench_streaming, bench_codec);
+criterion_main!(benches);

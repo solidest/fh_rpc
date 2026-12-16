@@ -9,7 +9,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 > 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 本项目当前处于设计完成阶段（PRD v1.4、DESIGN v1.3），代码实现尚未开始。下文中的代码片段为接口形态示意，最终 API 以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
+> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.5、DESIGN v1.4）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
 ---
 
@@ -115,17 +115,23 @@ pub trait DeviceControl {
 struct MyDevice;
 
 impl DeviceControl for MyDevice {
-    async fn ping(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError> {
+    // 借用请求缓冲并返回借用响应时，需要显式命名生命周期
+    async fn ping<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
         // 从 req 中按需读取字段，直接零拷贝访问
-        // 返回 fh_data 文档
+        Ok(req)
     }
 
-    async fn status_stream(&self, req: Doc<'_>, tx: ResponseSink<Doc<'_>>) -> Result<(), RpcError> {
+    async fn status_stream<'a>(
+        &self,
+        req: Doc<'a>,
+        tx: ResponseSink<Doc<'a>>,
+    ) -> Result<(), RpcError> {
         // 通过 tx 持续发送响应消息（背压时异步等待，不丢消息）
+        tx.send(&req).await
     }
 }
 
-// 示意：绑定端点并注册生成的服务分发器
+// 绑定端点并注册生成的服务分发器
 let mut server = Server::bind(addr, ServerConfig::default()).await?;
 register_device_control(&mut server, MyDevice)?;
 ```
@@ -135,13 +141,24 @@ register_device_control(&mut server, MyDevice)?;
 ### 3. 发起调用
 
 ```rust
-// 示意：通过生成的客户端 stub 发起一元调用
+// 示意：解析逻辑服务名到端点地址并创建客户端
+let resolver = Arc::new(StaticResolver::new());
+resolver.insert("DeviceControl", vec![addr]);
+let config = ClientConfig {
+    resolver,
+    ..ClientConfig::default() // TransportMode::Auto
+};
+let client = Client::new(config).await?;
+
+// 通过生成的客户端 stub 发起一元调用
 let stub = DeviceControlClient::new(client.handle()); // 等价：let stub: DeviceControlClient = client.stub();
 let resp: DocBuf = stub.ping(req_doc).await?;
 
 // 带截止时间的调用
 let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req_doc).await?;
 ```
+
+> 服务端 `RequestStream<Req>::next()` 返回 `Req`；其中流式请求的 `Doc<'_>` 由拥有缓冲解码以满足安全 Rust 生命周期约束，非流式请求与客户端响应侧仍保持零拷贝（`DocBuf::as_doc()` / 借用请求缓冲）。详见 DESIGN 4.1/5.1 与 `examples/basic.rs`。
 
 每次调用都可设置截止时间（deadline），超时后本地立即返回 `DeadlineExceeded`，并尽力向对端传播取消。流式方法返回 `ResponseStream` / `ClientStreamCall` / `BidiCall` 句柄，详见 [`docs/DESIGN.md`](docs/DESIGN.md) 4.5 节。
 
@@ -248,7 +265,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.4（6.1 节）初稿目标，需在 M1 阶段用基准数据校准（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.5（6.1 节）性能目标。基准脚本已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -276,8 +293,9 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.4） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.3） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.5） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.4） |
+| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 基准环境、复现命令、实测结果与偏差说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
 ---
@@ -286,12 +304,12 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.3](docs/DESIGN.md)） |
-| M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 待开始 |
-| M2 | 三种流式调用（背压、提前结束与取消语义） | 待开始 |
-| M3 | 错误、超时与连接管理 | 待开始 |
-| M4 | 负载均衡与地址解析 | 待开始 |
-| M5 | 可观测性完善 | 待开始 |
-| M6 | 性能调优与文档收尾 | 待开始 |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.4](docs/DESIGN.md)） |
+| M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 已完成 |
+| M2 | 三种流式调用（背压、提前结束与取消语义） | 已完成 |
+| M3 | 错误、超时与连接管理 | 已完成 |
+| M4 | 负载均衡与地址解析 | 已完成 |
+| M5 | 可观测性完善 | 已完成 |
+| M6 | 性能调优与文档收尾 | 已完成（基准报告见 [BENCHMARKS](docs/BENCHMARKS.md)） |
 
 里程碑为阶段划分，不绑定具体日期。

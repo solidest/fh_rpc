@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目状态
 
-fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同主机 iceoryx2 共享内存 IPC / 跨主机 TCP + 框架内置轻量多路复用 + fh_data/FhBin v2 序列化 + Rust trait 服务契约 + 原生 tracing）。当前仓库**仅有文档，尚无源代码与 `Cargo.toml`**；处于设计完成、实现待启动阶段（里程碑 M0 已完成，M1 起待开始）。
+fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同主机 iceoryx2 共享内存 IPC / 跨主机 TCP + 框架内置轻量多路复用 + fh_data/FhBin v2 序列化 + Rust trait 服务契约 + 原生 tracing）。仓库已包含 `fh_rpc`、`fh_rpc_macros`、测试、模糊测试目标、基准与示例，按 DESIGN 17 章完成 M0～M6；实测性能与偏差记录于 `docs/BENCHMARKS.md`。
 
 ## 权威文档与同步规则
 
-- `docs/PRD.md`（v1.4）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
-- `docs/DESIGN.md`（v1.3）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
+- `docs/PRD.md`（v1.5）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
+- `docs/DESIGN.md`（v1.4）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
 - `README.md` 面向用户（概览、示例、不包含项声明、安全警示）；`CHANGELOG.md` 记录版本与文档变更。
-- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.4 ↔ DESIGN v1.3）。
+- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.5 ↔ DESIGN v1.4）。
 - 实现新能力前先查 DESIGN 对应章节与 PRD 追溯矩阵，不要自行发明与设计冲突的 API 或线格式。
 
 ## 公共 API 边界（不可越线）
@@ -108,5 +108,5 @@ cargo bench --no-run
 
 ## 工具链与 CI 补充
 
-- 上述命令在代码落地后生效（见 DESIGN 14.3）；当前仓库尚无任何可执行的构建/测试命令。
+- 上述命令已可执行（产物见 `fh_rpc/`、`fh_rpc_macros/`、`fuzz/`）；`cargo-fuzz` 目标位于 `fuzz/fuzz_targets/`。
 - CI 需固定 stable 工具链版本并提交 `Cargo.lock`（锁定 iceoryx2、tokio、fh_data 版本）；基准相对基线的显著退化应阻断合入或给出书面说明。

@@ -1,0 +1,1086 @@
+#![cfg(feature = "macros")]
+#![allow(clippy::field_reassign_with_default, dead_code)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use fh_data::{Doc, DocBuilder};
+use fh_rpc::{
+    CallOptions, Client, ClientConfig, Origin, RequestStream, ResponseSink, RpcError, Server,
+    ServerConfig, StatusCode, TransportMode,
+};
+
+// ---- Test service ----
+
+#[fh_rpc::service]
+pub trait TestService {
+    async fn echo(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
+    async fn add(&self, req: i64) -> Result<i64, RpcError>;
+    async fn fail(&self, req: i64) -> Result<i64, RpcError>;
+    async fn panic_call(&self, req: i64) -> Result<i64, RpcError>;
+    async fn slow(&self, req: i64) -> Result<i64, RpcError>;
+    async fn stream_n(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
+    async fn upload(&self, req: RequestStream<String>) -> Result<String, RpcError>;
+    async fn bidi(
+        &self,
+        req: RequestStream<String>,
+        tx: ResponseSink<String>,
+    ) -> Result<(), RpcError>;
+    async fn early_error(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
+    async fn slow_stream(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
+    async fn big(&self, req: i64) -> Result<String, RpcError>;
+    async fn big_error(&self, req: i64) -> Result<i64, RpcError>;
+}
+
+#[derive(Clone, Default)]
+struct Counters {
+    active_slow: Arc<AtomicUsize>,
+    stream_sent: Arc<AtomicUsize>,
+    slow_stream_active: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        ActiveGuard(counter)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct TestSvc {
+    c: Counters,
+}
+
+fn detail_bytes(code: i64) -> Vec<u8> {
+    let mut b = DocBuilder::new();
+    b.begin_object().unwrap();
+    b.key(b"detail").unwrap();
+    b.int(code).unwrap();
+    b.end_object().unwrap();
+    let doc = b.finish().unwrap();
+    let mut out = Vec::new();
+    doc.encode_fhbin_into(&mut out).unwrap();
+    out
+}
+
+impl TestService for TestSvc {
+    async fn echo<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
+        self.c.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(req)
+    }
+
+    async fn add(&self, req: i64) -> Result<i64, RpcError> {
+        Ok(req + 1)
+    }
+
+    async fn fail(&self, req: i64) -> Result<i64, RpcError> {
+        if req == 77 {
+            return Err(RpcError::with_raw_code(77, Origin::Remote)
+                .with_message("unknown raw")
+                .with_detail(Bytes::from(detail_bytes(77))));
+        }
+        if req == -1 {
+            return Err(RpcError::new(StatusCode::Cancelled, Origin::Remote).with_message("c"));
+        }
+        let code = StatusCode::from_u32(req as u32);
+        Err(RpcError::new(code, Origin::Remote)
+            .with_message(format!("fail-{req}"))
+            .with_detail(Bytes::from(detail_bytes(req))))
+    }
+
+    async fn panic_call(&self, _req: i64) -> Result<i64, RpcError> {
+        panic!("boom from handler");
+    }
+
+    async fn slow(&self, req: i64) -> Result<i64, RpcError> {
+        let _guard = ActiveGuard::new(Arc::clone(&self.c.active_slow));
+        tokio::time::sleep(Duration::from_millis(req.max(0) as u64)).await;
+        Ok(req)
+    }
+
+    async fn stream_n(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
+        let mut parts = req.split(',');
+        let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let size: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        for i in 0..count {
+            let mut msg = format!("{i}:");
+            while msg.len() < size {
+                msg.push('x');
+            }
+            tx.send(msg).await?;
+            self.c.stream_sent.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn upload(&self, mut req: RequestStream<String>) -> Result<String, RpcError> {
+        let mut out = String::new();
+        while let Some(msg) = req.next().await {
+            out.push_str(&msg?);
+        }
+        Ok(out)
+    }
+
+    async fn bidi(
+        &self,
+        mut req: RequestStream<String>,
+        tx: ResponseSink<String>,
+    ) -> Result<(), RpcError> {
+        while let Some(msg) = req.next().await {
+            tx.send(msg?).await?;
+        }
+        Ok(())
+    }
+
+    async fn early_error(&self, _req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
+        tx.send("first".to_string()).await?;
+        Err(RpcError::new(StatusCode::NotFound, Origin::Remote)
+            .with_message("early stop")
+            .with_detail(Bytes::from(detail_bytes(404))))
+    }
+
+    async fn slow_stream(&self, _req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
+        let _guard = ActiveGuard::new(Arc::clone(&self.c.slow_stream_active));
+        for i in 0..100usize {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if tx.send(format!("s{i}")).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn big(&self, req: i64) -> Result<String, RpcError> {
+        let n = req.max(0) as usize;
+        let mut out = String::with_capacity(n);
+        for _ in 0..n {
+            out.push('z');
+        }
+        Ok(out)
+    }
+
+    async fn big_error(&self, req: i64) -> Result<i64, RpcError> {
+        let n = req.max(0) as usize;
+        let mut b = DocBuilder::new();
+        b.begin_object().unwrap();
+        b.key(b"blob").unwrap();
+        b.str(&"e".repeat(n)).unwrap();
+        b.end_object().unwrap();
+        let doc = b.finish().unwrap();
+        let mut bytes = Vec::new();
+        doc.encode_fhbin_into(&mut bytes).unwrap();
+        Err(RpcError::new(StatusCode::NotFound, Origin::Remote)
+            .with_message("big detail")
+            .with_detail(Bytes::from(bytes)))
+    }
+}
+
+// ---- Helpers ----
+
+fn unique_ns() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "test_{}_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+    )
+}
+
+fn build_doc(v: i64) -> Doc<'static> {
+    let mut b = DocBuilder::new();
+    b.begin_object().unwrap();
+    b.key(b"v").unwrap();
+    b.int(v).unwrap();
+    b.end_object().unwrap();
+    b.finish().unwrap()
+}
+
+fn doc_value(doc: &Doc<'_>) -> i64 {
+    doc.get_path("v").and_then(|n| n.as_i64()).unwrap_or(-999)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tr {
+    Tcp,
+    #[cfg(feature = "ipc")]
+    Ipc,
+    #[allow(dead_code)]
+    Auto,
+}
+
+impl Tr {
+    fn modes() -> Vec<Tr> {
+        #[allow(unused_mut)]
+        let mut v = vec![Tr::Tcp];
+        #[cfg(feature = "ipc")]
+        v.push(Tr::Ipc);
+        v
+    }
+}
+
+struct Env {
+    server: Option<Server>,
+    client: Client,
+    stub: TestServiceClient,
+    c: Counters,
+}
+
+impl Env {
+    async fn start(tr: Tr, configure: impl FnOnce(&mut ServerConfig, &mut ClientConfig)) -> Env {
+        let ns = unique_ns();
+        let c = Counters::default();
+        let mut scfg = ServerConfig::default();
+        scfg.ipc.namespace = ns.clone();
+        let mut ccfg = ClientConfig::default();
+        ccfg.ipc.namespace = ns.clone();
+        ccfg.transport_mode = match tr {
+            Tr::Tcp => TransportMode::Tcp,
+            #[cfg(feature = "ipc")]
+            Tr::Ipc => TransportMode::Ipc,
+            Tr::Auto => TransportMode::Auto,
+        };
+        configure(&mut scfg, &mut ccfg);
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .expect("bind");
+        let addr = server.local_addr();
+        register_test_service(&mut server, TestSvc { c: c.clone() }).expect("register");
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("TestService", vec![addr]);
+        ccfg.resolver = resolver;
+        let client = Client::new(ccfg).await.expect("client");
+        let stub = TestServiceClient::new(client.handle());
+        Env {
+            server: Some(server),
+            client,
+            stub,
+            c,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.client.close().await;
+        if let Some(s) = self.server.take() {
+            s.shutdown().await;
+        }
+    }
+}
+
+fn deadline_opts() -> CallOptions {
+    CallOptions::deadline(Duration::from_secs(5))
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    cond()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_codes_and_details() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let resp = env
+            .stub
+            .echo_with(deadline_opts(), build_doc(11))
+            .await
+            .unwrap();
+        assert_eq!(doc_value(&resp.as_doc()), 11);
+        assert_eq!(env.stub.add(41).await.unwrap(), 42);
+
+        for code in [
+            (1, StatusCode::Cancelled),
+            (3, StatusCode::InvalidArgument),
+            (4, StatusCode::DeadlineExceeded),
+            (5, StatusCode::NotFound),
+            (8, StatusCode::ResourceExhausted),
+            (12, StatusCode::Unimplemented),
+            (13, StatusCode::Internal),
+            (14, StatusCode::Unavailable),
+            (2, StatusCode::Unknown),
+        ] {
+            let err = env
+                .stub
+                .fail_with(deadline_opts(), code.0)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code.1, "transport={tr:?} raw={}", code.0);
+            assert_eq!(err.raw_code(), code.0 as u32);
+            assert!(err.is_remote());
+            assert_eq!(err.message(), Some(format!("fail-{}", code.0).as_str()));
+            let detail = err.detail().expect("detail decodes");
+            assert_eq!(
+                detail.get_path("detail").and_then(|n| n.as_i64()),
+                Some(code.0)
+            );
+        }
+        let err = env.stub.fail_with(deadline_opts(), 77).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unknown);
+        assert_eq!(err.raw_code(), 77);
+        assert_eq!(
+            err.detail()
+                .and_then(|d| d.get_path("detail").and_then(|n| n.as_i64())),
+            Some(77)
+        );
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streaming_modes_and_early_error() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+
+        // Server stream 0 messages
+        let mut stream = env.stub.stream_n("0,10".to_string()).await.unwrap();
+        assert!(stream.message().await.is_none());
+
+        // Server stream N messages
+        let mut stream = env.stub.stream_n("4,16".to_string()).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(m) = stream.message().await {
+            got.push(m.unwrap());
+        }
+        assert_eq!(got.len(), 4);
+        assert!(got[0].starts_with("0:"));
+
+        // Client stream 0 and N messages
+        let call = env.stub.upload().await.unwrap();
+        assert_eq!(call.finish().await.unwrap(), "");
+        let mut call = env.stub.upload().await.unwrap();
+        call.send("a".to_string()).await.unwrap();
+        call.send("b".to_string()).await.unwrap();
+        call.send("c".to_string()).await.unwrap();
+        assert_eq!(call.finish().await.unwrap(), "abc");
+
+        // Bidi with 0 and 3 messages
+        let mut bidi = env.stub.bidi().await.unwrap();
+        bidi.finish_send().await.unwrap();
+        assert!(bidi.message().await.is_none());
+
+        let mut bidi = env.stub.bidi().await.unwrap();
+        for i in 0..3 {
+            bidi.send(format!("m{i}")).await.unwrap();
+        }
+        bidi.finish_send().await.unwrap();
+        let mut echoed = Vec::new();
+        while let Some(m) = bidi.message().await {
+            echoed.push(m.unwrap());
+        }
+        assert_eq!(echoed, vec!["m0", "m1", "m2"]);
+
+        // Early error after one message
+        let mut stream = env.stub.early_error("x".to_string()).await.unwrap();
+        let first = stream.message().await.unwrap().unwrap();
+        assert_eq!(first, "first");
+        let err = stream.message().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), StatusCode::NotFound);
+        assert_eq!(
+            err.detail()
+                .and_then(|d| d.get_path("detail").and_then(|n| n.as_i64())),
+            Some(404)
+        );
+        assert!(stream.message().await.is_none());
+
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn panic_is_isolated_and_followup_works() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let err = env
+            .stub
+            .panic_call_with(deadline_opts(), 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Internal);
+        let resp = env
+            .stub
+            .echo_with(deadline_opts(), build_doc(5))
+            .await
+            .unwrap();
+        assert_eq!(doc_value(&resp.as_doc()), 5);
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_cancel_and_drop_cleanup() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+
+        // Deadline expiry
+        let err = env
+            .stub
+            .slow_with(CallOptions::deadline(Duration::from_millis(60)), 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::DeadlineExceeded, "transport={tr:?}");
+        assert!(
+            wait_until(
+                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+                Duration::from_secs(1)
+            )
+            .await,
+            "server handler did not stop after deadline"
+        );
+
+        // Explicit cancel token
+        let (handle, token) = fh_rpc::CancelToken::new();
+        let client_stub = env.stub.clone();
+        let call = tokio::spawn(async move {
+            client_stub
+                .slow_with(CallOptions::default().with_cancel_token(token), 1000)
+                .await
+        });
+        assert!(
+            wait_until(
+                || env.c.active_slow.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(1)
+            )
+            .await
+        );
+        handle.cancel();
+        let err = call.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), StatusCode::Cancelled);
+        assert!(
+            wait_until(
+                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+                Duration::from_secs(1)
+            )
+            .await
+        );
+
+        // Dropping the call future cancels server processing
+        let fut = env.stub.slow_with(deadline_opts(), 1000);
+        let _ = tokio::time::timeout(Duration::from_millis(60), fut).await;
+        assert!(
+            wait_until(
+                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+                Duration::from_secs(1)
+            )
+            .await,
+            "drop-cancel did not stop handler"
+        );
+
+        // Dropping a streaming call cancels the server handler
+        let mut stream = env.stub.slow_stream("x".to_string()).await.unwrap();
+        let first = stream.message().await.unwrap().unwrap();
+        assert!(first.starts_with('s'));
+        drop(stream);
+        assert!(
+            wait_until(
+                || env.c.slow_stream_active.load(Ordering::SeqCst) == 0,
+                Duration::from_secs(2)
+            )
+            .await,
+            "stream drop did not stop handler"
+        );
+
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrency_and_rate_rejection() {
+    for tr in Tr::modes() {
+        // Endpoint concurrency limit
+        let env = Env::start(tr, |s, _| {
+            s.max_concurrent_calls = 1;
+        })
+        .await;
+        let stub = env.stub.clone();
+        let slow_task = tokio::spawn(async move { stub.slow(300).await });
+        assert!(
+            wait_until(
+                || env.c.active_slow.load(Ordering::SeqCst) > 0,
+                Duration::from_secs(1)
+            )
+            .await
+        );
+        let err = env
+            .stub
+            .echo_with(deadline_opts(), build_doc(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::ResourceExhausted);
+        assert_eq!(slow_task.await.unwrap().unwrap(), 300);
+        let resp = env
+            .stub
+            .echo_with(deadline_opts(), build_doc(2))
+            .await
+            .unwrap();
+        assert_eq!(doc_value(&resp.as_doc()), 2);
+        env.shutdown().await;
+
+        // Rate limit
+        let env = Env::start(tr, |s, _| {
+            s.rate_limit = Some(fh_rpc::RateLimit::with_burst(10, 1));
+        })
+        .await;
+        env.stub.add(1).await.unwrap();
+        let err = env.stub.add(1).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::ResourceExhausted);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        env.stub.add(2).await.unwrap();
+        env.shutdown().await;
+    }
+}
+
+fn big_doc(len: usize) -> Doc<'static> {
+    let mut b = DocBuilder::new();
+    b.begin_object().unwrap();
+    b.key(b"blob").unwrap();
+    b.str(&"a".repeat(len)).unwrap();
+    b.end_object().unwrap();
+    b.finish().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_backpressure_and_no_loss() {
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            cfg.stream_recv_window = 4096;
+            cfg.conn_recv_window = 64 * 1024;
+            cfg.max_mux_frame_payload = 512;
+        }
+    })
+    .await;
+    let mut stream = env.stub.stream_n("60,512".to_string()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let sent_while_blocked = env.c.stream_sent.load(Ordering::SeqCst);
+    assert!(
+        sent_while_blocked < 60,
+        "sender was not backpressured: sent={sent_while_blocked}"
+    );
+    let mut got = Vec::new();
+    while let Some(m) = stream.message().await {
+        got.push(m.unwrap());
+    }
+    assert_eq!(got.len(), 60);
+    for (i, msg) in got.iter().enumerate() {
+        assert!(msg.starts_with(&format!("{i}:")));
+    }
+    assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 60);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_backpressure_queue_and_isolation() {
+    // Queue backpressure
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.channel_queue_capacity = 2;
+        c.ipc.channel_queue_capacity = 2;
+    })
+    .await;
+    let mut stream = env.stub.stream_n("12,64".to_string()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let sent_while_blocked = env.c.stream_sent.load(Ordering::SeqCst);
+    assert!(
+        sent_while_blocked < 12,
+        "IPC channel queue was not bounded: sent={sent_while_blocked}"
+    );
+    let mut got = Vec::new();
+    while let Some(m) = stream.message().await {
+        got.push(m.unwrap());
+    }
+    assert_eq!(got.len(), 12);
+    assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 12);
+    env.shutdown().await;
+
+    // Channel isolation: slow call does not block another call
+    let env = Env::start(Tr::Ipc, |_, _| {}).await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move { stub.slow(400).await });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    let start = std::time::Instant::now();
+    env.stub
+        .echo_with(
+            CallOptions::deadline(Duration::from_millis(150)),
+            build_doc(9),
+        )
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "fast call blocked by slow call"
+    );
+    assert_eq!(slow.await.unwrap().unwrap(), 400);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_channel_pool_limits_and_sample_limit() {
+    // Server-side max_concurrent_channels rejection
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.max_concurrent_channels = 1;
+        c.ipc.max_concurrent_channels = 64;
+    })
+    .await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move { stub.slow(350).await });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    let err = env
+        .stub
+        .echo_with(CallOptions::deadline(Duration::from_secs(2)), build_doc(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    assert_eq!(slow.await.unwrap().unwrap(), 350);
+    env.stub
+        .echo_with(CallOptions::deadline(Duration::from_secs(2)), build_doc(2))
+        .await
+        .unwrap();
+    env.shutdown().await;
+
+    // Client-side channel pool limit
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.max_concurrent_channels = 64;
+        c.ipc.max_concurrent_channels = 1;
+    })
+    .await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move { stub.slow(300).await });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    let err = env
+        .stub
+        .echo_with(CallOptions::deadline(Duration::from_secs(2)), build_doc(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    assert_eq!(slow.await.unwrap().unwrap(), 300);
+    env.shutdown().await;
+
+    // Sample size limit (request and response)
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.sample_payload_limit = 128;
+        c.ipc.sample_payload_limit = 128;
+    })
+    .await;
+    let err = env
+        .stub
+        .echo_with(deadline_opts(), big_doc(400))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    let err = env.stub.big_with(deadline_opts(), 400).await.unwrap_err();
+    assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    // Small calls still work
+    env.stub.big_with(deadline_opts(), 10).await.unwrap();
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_peer_exit_maps_unavailable() {
+    let mut env = Env::start(Tr::Ipc, |_, _| {}).await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move {
+        stub.slow_with(CallOptions::deadline(Duration::from_secs(2)), 1500)
+            .await
+    });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    // Drop the server abruptly, simulating peer process exit.
+    drop(env.server.take());
+    let res = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("client call should finish after server exit")
+        .unwrap();
+    let err = res.unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    env.client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_reconnect_with_backoff() {
+    let ns = unique_ns();
+    let c = Counters::default();
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.namespace = ns.clone();
+    let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg.clone())
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    register_test_service(&mut server, TestSvc { c: c.clone() }).unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TestService", vec![addr]);
+    let mut ccfg = ClientConfig::default();
+    ccfg.transport_mode = TransportMode::Tcp;
+    ccfg.ipc.namespace = ns.clone();
+    ccfg.resolver = resolver;
+    let client = Client::new(ccfg).await.unwrap();
+    let stub = TestServiceClient::new(client.handle());
+    stub.echo_with(deadline_opts(), build_doc(1)).await.unwrap();
+
+    server.shutdown().await;
+
+    let err = stub
+        .echo_with(deadline_opts(), build_doc(2))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    // Immediate retry stays in backoff and fails fast.
+    let start = std::time::Instant::now();
+    let err2 = stub
+        .echo_with(deadline_opts(), build_doc(3))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code(), StatusCode::Unavailable);
+    assert!(start.elapsed() < Duration::from_millis(200));
+
+    // Restart the server on the same address; client reconnects after backoff.
+    let mut server2 = Server::bind(addr, scfg).await.unwrap();
+    register_test_service(&mut server2, TestSvc { c: c.clone() }).unwrap();
+    let mut ok = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        match stub.echo_with(deadline_opts(), build_doc(4)).await {
+            Ok(resp) => {
+                assert_eq!(doc_value(&resp.as_doc()), 4);
+                ok = true;
+                break;
+            }
+            Err(e) => {
+                assert!(
+                    e.code() == StatusCode::Unavailable || e.code() == StatusCode::DeadlineExceeded,
+                    "unexpected reconnect error: {e:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+    assert!(ok, "client did not reconnect after server restart");
+    client.close().await;
+    server2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_fallback_to_tcp_and_disabled_fallback() {
+    // Server with IPC disabled -> Auto must fall back to TCP when allowed.
+    let env = Env::start(Tr::Auto, |s, _| {
+        s.ipc.enabled = false;
+    })
+    .await;
+    env.stub
+        .echo_with(deadline_opts(), build_doc(21))
+        .await
+        .unwrap();
+    env.shutdown().await;
+
+    let env = Env::start(Tr::Auto, |s, c| {
+        s.ipc.enabled = false;
+        c.allow_ipc_fallback_to_tcp = false;
+    })
+    .await;
+    let err = env
+        .stub
+        .echo_with(deadline_opts(), build_doc(22))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_mode_rejects_remote_target() {
+    let mut cfg = ClientConfig::default();
+    cfg.transport_mode = TransportMode::Ipc;
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TestService", vec!["203.0.113.9:9999".parse().unwrap()]);
+    cfg.resolver = resolver;
+    let client = Client::new(cfg).await.unwrap();
+    let stub = TestServiceClient::new(client.handle());
+    let err = stub
+        .echo_with(
+            CallOptions::deadline(Duration::from_millis(500)),
+            build_doc(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_balancing_and_active_health_recovery() {
+    let ns1 = unique_ns();
+    let ns2 = unique_ns();
+    let c1 = Counters::default();
+    let c2 = Counters::default();
+    let mut s1 = Server::bind("127.0.0.1:0".parse().unwrap(), {
+        let mut cfg = ServerConfig::default();
+        cfg.ipc.enabled = false;
+        cfg
+    })
+    .await
+    .unwrap();
+    let a1 = s1.local_addr();
+    register_test_service(&mut s1, TestSvc { c: c1.clone() }).unwrap();
+    let mut s2 = Server::bind("127.0.0.1:0".parse().unwrap(), {
+        let mut cfg = ServerConfig::default();
+        cfg.ipc.namespace = ns2.clone();
+        cfg.ipc.enabled = false;
+        cfg
+    })
+    .await
+    .unwrap();
+    let a2 = s2.local_addr();
+    register_test_service(&mut s2, TestSvc { c: c2.clone() }).unwrap();
+
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TestService", vec![a1, a2]);
+    let mut cfg = ClientConfig::default();
+    cfg.transport_mode = TransportMode::Tcp;
+    cfg.ipc.namespace = ns1;
+    cfg.resolver = resolver;
+    cfg.passive_unhealthy_threshold = 1;
+    cfg.health_check = Some(fh_rpc::HealthCheckConfig {
+        interval: Duration::from_millis(40),
+        timeout: Duration::from_millis(150),
+        unhealthy_threshold: 1,
+        healthy_threshold: 1,
+    });
+    let client = Client::new(cfg).await.unwrap();
+    let stub = TestServiceClient::new(client.handle());
+    for i in 0..8 {
+        stub.echo_with(deadline_opts(), build_doc(i)).await.unwrap();
+    }
+    assert_eq!(c1.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(c2.calls.load(Ordering::SeqCst), 4);
+
+    // Shut down server 2; health checks should remove it from the candidate set.
+    s2.shutdown().await;
+    let mut saw_unavailable = false;
+    for i in 0..6 {
+        match stub.echo_with(deadline_opts(), build_doc(i)).await {
+            Ok(_) => {}
+            Err(e) => {
+                assert_eq!(e.code(), StatusCode::Unavailable);
+                saw_unavailable = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let _ = saw_unavailable;
+    let before = c1.calls.load(Ordering::SeqCst);
+    for i in 0..4 {
+        stub.echo_with(deadline_opts(), build_doc(i)).await.unwrap();
+    }
+    assert_eq!(c1.calls.load(Ordering::SeqCst), before + 4);
+
+    // Restart server 2 at the same address; active health checks restore it.
+    let mut s2b = Server::bind(a2, {
+        let mut cfg = ServerConfig::default();
+        cfg.ipc.enabled = false;
+        cfg
+    })
+    .await
+    .unwrap();
+    register_test_service(&mut s2b, TestSvc { c: c2.clone() }).unwrap();
+    let c2_before = c2.calls.load(Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut recovered = false;
+    while std::time::Instant::now() < deadline {
+        let _ = stub.echo_with(deadline_opts(), build_doc(1)).await;
+        if c2.calls.load(Ordering::SeqCst) > c2_before {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(recovered, "unhealthy endpoint did not recover");
+
+    client.close().await;
+    s1.shutdown().await;
+    s2b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_payload_and_status_detail_roundtrip() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let mut b = DocBuilder::new();
+        b.begin_object().unwrap();
+        b.key(b"text").unwrap();
+        let big = "Q".repeat(48 * 1024);
+        b.str(&big).unwrap();
+        b.end_object().unwrap();
+        let doc = b.finish().unwrap();
+        let resp = env
+            .stub
+            .echo_with(CallOptions::deadline(Duration::from_secs(5)), doc)
+            .await
+            .unwrap();
+        let got = resp
+            .as_doc()
+            .get_path("text")
+            .and_then(|n| n.as_str().ok().map(|s| s.to_owned()))
+            .unwrap();
+        assert_eq!(got.len(), big.len());
+        assert_eq!(got, big);
+
+        let err = env
+            .stub
+            .big_error_with(CallOptions::deadline(Duration::from_secs(5)), 6000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::NotFound);
+        let detail = err.detail().expect("detail decodes");
+        let blob = detail
+            .get_path("blob")
+            .and_then(|n| n.as_str().ok().map(|s| s.to_owned()))
+            .unwrap();
+        assert_eq!(blob.len(), 6000);
+
+        // Raw request decode failure maps to InvalidArgument from the server.
+        let handle = env.client.handle();
+        let err = handle
+            .call_unary_bytes(
+                "TestService/add",
+                vec![0xff, 0xff, 0xff],
+                CallOptions::deadline(Duration::from_secs(3)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::InvalidArgument);
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_concurrent_streams_and_reset_credit_recovery() {
+    // Multiple logical streams share one connection without blocking each
+    // other when the connection window has room.
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            cfg.stream_recv_window = 16 * 1024;
+            cfg.conn_recv_window = 4 * 1024 * 1024;
+            cfg.max_mux_frame_payload = 4096;
+        }
+    })
+    .await;
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        streams.push(env.stub.stream_n("25,1024".to_string()).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        env.c.stream_sent.load(Ordering::SeqCst) < 75,
+        "expected per-stream backpressure"
+    );
+    for stream in streams.iter_mut() {
+        let mut count = 0;
+        while let Some(m) = stream.message().await {
+            m.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 25);
+    }
+    assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 75);
+    env.shutdown().await;
+
+    // Reset/drop returns connection-level credit so later calls still work.
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            cfg.stream_recv_window = 16 * 1024;
+            cfg.conn_recv_window = 64 * 1024;
+            cfg.max_mux_frame_payload = 2048;
+        }
+    })
+    .await;
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                env.stub.stream_n("100,1024".to_string()),
+            )
+            .await
+            .expect("stream start should not block while conn window has room")
+            .unwrap(),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(env.c.stream_sent.load(Ordering::SeqCst) < 400);
+    drop(streams);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        env.stub.echo_with(
+            CallOptions::deadline(Duration::from_millis(800)),
+            build_doc(55),
+        ),
+    )
+    .await
+    .expect("echo timed out: connection window leaked?")
+    .expect("echo failed after stream resets");
+    assert_eq!(doc_value(&resp.as_doc()), 55);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_method_returns_unimplemented() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let handle = env.client.handle();
+        let bytes = handle.encode_request(&"x".to_string()).unwrap();
+        let err = handle
+            .call_unary_bytes(
+                "TestService/does_not_exist",
+                bytes,
+                CallOptions::deadline(Duration::from_secs(3)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unimplemented);
+        env.shutdown().await;
+    }
+}

@@ -1,0 +1,65 @@
+#![forbid(unsafe_code)]
+//! fh_rpc — pure-Rust, IDL-free RPC with adaptive iceoryx2 IPC / TCP transport.
+//!
+//! **Security note:** fh_rpc does not implement TLS, authentication or
+//! encryption. Cross-host calls use plaintext TCP; same-host IPC data lives in
+//! OS shared memory protected only by OS permissions and iceoryx2 access
+//! control. See the README for deployment guidance.
+//!
+//! # Public API boundary
+//!
+//! The following items deliberately do not exist in the public API:
+//!
+//! ```compile_fail
+//! use fh_rpc::Metadata;
+//! ```
+//! ```compile_fail
+//! use fh_rpc::Interceptor;
+//! ```
+//! ```compile_fail
+//! use fh_rpc::CryptoConfig;
+//! ```
+//! ```compile_fail
+//! use fh_rpc::TlsConfig;
+//! ```
+
+#[cfg(target_endian = "big")]
+compile_error!("fh_rpc only supports little-endian targets");
+
+pub mod cancel;
+pub mod client;
+pub mod config;
+pub mod error;
+pub mod message;
+pub mod mux;
+pub mod proto;
+pub mod server;
+pub mod trace;
+pub mod transport;
+
+pub use cancel::{CancelHandle, CancelToken};
+pub use client::{
+    CallOptions, CallOutcome, Client, ClientError, ClientHandle, EndpointEntry, LoadBalancer,
+    Random, Resolver, RoundRobin, StaticResolver,
+};
+pub use config::{
+    BackoffConfig, ClientConfig, ConfigError, EventLevel, HealthCheckConfig, IpcConfig, MuxConfig,
+    RateLimit, ServerConfig, TcpConfig, TransportMode,
+};
+pub use error::{Origin, RpcError, StatusCode};
+#[cfg(feature = "serde-adapter")]
+pub use message::Serde;
+pub use message::{
+    BidiCall, ClientStreamCall, Decode, DecodeError, DecodeOwned, DocBuf, Encode, EncodeError,
+    Message, RequestSink, RequestStream, ResponseSink, ResponseStream, ServerMessage,
+};
+pub use proto::{CallMode, Frame, FrameLimits, Preamble, Status, TraceContext};
+pub use server::{
+    BindError, DispatchFn, MethodDef, MethodEntry, RegisterError, Server, ServerCall,
+    ServiceDescriptor, ServiceSet,
+};
+pub use transport::EndpointScope;
+pub use transport::{TransportKind, TransportSelector};
+
+#[cfg(feature = "macros")]
+pub use fh_rpc_macros::service;

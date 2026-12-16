@@ -1,0 +1,47 @@
+[package]
+name = "fh_rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust, IDL-free RPC framework with adaptive iceoryx2 IPC / TCP transport and fh_data serialization"
+
+[features]
+default = ["macros", "ipc"]
+macros = ["dep:fh_rpc_macros"]
+ipc = ["dep:iceoryx2", "dep:if-addrs"]
+serde-adapter = ["dep:serde"]
+
+[dependencies]
+fh_data = { path = "../../fh_data", version = "0.2.0", default-features = false }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+bytes = "1"
+tracing = "0.1"
+getrandom = "0.4"
+fh_rpc_macros = { path = "../fh_rpc_macros", version = "0.1.0", optional = true }
+iceoryx2 = { version = "0.10.1", optional = true, default-features = false, features = ["std"] }
+if-addrs = { version = "0.16", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread", "time", "net", "sync"] }
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+criterion = { version = "0.5", features = ["async_tokio"] }
+
+[[bench]]
+name = "rpc_bench"
+harness = false
+required-features = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[example]]
+name = "basic"
+path = "examples/basic.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "tracing_lb"
+path = "examples/tracing_lb.rs"
+required-features = ["macros"]
