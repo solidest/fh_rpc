@@ -1,15 +1,15 @@
 # fh_rpc
 
-> **纯 Rust 的远程过程调用框架**：无 IDL、无 schema、QUIC 传输、原生 tracing。
+> **纯 Rust 的远程过程调用框架**：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing。
 
-fh_rpc 以 **quinn（QUIC）** 为传输层，以 **fh_data / FhBin v2** 为序列化与数据模型，以 **Rust trait** 作为服务定义——不写 `.proto`，不做代码生成，让远程调用写起来像本地函数调用，同时保持类型安全、可流式、可取消、可观测。
+fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **iceoryx2 共享内存 IPC**，跨主机通信自动使用 **TCP（基于 tokio）上的轻量多路复用层**，框架根据目标地址与可用性自动识别并选择传输方式；以 **fh_data / FhBin v2** 作为序列化与数据模型，以 **Rust trait** 作为服务定义——不写 `.proto`，不做代码生成，让远程调用写起来像本地函数调用，同时保持类型安全、可流式、可取消、可观测。
 
 > [!WARNING]
-> **fh_rpc 默认使用无身份认证的匿名 QUIC 传输，不内置 TLS 证书校验、mTLS、鉴权、授权或证书管理。**
-> 由于 QUIC 规范强制 TLS 1.3 握手，框架默认模式（`CryptoConfig::Anonymous`）使用内置自签证书并关闭对端证书校验：传输层仍有加密，但**无法验证对端身份，可被中间人冒充**，安全信任模型等同于明文。需要真实安全保障时，请由调用方提供 rustls 配置（`CryptoConfig::Rustls*`）或在外围部署层加密。请勿在不可信网络上直接暴露默认端点。
+> **fh_rpc 不内置 TLS、mTLS、鉴权、授权、加密或证书管理：跨主机使用明文 TCP，同主机 IPC 数据位于共享内存（访问隔离依赖操作系统用户权限与 iceoryx2 访问控制）。**
+> 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 本项目当前处于设计完成阶段（PRD v1.1、DESIGN v1.0），代码实现尚未开始。下文中的代码片段为接口形态示意，最终 API 以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
+> 本项目当前处于设计完成阶段（PRD v1.4、DESIGN v1.3），代码实现尚未开始。下文中的代码片段为接口形态示意，最终 API 以 [`docs/DESIGN.md`](docs/DESIGN.md) 为准。
 
 ---
 
@@ -37,10 +37,10 @@ fh_rpc 以 **quinn（QUIC）** 为传输层，以 **fh_data / FhBin v2** 为序�
 | 能力 | 说明 |
 |---|---|
 | 类型即契约 | 服务接口以 Rust trait 声明，方法名与参数类型在编译期校验，无 IDL、无 schema 文件、无代码生成流水线 |
-| QUIC 原生传输 | 基于 quinn：多路复用、独立流控、0-RTT 恢复、连接迁移、低握手延迟 |
+| 自适应双传输 | 同主机自动使用 iceoryx2 共享内存 IPC（零拷贝、每调用独立通道与有界队列）；跨主机自动使用 TCP + 多路复用（单连接多逻辑流、每流/连接窗口流控、重置/取消）；支持 `Auto/Tcp/Ipc` 覆盖与 IPC→TCP 回退 |
 | 高效编解码 | 复用 fh_data 的 FhBin v2 二进制格式，支持零拷贝文档视图与确定性输出 |
 | 四种调用模式 | 一元、服务端流式、客户端流式、双向流 |
-| 超时与取消 | 调用级截止时间传播；关闭 QUIC 流即取消信号 |
+| 超时与取消 | 调用级截止时间传播；重置逻辑流（`STREAM_RESET`/`STOP_SENDING`）即取消信号 |
 | 负载均衡 | 内置轮询与随机策略，可插拔扩展点；不健康端点自动摘除并可恢复 |
 | 原生 tracing | 自动为每次调用创建 Span（客户端与服务端可关联）、输出关键事件与日志，无需业务埋点 |
 | 安全 Rust | 核心库为安全 Rust，畸形输入不 panic、不越界；解码入口覆盖模糊测试 |
@@ -52,12 +52,12 @@ fh_rpc 以 **quinn（QUIC）** 为传输层，以 **fh_data / FhBin v2** 为序�
 | 维度 | gRPC | fh_rpc |
 |---|---|---|
 | 实现语言 | 多语言 Stub 与运行时 | 纯 Rust 库，无 C 核心、无进程外工具链 |
-| 传输层 | HTTP/2（基于 TCP） | QUIC（quinn），UDP 之上的多路复用流 |
+| 传输层 | HTTP/2（基于 TCP） | 自适应双传输：同主机 iceoryx2 共享内存 IPC；跨主机 TCP（tokio）+ 多路复用：逻辑流、每流窗口流控、重置语义 |
 | 接口定义 | `.proto` IDL + 代码生成 | 无 IDL：Rust trait 即契约，宏仅做方法注册与路由 |
 | 序列化 | Protobuf（强 schema） | fh_data / FhBin v2（无 schema 文档树），支持零拷贝 |
 | 元数据 | Header / Trailer 传递 | 不提供 |
 | 拦截器 | Client / Server Interceptor 链 | 不提供 |
-| 安全机制 | 内置 TLS / mTLS 与认证扩展点 | 不内置；默认匿名 QUIC（无证书校验），由部署层或调用方承担 |
+| 安全机制 | 内置 TLS / mTLS 与认证扩展点 | 不内置；跨主机默认明文 TCP、同主机 IPC 依赖操作系统共享内存权限，由部署层或调用方承担 |
 | 可观测性 | 需额外集成 OTel 等组件 | 原生 tracing：自动 Span、事件与日志 |
 | 调用模式 | 一元、服务端流、客户端流、双向流 | 相同四种模式 |
 | 错误模型 | gRPC Status + 详情 | 与 gRPC 对齐的状态码，应用错误另带 fh_data 详情文档 |
@@ -74,10 +74,12 @@ fh_rpc 只面向“同一技术栈内部、以 Rust 为主、服务边界清晰�
 [dependencies]
 fh_rpc = "0.1"
 fh_data = "*"          # 版本以 fh_rpc 实际锁定为准
-tracing = "0.1"        # 可观测性（可选但推荐）
+tracing = "0.1"        # 框架必需依赖；用户侧还需自行配置 subscriber（如 tracing-subscriber）
 ```
 
-> fh_rpc 仅依赖 quinn 与 fh_data 两个核心组件及其传递依赖，不引入额外的中间件、代理或协议栈。
+> 核心组件为 iceoryx2（同主机 IPC）、tokio（TCP/运行时）与 fh_data，另有 bytes、tracing、getrandom、if-addrs 等轻量基础依赖；不引入额外的中间件、代理或协议栈。
+>
+> Cargo 特性：默认启用 `macros`（`#[fh_rpc::service]` 属性宏；使用 `default-features = false` 可关闭，此时手工实现分发仍可用）与 `ipc`（iceoryx2 共享内存传输后端；关闭或不支持平台时自动降级为仅 TCP）；可选启用 `serde-adapter` 获得 `Serde<T>` 消息包装。
 
 ---
 
@@ -89,7 +91,7 @@ tracing = "0.1"        # 可观测性（可选但推荐）
 
 ```rust
 use fh_data::Doc;
-use fh_rpc::{RpcError, ResponseSink};
+use fh_rpc::{ResponseSink, RpcError};
 
 #[fh_rpc::service]
 pub trait DeviceControl {
@@ -97,12 +99,12 @@ pub trait DeviceControl {
     async fn ping(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
 
     // 服务端流：通过 tx 持续发送响应消息
-    async fn status_stream(&self, req: Doc<'_>, tx: ResponseSink)
+    async fn status_stream(&self, req: Doc<'_>, tx: ResponseSink<Doc<'_>>)
         -> Result<(), RpcError>;
 }
 ```
 
-- 四种调用模式由方法签名自动判定：`&self, req` → 一元；增加 `tx: ResponseSink` → 服务端流；入参为 `RequestStream` → 客户端流；两者兼有 → 双向流。
+- 四种调用模式由方法签名自动判定：`&self, req` → 一元；增加 `tx: ResponseSink<Resp>` → 服务端流；入参为 `RequestStream<Req>` → 客户端流；两者兼有 → 双向流。`RequestStream<Req>`/`ResponseSink<Resp>` 的泛型参数携带流式消息类型，保证宏在编译期推导完整契约。
 - 方法名、请求与响应类型在编译期由编译器检查，不存在 IDL 解析与同步步骤。
 - 路由名由 trait 名与方法名唯一确定（如 `DeviceControl/ping`），重复注册在端点注册时报错。
 - 请求与响应类型需满足“可编码为 FhBin”的特征约束；`i64`、`String` 等裸类型通过内建转换适配，复杂类型直接使用 fh_data 的文档类型。客户端侧 `Doc<'_>` 响应映射为拥有的 `DocBuf`。
@@ -118,7 +120,7 @@ impl DeviceControl for MyDevice {
         // 返回 fh_data 文档
     }
 
-    async fn status_stream(&self, req: Doc<'_>, tx: ResponseSink) -> Result<(), RpcError> {
+    async fn status_stream(&self, req: Doc<'_>, tx: ResponseSink<Doc<'_>>) -> Result<(), RpcError> {
         // 通过 tx 持续发送响应消息（背压时异步等待，不丢消息）
     }
 }
@@ -128,13 +130,13 @@ let mut server = Server::bind(addr, ServerConfig::default()).await?;
 register_device_control(&mut server, MyDevice)?;
 ```
 
-> 服务端与客户端端点的构造、quinn 传输参数配置（拥塞控制、空闲超时、最大并发流数等）以 quinn 原生配置结构暴露，具体调用方式见 [`docs/DESIGN.md`](docs/DESIGN.md) 与示例工程。
+> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
 
 ### 3. 发起调用
 
 ```rust
 // 示意：通过生成的客户端 stub 发起一元调用
-let stub = DeviceControlClient::new(client_handle);
+let stub = DeviceControlClient::new(client.handle()); // 等价：let stub: DeviceControlClient = client.stub();
 let resp: DocBuf = stub.ping(req_doc).await?;
 
 // 带截止时间的调用
@@ -156,11 +158,12 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 
 传输与流语义：
 
-- 每条 RPC 的消息承载在 QUIC 流上：一元调用使用一条双向流；流式调用按方向各用一条单向流，双向流使用一对单向流。
-- 同一对端共享一条 QUIC 连接，多个并发 RPC 各自占用独立流，互不阻塞。
-- **背压**：发送方在底层流被阻塞时异步等待，不静默丢弃消息，也不无界缓冲。
-- 服务端在流式调用中可提前结束并返回错误；客户端取消或丢弃流时，服务端必须能感知并停止处理。
-- 流起始处声明协议版本与调用模式；未知版本或模式返回 `Unimplemented` 并关闭流，不做静默降级。
+- 每条 RPC 的消息承载在**逻辑流**上：一元调用使用一条双向逻辑流；流式调用按方向各用一条单向逻辑流，双向流使用一对单向逻辑流。TCP 下逻辑流由多路复用帧承载并复用在共享连接中；IPC 下每次调用使用一对独立的 iceoryx2 请求/响应通道，共享内存样本零拷贝传递。
+- **传输自动选择**：默认 `Auto`——同主机目标（回环地址/本机接口地址）且 iceoryx2 服务可用时走 IPC；跨主机目标走 TCP；同主机 IPC 不可用时按配置回退 TCP 回环或返回 `Unavailable`；可通过 `TransportMode::{Tcp, Ipc}` 显式覆盖。
+- TCP 下同一对端共享一条连接，并发 RPC 各占独立逻辑流（连接级窗口未耗尽时互不阻塞）；IPC 下每调用独立通道与有界队列，慢调用不影响其他调用。
+- TCP 连接建立时双方交换连接前导（协议版本与接收窗口参数）；每条逻辑流首个流内帧声明调用模式与版本，未知版本或模式返回 `Unimplemented` 并关闭流，不做静默降级。
+- **背压**：TCP 下逻辑流与连接均有接收窗口，发送方在窗口信用耗尽或底层写阻塞时异步等待；IPC 下通道队列有界，发送方在队列满/无法投递样本时异步等待；两种传输均不静默丢弃消息、不无界缓冲。
+- 服务端在流式调用中可提前结束并返回错误；客户端取消或丢弃流时，TCP 发送 `STREAM_RESET`/`STOP_SENDING`、IPC 发送取消控制消息并关闭通道，服务端必须能感知并停止处理。
 
 ---
 
@@ -191,7 +194,7 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 ## 超时、取消与并发控制
 
 - **截止时间**：由调用方设定并随请求传播到服务端，服务端在剩余时间内执行。
-- **取消**：支持取消令牌或异步取消原语（遵循 Rust 异步惯例）；取消通过关闭 QUIC 流向服务端传递信号，语义以“尽力通知”为准，不阻塞客户端本地返回。
+- **取消**：支持取消令牌或异步取消原语（遵循 Rust 异步惯例）；取消通过多路复用层的 `STREAM_RESET`/`STOP_SENDING` 控制帧向服务端传递信号，语义以“尽力通知”为准，不阻塞客户端本地返回。
 - **并发限制**：端点级可配置最大并发流数、单连接最大并发流数与每秒请求上限，超限返回 `ResourceExhausted`。
 - **处理器并发度**：由服务端业务通过信号量等方式自行控制，框架只负责流级别背压与拒绝。
 
@@ -212,7 +215,7 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配置好 subscriber，框架即可产出数据，不强制引入 `tracing-opentelemetry` 等桥接依赖。
 
 - 每次调用自动创建一个 Span，名称包含服务名与方法名，携带调用模式、调用状态、是否成功、耗时等字段。
-- 客户端 Span 为父，服务端 Span 沿用同一 trace 上下文建立关联（由流前导帧中的框架私有字段传递，业务不可读写；配合可选 `PropagatorLayer` 或 Span 字段 `fh.trace_id`/`fh.parent_span_id` 关联）；链路上下文未启用时服务端 Span 保持根 Span 语义。
+- 客户端 Span 为父，服务端 Span 沿用同一 trace 上下文建立关联：框架在流前导帧中通过私有固定字段 `trace_context`（25 字节，业务不可读写）传递客户端本次调用 Span 的 `trace_id`/`span_id`，客户端与服务端 Span 分别写入 `fh.trace_id`、`fh.span_id`、`fh.parent_span_id` 字段，任意 subscriber/exporter 可据此关联；Span 同时记录 `rpc.transport = "ipc" | "tcp"` 便于观测实际选用的传输；关闭链路传播（`propagate_trace_context = false`）时服务端 Span 保持根 Span 语义。
 - 在固定节点产出结构化事件：调用开始、请求编码完成、响应解码完成、调用结束、失败原因（状态码）等。
 - 事件级别可配置；默认不输出 DEBUG 以下噪音，错误必带状态码与简短原因。
 - 四种调用模式全部产出可关联的 Span 与统计。
@@ -230,13 +233,14 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 |---|---|---|
 | 元数据（Header / Trailer） | 不提供 | 不开放请求级自定义键值头读写 API；认证令牌、租户标识等不得通过框架传递 |
 | 拦截器（Interceptor） | 不提供 | 需要横切逻辑时，由用户包装生成的客户端 stub 或服务端实现 |
-| 安全机制 | 不实现 | 不内置 TLS 证书校验、mTLS、鉴权、授权与证书管理；默认匿名握手（内置自签证书 + 关闭校验，无身份认证），安全部署由调用方或基础设施负责 |
+| 安全机制 | 不实现 | 不内置 TLS、证书校验、mTLS、鉴权、授权与加密；跨主机默认明文 TCP、同主机 IPC 依赖操作系统共享内存权限，安全部署由调用方或基础设施负责 |
 | IDL 与代码生成工具链 | 不提供 | 没有 `.proto` 类文件，也没有独立编译器进程 |
 | 跨语言 SDK | 不提供 | 仅 Rust；不承诺与其他 RPC 框架线协议互通 |
 | 浏览器端调用 | 不提供 | 不提供 gRPC-Web 等价物 |
 | 内置注册中心 | 不提供 | 仅提供解析器扩展点，由用户或配套组件实现 |
 | schema 校验与消息版本协商 | 不提供 | 消息演进由调用方结合 fh_data 的键存在性与类型查询自行兼容 |
-| TCP 回退 | 不提供 | 传输完全基于 QUIC（UDP）；若部署网络屏蔽 UDP，需另行评估 |
+| 其他传输 | 不提供 | 仅支持 iceoryx2 IPC（同主机）与 TCP（跨主机/回退）；不提供 QUIC/UDP、HTTP/2 等替代传输 |
+| 跨主机 IPC | 不提供 | iceoryx2 共享内存仅限同主机/同 IPC 命名空间；跨主机始终使用 TCP |
 
 **部署建议**：若调用跨越不可信网络，请在 fh_rpc 外围通过隧道、VPN、服务网格或应用层加密方案保障传输安全，并自行实现鉴权与访问控制。
 
@@ -244,13 +248,13 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.1（6.1 节）初稿目标，需在 M1 阶段用基准数据校准（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.4（6.1 节）初稿目标，需在 M1 阶段用基准数据校准（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
-| 一元热路径端到端延迟 | 本地回环、小消息（< 1 KB） | ≤ 0.5 ms（p50） |
-| 一元吞吐 | 本地回环、小消息、单连接 | ≥ 50,000 次/秒（p50） |
-| 流式吞吐 | 本地回环、单向流持续发送 | ≥ 500 MB/s |
+| 一元热路径端到端延迟 | 同主机（IPC 或回环 TCP）、小消息（< 1 KB） | ≤ 0.5 ms（p50） |
+| 一元吞吐 | 同主机、小消息、单连接/单 IPC 通道 | ≥ 50,000 次/秒（p50） |
+| 流式吞吐 | 同主机、单向流持续发送 | ≥ 500 MB/s |
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
@@ -259,10 +263,11 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 ## 平台与兼容性
 
 - 纯 Rust 库，需要当前稳定 Rust 工具链；不支持大端目标（编译期报错）。
+- 平台支持：iceoryx2 IPC 需要启用默认 `ipc` feature 且运行在 iceoryx2 支持的目标上；容器部署需共享 IPC 命名空间与共享内存目录（如 `/dev/shm`）。不支持或关闭 `ipc` 时 `Auto` 自动只使用 TCP。
 - 序列化格式与 fh_data 对齐：仅支持 **FhBin version 2**，单文档上限 4 GiB，嵌套深度上限 128；版本不匹配返回明确错误而非静默兼容。
 - 单消息大小上限：`max_message_size` 默认 64 MiB，可配范围至 `u32::MAX` 字节；超限返回 `ResourceExhausted`，大载荷应走流式多消息。
 - 线协议自身版本化：流起始声明协议版本与调用模式（当前协议版本 1），未知版本或模式返回 `Unimplemented` 并关闭流。
-- 依赖版本（quinn、fh_data）在 `Cargo.lock` 中锁定，由 CI 持续验证。
+- 依赖版本（iceoryx2、tokio、fh_data）在 `Cargo.lock` 中锁定，由 CI 持续验证。
 
 ---
 
@@ -271,8 +276,8 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.1） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、流帧格式、状态消息、quinn 集成与关键算法（v1.0） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.4） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.3） |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
 ---
@@ -281,8 +286,8 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.0](docs/DESIGN.md)） |
-| M1 | 一元调用与编解码闭环；基准脚本校准性能目标 | 待开始 |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.3](docs/DESIGN.md)） |
+| M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 待开始 |
 | M2 | 三种流式调用（背压、提前结束与取消语义） | 待开始 |
 | M3 | 错误、超时与连接管理 | 待开始 |
 | M4 | 负载均衡与地址解析 | 待开始 |
