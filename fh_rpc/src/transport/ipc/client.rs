@@ -5,28 +5,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client::call::{
-    self, CallOptionsLike, CallState, CancelAction, RawBidiCall, RawClientStreamCall,
-    RawResponseStream,
+    self, CallOptionsLike, CallState, RawBidiCall, RawClientStreamCall, RawResponseStream,
 };
 use crate::client::{CallOptions, ClientInner, EndpointEntry};
 use crate::config::{ClientConfig, IpcConfig};
 use crate::error::{Origin, RpcError, StatusCode};
 use crate::message::Message;
 use crate::proto::{
-    reset_code, CallMode, Frame, FrameLimits, FrameType, Preamble, Status, PROTOCOL_VERSION,
+    reset_code, CallMode, FrameLimits, FrameType, Preamble, Status, PROTOCOL_VERSION,
 };
 use crate::trace;
 use crate::transport::TransportKind;
 
 use super::{
     channel_id_for, channel_names, create_node, create_publisher, create_service,
-    create_subscriber, decode_stream_frame_from_raw, encode_control_envelope,
-    encode_stream_envelope, inbox_name, open_service, parse_control_from_raw, parse_raw_sample,
-    poll_idle, send_sample_bytes, ChannelSlot, ControlKind, ControlMessage, Discovery, FrameKind,
-    IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter,
+    create_subscriber, decode_stream_frame_from_raw, encode_control_envelope_stack, inbox_name,
+    open_service, parse_control_from_raw, parse_raw_sample, poll_idle, send_sample_bytes,
+    send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind, ControlMessage,
+    CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState, IpcNode, IpcPublisher,
+    IpcServiceFactory, IpcSubscriber, PollWaiter,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,12 +114,9 @@ impl IpcClientRuntime {
     fn checkout_slot(&self, port: u16) -> Option<Arc<IpcClientSlot>> {
         use iceoryx2::prelude::PortFactory as _;
         let mut pools = lock(&self.slots);
-        let list = pools.remove(&port)?;
-        let mut keep = Vec::with_capacity(list.len());
-        let mut found = None;
-        for slot in list {
-            if found.is_none()
-                && slot.core.borrow_count.load(Ordering::Acquire) == 0
+        let list = pools.get_mut(&port)?;
+        let found_pos = list.iter().position(|slot| {
+            slot.core.borrow_count.load(Ordering::Acquire) == 0
                 && !slot.core.closed.load(Ordering::Acquire)
                 && slot
                     .core
@@ -134,14 +130,10 @@ impl IpcClientRuntime {
                     .dynamic_config()
                     .number_of_publishers()
                     > 0
-            {
-                found = Some(slot);
-            } else {
-                keep.push(slot);
-            }
-        }
-        if !keep.is_empty() {
-            pools.insert(port, keep);
+        });
+        let found = found_pos.map(|i| list.swap_remove(i));
+        if list.is_empty() {
+            pools.remove(&port);
         }
         found
     }
@@ -184,8 +176,8 @@ impl IpcClientRuntime {
 
 pub(crate) struct ClientCallControl {
     channel_id: u64,
-    req_credits: Arc<Semaphore>,
-    ctl_state: Arc<IpcControlState>,
+    req_credits: CreditLimiter,
+    ctl_state: IpcControlState,
 }
 
 struct ClientSlotCore {
@@ -267,7 +259,7 @@ impl IpcClientResources {
         self.slot.core.sample_payload_limit
     }
 
-    pub(crate) fn ctl_state(&self) -> &Arc<IpcControlState> {
+    pub(crate) fn ctl_state(&self) -> &IpcControlState {
         &self.call.ctl_state
     }
 
@@ -276,7 +268,7 @@ impl IpcClientResources {
     }
 
     pub(crate) fn send_control_sync(&self, msg: ControlMessage) {
-        let env = encode_control_envelope(self.channel_id, &msg);
+        let env = encode_control_envelope_stack(self.channel_id, &msg);
         if let Ok(sample) = self.slot.core.c2s_pub.loan_slice_uninit(env.len()) {
             let sample = sample.write_from_fn(|i| env[i]);
             let _ = sample.send();
@@ -299,7 +291,7 @@ impl IpcClientResources {
     }
 
     pub(crate) async fn send_control(&self, msg: ControlMessage) -> Result<(), RpcError> {
-        let env = encode_control_envelope(self.channel_id, &msg);
+        let env = encode_control_envelope_stack(self.channel_id, &msg);
         if !self.server_accepts_control() {
             // Rejected channels never open the control service; deliver the
             // control message best-effort without waiting for a subscriber.
@@ -317,8 +309,7 @@ impl IpcClientResources {
     async fn acquire_req_credit(
         &self,
         state: &Arc<CallState>,
-    ) -> Result<OwnedSemaphorePermit, RpcError> {
-        let sem = Arc::clone(&self.call.req_credits);
+    ) -> Result<CreditPermit<'_>, RpcError> {
         loop {
             if let Some(code) = self.call.ctl_state.error() {
                 let err = RpcError::from_reset_code(code);
@@ -332,25 +323,19 @@ impl IpcClientResources {
                 state.finish_err(&err);
                 return Err(err);
             }
-            let acquire = sem.clone().acquire_owned();
-            tokio::pin!(acquire);
+            if let Some(permit) = self.call.req_credits.try_take() {
+                return Ok(permit);
+            }
+            let wait = self.call.req_credits.wait_for_credit();
+            tokio::pin!(wait);
             tokio::select! {
-                res = &mut acquire => {
-                    return match res {
-                        Ok(p) => Ok(p),
-                        Err(_) => {
-                            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                                .with_message("IPC credit channel closed");
-                            state.finish_err(&err);
-                            Err(err)
-                        }
-                    };
-                }
+                biased;
+                _ = &mut wait => {}
                 err = state.wait_interrupt() => {
                     return Err(err);
                 }
                 _ = wait_control_notify(&self.call.ctl_state) => {
-                    // Loop and inspect control state.
+                    // Loop and inspect control state / retry credit.
                 }
             }
         }
@@ -510,8 +495,8 @@ pub(crate) async fn setup_channel(
     let channel_id = channel_id_for(runtime.client_id, call_id);
     let call = Arc::new(ClientCallControl {
         channel_id,
-        req_credits: Arc::new(Semaphore::new(slot.core.queue_capacity)),
-        ctl_state: Arc::new(IpcControlState::new(None)),
+        req_credits: CreditLimiter::new(slot.core.queue_capacity),
+        ctl_state: IpcControlState::new(None),
     });
     *lock(&slot.core.current) = Some(Arc::clone(&call));
     slot.core.notify.notify_waiters();
@@ -535,109 +520,69 @@ fn ipc_unavailable(msg: String) -> RpcError {
 async fn client_control_loop(core: Arc<ClientSlotCore>) {
     use iceoryx2::prelude::PortFactory as _;
     let mut seen_publisher = false;
+    let mut waiter = PollWaiter::new();
     loop {
         if core.closed.load(Ordering::Acquire) {
-            break;
+            return;
         }
-        if lock(&core.current).is_none() {
-            let notified = core.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if core.closed.load(Ordering::Acquire) {
-                break;
-            }
-            if lock(&core.current).is_none() {
-                notified.await;
-            }
-            continue;
-        }
-        let mut waiter = PollWaiter::new();
-        loop {
-            if core.closed.load(Ordering::Acquire) {
-                return;
-            }
-            if lock(&core.current).is_none() {
-                break;
-            }
-            match core.s2c_sub.receive() {
-                Ok(Some(sample)) => {
-                    waiter.activity();
-                    let sample = Box::new(sample);
-                    let raw = match parse_raw_sample(sample, None, 64) {
-                        Ok(raw) => raw,
-                        Err(e) => {
-                            tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
-                            continue;
-                        }
-                    };
-                    if raw.kind != FrameKind::Control {
+        match core.s2c_sub.receive() {
+            Ok(Some(sample)) => {
+                waiter.activity();
+                let raw = match parse_raw_sample(sample, None, 64) {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
                         continue;
                     }
-                    let channel_id = raw.channel_id;
-                    let control = match lock(&core.current).clone() {
-                        Some(c) if c.channel_id == channel_id => c,
-                        _ => continue,
-                    };
-                    match parse_control_from_raw(raw) {
-                        Ok(msg) => match ControlKind::from_u8(msg.kind) {
-                            Some(ControlKind::Credit) => {
-                                control.req_credits.add_permits(msg.reserved as usize);
-                            }
-                            Some(ControlKind::Fin) => {
-                                control.ctl_state.remote_fin.store(true, Ordering::Release);
-                                control.ctl_state.notify.notify_waiters();
-                            }
-                            Some(ControlKind::Cancel) | Some(ControlKind::StopSending) => {
-                                control.ctl_state.set_error(msg.error_code);
-                            }
-                            Some(ControlKind::Close) => {
-                                control.ctl_state.set_peer_gone();
-                            }
-                            _ => {}
-                        },
-                        Err(_) => {
-                            tracing::error!(target: "fh_rpc", "invalid IPC control message dropped");
-                        }
-                    }
+                };
+                if raw.kind != FrameKind::Control {
+                    continue;
                 }
-                Ok(None) => {
-                    let pubs = core.s2c_factory.dynamic_config().number_of_publishers();
-                    if pubs > 0 {
-                        seen_publisher = true;
-                    } else if seen_publisher {
-                        if let Some(control) = lock(&core.current).clone() {
+                let channel_id = raw.channel_id;
+                let control = match lock(&core.current).clone() {
+                    Some(c) if c.channel_id == channel_id => c,
+                    _ => continue,
+                };
+                match parse_control_from_raw(raw) {
+                    Ok(msg) => match ControlKind::from_u8(msg.kind) {
+                        Some(ControlKind::Credit) => {
+                            control.req_credits.add(msg.reserved as usize);
+                        }
+                        Some(ControlKind::Fin) => {
+                            control.ctl_state.remote_fin.store(true, Ordering::Release);
+                            control.ctl_state.notify.notify_waiters();
+                        }
+                        Some(ControlKind::Cancel) | Some(ControlKind::StopSending) => {
+                            control.ctl_state.set_error(msg.error_code);
+                        }
+                        Some(ControlKind::Close) => {
                             control.ctl_state.set_peer_gone();
                         }
+                        _ => {}
+                    },
+                    Err(_) => {
+                        tracing::error!(target: "fh_rpc", "invalid IPC control message dropped");
                     }
-                    waiter.wait().await;
                 }
-                Err(_) => {
+            }
+            Ok(None) => {
+                let pubs = core.s2c_factory.dynamic_config().number_of_publishers();
+                if pubs > 0 {
+                    seen_publisher = true;
+                } else if seen_publisher {
                     if let Some(control) = lock(&core.current).clone() {
                         control.ctl_state.set_peer_gone();
                     }
-                    return;
                 }
+                waiter.wait().await;
+            }
+            Err(_) => {
+                if let Some(control) = lock(&core.current).clone() {
+                    control.ctl_state.set_peer_gone();
+                }
+                return;
             }
         }
-    }
-}
-
-struct IpcCancelAction {
-    resources: Arc<IpcClientResources>,
-    done: AtomicBool,
-}
-
-impl CancelAction for IpcCancelAction {
-    fn cancel(&self, code: u32) {
-        if self.done.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.resources
-            .send_control_sync(ControlMessage::cancel(code));
-    }
-
-    fn mark_done(&self) {
-        self.done.store(true, Ordering::Release);
     }
 }
 
@@ -659,12 +604,12 @@ impl IpcRequestWriter {
 
     async fn send_frame_bytes(&mut self, frame_bytes: &[u8]) -> Result<(), RpcError> {
         self.state.check_interrupt()?;
-        let env = encode_stream_envelope(self.resources.channel_id, frame_bytes);
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
-        let send = send_sample_bytes(pub_, &env);
+        let send = send_stream_frame_bytes(pub_, self.resources.channel_id, frame_bytes);
         tokio::pin!(send);
         let res = tokio::select! {
+            biased;
             r = &mut send => r,
             err = self.state.wait_interrupt() => return Err(err),
         };
@@ -698,15 +643,55 @@ impl IpcRequestWriter {
             self.state.finish_err(&err);
             return Err(err);
         }
-        let frame = Frame::message(payload).encode().map_err(call::proto_rpc)?;
-        self.send_frame_bytes(&frame).await?;
+        self.state.check_interrupt()?;
+        let permit = self.resources.acquire_req_credit(&self.state).await?;
+        let pub_ = self.resources.req_pub();
+        let send = send_stream_frame_parts(
+            pub_,
+            self.resources.channel_id,
+            FrameType::Message.as_u8(),
+            0,
+            &payload,
+        );
+        tokio::pin!(send);
+        let res = tokio::select! {
+            biased;
+            r = &mut send => r,
+            err = self.state.wait_interrupt() => return Err(err),
+        };
+        match res {
+            Ok(()) => permit.forget(),
+            Err(e) => {
+                self.resources.mark_unusable();
+                let err = e.to_rpc();
+                self.state.finish_err(&err);
+                return Err(err);
+            }
+        }
         self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
         trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
         Ok(())
     }
 
-    pub(crate) async fn send_preamble(&mut self, frame: &Bytes) -> Result<(), RpcError> {
-        self.send_frame_bytes(frame).await
+    pub(crate) async fn send_preamble_request(
+        &mut self,
+        mode: CallMode,
+        call_id: u64,
+        deadline: Option<tokio::time::Instant>,
+        route: &str,
+        trace_ctx: Option<crate::proto::TraceContext>,
+    ) -> Result<(), RpcError> {
+        let mut buf = [0u8; crate::proto::STREAM_FRAME_HEADER_LEN + crate::proto::MAX_PREAMBLE_LEN];
+        let len = crate::proto::preamble::encode_request_frame_slice(
+            &mut buf,
+            mode,
+            call_id,
+            call::remaining_ms(deadline),
+            route,
+            trace_ctx.as_ref(),
+        )
+        .map_err(call::proto_rpc)?;
+        self.send_frame_bytes(&buf[..len]).await
     }
 
     pub(crate) async fn finish_send(&mut self) -> Result<(), RpcError> {
@@ -717,6 +702,7 @@ impl IpcRequestWriter {
         let send = self.resources.send_control(ControlMessage::fin());
         tokio::pin!(send);
         let res = tokio::select! {
+            biased;
             r = &mut send => r,
             err = self.state.wait_interrupt() => Err(err),
         };
@@ -739,6 +725,7 @@ pub(crate) struct IpcResponseReader {
     pub(crate) resources: Arc<IpcClientResources>,
     pub(crate) state: Arc<CallState>,
     pub(crate) terminal: bool,
+    pending_credit: u32,
 }
 
 impl IpcResponseReader {
@@ -747,6 +734,7 @@ impl IpcResponseReader {
             resources,
             state,
             terminal: false,
+            pending_credit: 0,
         }
     }
 
@@ -790,8 +778,15 @@ impl IpcResponseReader {
                             continue;
                         }
                     };
-                    // Return flow-control credit for the consumed sample.
-                    self.resources.send_credit(1).await;
+                    // Batch response credit returns to avoid a control sample
+                    // per unary response frame while still bounding streaming
+                    // queues at half capacity.
+                    self.pending_credit = self.pending_credit.saturating_add(1);
+                    let threshold = ((self.resources.slot.core.queue_capacity / 2).max(1)) as u32;
+                    if self.pending_credit >= threshold {
+                        let credit = std::mem::take(&mut self.pending_credit);
+                        self.resources.send_credit(credit).await;
+                    }
                     let frame = match decode_stream_frame_from_raw(
                         raw,
                         &self.resources.limits(),
@@ -1049,11 +1044,7 @@ impl IpcBidi {
 }
 
 fn attach_channel(state: &Arc<CallState>, resources: &Arc<IpcClientResources>) {
-    let action = Arc::new(IpcCancelAction {
-        resources: Arc::clone(resources),
-        done: AtomicBool::new(false),
-    });
-    state.set_cancel(action);
+    state.set_cancel(call::CancelAction::ipc(Arc::clone(resources)));
 }
 
 fn make_state_and_options(
@@ -1124,9 +1115,10 @@ pub(crate) async fn client_unary(
     .inspect_err(|e| state.finish_err(e))?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
-    let pre = call::preamble_frame(CallMode::Unary, call_id, opt.deadline, route, trace_ctx)?;
     let send_res = async {
-        writer.send_preamble(&pre).await?;
+        writer
+            .send_preamble_request(CallMode::Unary, call_id, opt.deadline, route, trace_ctx)
+            .await?;
         writer.send_message(Bytes::from(req)).await?;
         writer.finish_send().await?;
         Ok::<(), RpcError>(())
@@ -1197,15 +1189,16 @@ pub(crate) async fn client_server_stream(
     .inspect_err(|e| state.finish_err(e))?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
-    let pre = call::preamble_frame(
-        CallMode::ServerStream,
-        call_id,
-        opt.deadline,
-        route,
-        trace_ctx,
-    )?;
     let send_res = async {
-        writer.send_preamble(&pre).await?;
+        writer
+            .send_preamble_request(
+                CallMode::ServerStream,
+                call_id,
+                opt.deadline,
+                route,
+                trace_ctx,
+            )
+            .await?;
         writer.send_message(Bytes::from(req)).await?;
         writer.finish_send().await?;
         Ok::<(), RpcError>(())
@@ -1248,8 +1241,10 @@ async fn start_ipc_streaming(
     .inspect_err(|e| state.finish_err(e))?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
-    let pre = call::preamble_frame(mode, call_id, opt.deadline, route, trace_ctx)?;
-    if let Err(e) = writer.send_preamble(&pre).await {
+    if let Err(e) = writer
+        .send_preamble_request(mode, call_id, opt.deadline, route, trace_ctx)
+        .await
+    {
         state.finish_err(&e);
         return Err(e);
     }

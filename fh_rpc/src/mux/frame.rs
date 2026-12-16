@@ -214,6 +214,43 @@ impl MuxFrame {
         Ok(())
     }
 
+    /// Encode this frame into a caller-provided slice, returning the number
+    /// of bytes written. Avoids heap allocation for small write batches.
+    pub fn encode_into_slice(&self, out: &mut [u8]) -> Result<usize, MuxError> {
+        let plen = self.payload_len();
+        if plen > MAX_MUX_FRAME_PAYLOAD {
+            return Err(MuxError::PayloadTooLarge(plen));
+        }
+        let header = MuxFrameHeader {
+            ty: self.ty(),
+            flags: 0,
+            stream_id: self.stream_id(),
+            payload_len: u32::try_from(plen).map_err(|_| MuxError::PayloadTooLarge(plen))?,
+        };
+        header.validate()?;
+        let total = MUX_FRAME_HEADER_LEN + plen;
+        if out.len() < total {
+            return Err(MuxError::PayloadTooLarge(total));
+        }
+        out[..MUX_FRAME_HEADER_LEN].copy_from_slice(&header.encode());
+        let payload = &mut out[MUX_FRAME_HEADER_LEN..total];
+        match self {
+            MuxFrame::StreamOpen { kind, .. } => payload[0] = *kind as u8,
+            MuxFrame::StreamData { data, .. } => payload.copy_from_slice(data),
+            MuxFrame::StreamFin { .. } | MuxFrame::Ping | MuxFrame::Pong => {}
+            MuxFrame::StreamReset { error_code, .. } | MuxFrame::StopSending { error_code, .. } => {
+                payload[..4].copy_from_slice(&error_code.to_le_bytes())
+            }
+            MuxFrame::WindowUpdate { increment, .. } => {
+                payload[..4].copy_from_slice(&increment.to_le_bytes())
+            }
+            MuxFrame::GoAway {
+                last_accepted_stream_id,
+            } => payload[..8].copy_from_slice(&last_accepted_stream_id.to_le_bytes()),
+        }
+        Ok(total)
+    }
+
     /// Encode into a newly allocated vector.
     pub fn encode(&self) -> Result<Vec<u8>, MuxError> {
         let mut out = Vec::with_capacity(MUX_FRAME_HEADER_LEN + self.payload_len());

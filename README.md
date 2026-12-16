@@ -9,7 +9,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 > 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.6、DESIGN v1.5）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.7、DESIGN v1.6）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
 ---
 
@@ -136,7 +136,7 @@ let mut server = Server::bind(addr, ServerConfig::default()).await?;
 register_device_control(&mut server, MyDevice)?;
 ```
 
-> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
+> 服务端默认同时暴露 iceoryx2 IPC 与 TCP 两个入口（可关闭 IPC）。TCP 选项（`TCP_NODELAY`、缓冲区等）、多路复用参数（窗口、并发流、帧载荷上限、保活）、IPC 参数（命名空间、通道队列容量、最大并发通道数、inbox 发现发布者上限 `max_inbox_publishers`、样本上限）以及传输方式（`TransportMode::Auto/Tcp/Ipc`、IPC→TCP 回退开关）通过 `TcpConfig`/`MuxConfig`/`IpcConfig`/`TransportMode` 暴露，具体见 [`docs/DESIGN.md`](docs/DESIGN.md) 8.1 节与示例工程。
 
 ### 3. 发起调用
 
@@ -176,10 +176,11 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 传输与流语义：
 
 - 每条 RPC 的消息承载在**逻辑流**上：一元调用使用一条双向逻辑流；流式调用按方向各用一条单向逻辑流，双向流使用一对单向逻辑流。TCP 下逻辑流由多路复用帧承载并复用在共享连接中；IPC 下每次调用使用按 `channel_id` 隔离的请求/响应逻辑通道（物理 iceoryx2 服务由有界 slot 池复用），共享内存样本零拷贝传递。
+- 流式发送端除逐条 `send` 外提供 `send_batch`（`ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink`）：一次 `await` 等待整批消息的信用与写完成，线上仍逐消息成帧并保持相同背压/错误语义。
 - **传输自动选择**：默认 `Auto`——同主机目标（回环地址/本机接口地址）且 iceoryx2 服务可用时走 IPC；跨主机目标走 TCP；同主机 IPC 不可用时按配置回退 TCP 回环或返回 `Unavailable`；可通过 `TransportMode::{Tcp, Ipc}` 显式覆盖。
 - TCP 下同一对端共享一条连接，并发 RPC 各占独立逻辑流（连接级窗口未耗尽时互不阻塞）；IPC 下并发调用使用独立 slot 通道或有界逻辑通道，慢调用不影响其他 slot 上的调用。
 - TCP 连接建立时双方交换连接前导（协议版本与接收窗口参数）；每条逻辑流首个流内帧声明调用模式与版本，未知版本或模式返回 `Unimplemented` 并关闭流，不做静默降级。
-- **背压**：TCP 下逻辑流与连接均有接收窗口，发送方在窗口信用耗尽或底层写阻塞时异步等待；IPC 下通道队列有界，发送方在信用耗尽/队列满/无法投递样本时异步等待；两种传输均不静默丢弃消息、不无界缓冲。
+- **背压**：TCP 下逻辑流与连接均有接收窗口，发送方在窗口信用耗尽或底层写阻塞时异步等待；IPC 下通道队列有界，发送方在信用耗尽/队列满/无法投递样本时异步等待；两种传输均不静默丢弃消息、不无界缓冲。`send_batch` 同样等待整批信用与写完成。
 - 服务端在流式调用中可提前结束并返回错误；客户端取消或丢弃流时，TCP 发送 `STREAM_RESET`/`STOP_SENDING`、IPC 发送取消控制消息并结束当前调用通道，服务端必须能感知并停止处理。
 
 ---
@@ -265,7 +266,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.6（6.1 节）性能目标。基准脚本已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.7（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -275,7 +276,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
-最新实测摘要（2026-12-17，Apple M5 Max）：IPC 一元延迟 ~20 µs、回环 TCP ~35 µs；32 并发吞吐 IPC ~125k 次/秒、TCP ~78k 次/秒；流式大消息（8×16 KiB / 8×64 KiB）IPC ~3.1–4.0 GiB/s、TCP ~0.8–1.0 GiB/s；小消息（32×1 KiB）与单连接顺序 RTT 吞吐的偏差原因及 `alloc_probe` 分配探针结果见基准报告。
+最新实测摘要（2026-12-17 二轮优化，Apple M5 Max）：IPC 一元延迟 ~11 µs（~91k 次/秒顺序调用）、回环 TCP ~33 µs（~30k 次/秒顺序调用；32 并发 ~105k 次/秒）；IPC 小消息服务端流 ~940 MiB/s、大消息 ~4.2–4.9 GiB/s；TCP 大消息流式 ~0.77–0.97 GiB/s，小消息批量发送 ~406 MiB/s、逐消息 ~186 MiB/s；空闲端点堆内存 TCP ~13.8 KB / IPC ~232 KB；稳态每调用总堆分配 TCP ~13.2 次 / IPC ~19.1 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）。TCP 单连接顺序吞吐与小消息流式偏差原因见基准报告。
 
 ---
 
@@ -295,8 +296,8 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.6） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.5） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.7） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.6） |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 基准环境、复现命令、实测结果与偏差说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
@@ -306,7 +307,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.5](docs/DESIGN.md)） |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.6](docs/DESIGN.md)） |
 | M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 已完成 |
 | M2 | 三种流式调用（背压、提前结束与取消语义） | 已完成 |
 | M3 | 错误、超时与连接管理 | 已完成 |

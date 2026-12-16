@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "30 18 * * *"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -10,8 +13,12 @@ env:
 
 jobs:
   test:
-    name: fmt, clippy, tests, benches (stable ${{ env.RUST_TOOLCHAIN }})
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} · fmt, clippy, tests, benches (stable ${{ env.RUST_TOOLCHAIN }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -36,30 +43,47 @@ jobs:
   fuzz-smoke:
     name: fuzz smoke (nightly, bounded time)
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
-      - name: Fuzz decode entry points (30s each)
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ github.ref_name }}-
+      - name: Fuzz decode entry points
         working-directory: fuzz
         run: |
+          secs=30
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            secs=300
+          fi
           for target in frame_decode ipc_envelope_decode mux_decode doc_decode; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=30
+            cargo +nightly fuzz run "$target" -- -max_total_time="$secs"
           done
 
   bench-gate:
-    name: benchmark smoke (nightly-scheduled/full run)
-    if: github.event_name == 'push'
+    name: benchmark + allocation budget gate
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Build and run short benchmark calibration
-        run: |
-          cargo bench --bench rpc_bench --no-run
-          cargo bench --bench rpc_bench -- --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot
-          cargo run --release --example alloc_probe --all-features
+      - name: Restore benchmark baseline
+        uses: actions/cache@v4
+        with:
+          path: .bench-cache
+          key: bench-baseline-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            bench-baseline-${{ github.ref_name }}-
+      - name: Benchmark and allocation gate (15% regression tolerance + budgets)
+        env:
+          FH_BENCH_BASELINE: ${{ github.workspace }}/.bench-cache/bench_baseline.json
+        run: python3 scripts/bench_gate.py

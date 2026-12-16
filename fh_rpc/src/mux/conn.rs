@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -33,8 +33,35 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+const SMALL_FRAMES: usize = 4;
+
+struct SmallFrames {
+    frames: [Option<MuxFrame>; SMALL_FRAMES],
+    len: u8,
+}
+
+impl SmallFrames {
+    fn new() -> Self {
+        SmallFrames {
+            frames: [const { None }; SMALL_FRAMES],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, frame: MuxFrame) -> bool {
+        let idx = self.len as usize;
+        if idx >= SMALL_FRAMES {
+            return false;
+        }
+        self.frames[idx] = Some(frame);
+        self.len += 1;
+        true
+    }
+}
+
 enum OutboundFrames {
     Single(MuxFrame),
+    Small(SmallFrames),
     Batch(Vec<MuxFrame>),
 }
 
@@ -51,11 +78,105 @@ impl Outbound {
         }
     }
 
+    fn small(frames: SmallFrames, ack: Option<oneshot::Sender<Result<(), RpcError>>>) -> Self {
+        Outbound {
+            frames: OutboundFrames::Small(frames),
+            ack,
+        }
+    }
+
     fn batch(frames: Vec<MuxFrame>, ack: Option<oneshot::Sender<Result<(), RpcError>>>) -> Self {
         Outbound {
             frames: OutboundFrames::Batch(frames),
             ack,
         }
+    }
+}
+
+#[derive(Default)]
+struct ChunkQueue {
+    first: Option<Bytes>,
+    first_off: usize,
+    rest: VecDeque<Bytes>,
+}
+
+impl ChunkQueue {
+    fn push_back(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.first.is_none() {
+            self.first = Some(chunk);
+            self.first_off = 0;
+        } else {
+            self.rest.push_back(chunk);
+        }
+    }
+
+    fn push_front(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Some(old) = self.first.take() {
+            let old_off = self.first_off;
+            self.first_off = 0;
+            if old_off == 0 {
+                self.rest.push_front(old);
+            } else if old_off < old.len() {
+                self.rest.push_front(old.slice(old_off..));
+            }
+        }
+        self.first_off = 0;
+        self.first = Some(chunk);
+    }
+
+    fn pop_front(&mut self) -> Option<Bytes> {
+        let first = self.first.take()?;
+        let off = self.first_off;
+        self.first_off = 0;
+        if !self.rest.is_empty() {
+            self.first = self.rest.pop_front();
+        }
+        if off == 0 {
+            Some(first)
+        } else if off < first.len() {
+            Some(first.slice(off..))
+        } else {
+            None
+        }
+    }
+
+    fn front_len(&self) -> usize {
+        self.first
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_sub(self.first_off))
+    }
+
+    fn copy_out(&mut self, n: usize, out: &mut [u8]) -> bool {
+        if self.front_len() < n {
+            return false;
+        }
+        let Some(first) = self.first.as_ref() else {
+            return false;
+        };
+        let start = self.first_off;
+        out[..n].copy_from_slice(&first[start..start + n]);
+        self.first_off += n;
+        let finished = self.first_off >= first.len();
+        if finished {
+            self.first = None;
+            self.first_off = 0;
+            if !self.rest.is_empty() {
+                self.first = self.rest.pop_front();
+            }
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.first = None;
+        self.first_off = 0;
+        self.rest.clear();
     }
 }
 
@@ -66,7 +187,8 @@ struct StreamState {
     remote_fin: bool,
     reset: Option<u32>,
     stop_sending: Option<u32>,
-    recv_buf: VecDeque<Bytes>,
+    recv_buf: ChunkQueue,
+    assembler: FrameAssembler,
     recv_window: RecvWindow,
     send_credit_stream: u32,
     cancel: Option<CancelHandle>,
@@ -260,7 +382,10 @@ impl MuxConn {
         }
     }
 
-    async fn send_frames_ack(&self, frames: Vec<MuxFrame>) -> Result<(), RpcError> {
+    async fn enqueue_frames_ack(
+        &self,
+        frames: Vec<MuxFrame>,
+    ) -> Result<oneshot::Receiver<Result<(), RpcError>>, RpcError> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
@@ -272,6 +397,41 @@ impl MuxConn {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message("mux writer closed")
             })?;
+        Ok(rx)
+    }
+
+    async fn enqueue_small_ack(
+        &self,
+        frames: SmallFrames,
+    ) -> Result<oneshot::Receiver<Result<(), RpcError>>, RpcError> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send(Outbound::small(frames, Some(tx)))
+            .await
+            .map_err(|_| {
+                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("mux writer closed")
+            })?;
+        Ok(rx)
+    }
+
+    async fn send_small_ack(&self, frames: SmallFrames) -> Result<(), RpcError> {
+        let rx = self.enqueue_small_ack(frames).await?;
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("mux writer dropped frame")),
+        }
+    }
+
+    async fn send_frames_ack(&self, frames: Vec<MuxFrame>) -> Result<(), RpcError> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let rx = self.enqueue_frames_ack(frames).await?;
         match rx.await {
             Ok(res) => res,
             Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
@@ -318,6 +478,12 @@ impl MuxConn {
     fn last_inbound_stream_id(&self) -> u64 {
         lock(&self.state).last_inbound_stream_id
     }
+}
+
+/// Result of attempting to open a stream with an initial batched frame write.
+pub(crate) enum OpenBatch<const N: usize> {
+    Pending(Arc<MuxStream>, oneshot::Receiver<Result<(), RpcError>>),
+    Fallback([Bytes; N]),
 }
 
 fn allocate_stream(conn: &MuxConn, kind: StreamKind) -> Result<u64, RpcError> {
@@ -394,13 +560,20 @@ fn allocate_stream(conn: &MuxConn, kind: StreamKind) -> Result<u64, RpcError> {
             remote_fin: false,
             reset: None,
             stop_sending: None,
-            recv_buf: VecDeque::new(),
+            recv_buf: ChunkQueue::default(),
+            assembler: FrameAssembler::default(),
             recv_window: RecvWindow::new(stream_recv_window),
             send_credit_stream: stream_window,
             cancel: None,
         },
     );
     Ok(chosen)
+}
+
+/// Sink for newly accepted inbound streams.
+enum IncomingSink {
+    Channel(mpsc::Sender<Arc<MuxStream>>),
+    Handler(Arc<dyn Fn(Arc<MuxStream>) + Send + Sync>),
 }
 
 /// Clonable handle to a multiplexed TCP connection.
@@ -417,6 +590,44 @@ impl MuxConnection {
         peer: &ConnectionPreface,
         is_client: bool,
         incoming_tx: mpsc::Sender<Arc<MuxStream>>,
+        keepalive: bool,
+    ) -> MuxConnection {
+        Self::start_inner(
+            stream,
+            local,
+            peer,
+            is_client,
+            IncomingSink::Channel(incoming_tx),
+            keepalive,
+        )
+    }
+
+    /// Start a server-side connection that delivers accepted streams directly
+    /// to a callback (avoiding an intermediate mpsc hop/task wakeup).
+    pub(crate) fn start_with_handler(
+        stream: TcpStream,
+        local: &MuxConfig,
+        peer: &ConnectionPreface,
+        is_client: bool,
+        handler: Arc<dyn Fn(Arc<MuxStream>) + Send + Sync>,
+        keepalive: bool,
+    ) -> MuxConnection {
+        Self::start_inner(
+            stream,
+            local,
+            peer,
+            is_client,
+            IncomingSink::Handler(handler),
+            keepalive,
+        )
+    }
+
+    fn start_inner(
+        stream: TcpStream,
+        local: &MuxConfig,
+        peer: &ConnectionPreface,
+        is_client: bool,
+        incoming: IncomingSink,
         keepalive: bool,
     ) -> MuxConnection {
         let (read_half, write_half) = stream.into_split();
@@ -453,7 +664,7 @@ impl MuxConnection {
         let write_timeout = local.write_timeout;
         let reader_conn = Arc::clone(&inner);
         tokio::spawn(async move {
-            reader_task(read_half, reader_conn, incoming_tx).await;
+            reader_task(read_half, reader_conn, incoming).await;
         });
         let writer_conn = Arc::clone(&inner);
         tokio::spawn(async move {
@@ -512,7 +723,6 @@ impl MuxConnection {
             id,
             kind,
             local_initiator: true,
-            assembler: tokio::sync::Mutex::new(FrameAssembler::default()),
             released: AtomicBool::new(false),
         }))
     }
@@ -533,7 +743,6 @@ impl MuxConnection {
             id,
             kind,
             local_initiator: true,
-            assembler: tokio::sync::Mutex::new(FrameAssembler::default()),
             released: AtomicBool::new(false),
         });
         let total: usize = payload_frames
@@ -573,14 +782,23 @@ impl MuxConnection {
                 kind,
             });
             for payload in payload_frames {
-                let mut off = 0usize;
-                while off < payload.len() {
-                    let end = (off + chunk_limit).min(payload.len());
-                    frames.push(MuxFrame::StreamData {
-                        stream_id: id,
-                        data: payload.slice(off..end),
-                    });
-                    off = end;
+                if payload.len() <= chunk_limit {
+                    if !payload.is_empty() {
+                        frames.push(MuxFrame::StreamData {
+                            stream_id: id,
+                            data: payload,
+                        });
+                    }
+                } else {
+                    let mut off = 0usize;
+                    while off < payload.len() {
+                        let end = (off + chunk_limit).min(payload.len());
+                        frames.push(MuxFrame::StreamData {
+                            stream_id: id,
+                            data: payload.slice(off..end),
+                        });
+                        off = end;
+                    }
                 }
             }
             if finish {
@@ -610,6 +828,133 @@ impl MuxConnection {
             stream.finish().await?;
         }
         Ok(stream)
+    }
+
+    /// Open a stream and enqueue its initial frame batch, returning the
+    /// stream plus a receiver for the write-completion ack. The caller can
+    /// attach cancellation before awaiting the ack; the writer task still
+    /// completes the queued write even if the waiting future is dropped.
+    pub(crate) async fn open_stream_batch_split<const N: usize>(
+        &self,
+        kind: StreamKind,
+        payload_frames: [Bytes; N],
+        finish: bool,
+    ) -> Result<OpenBatch<N>, RpcError> {
+        let _open_guard = self.inner.open_lock.lock().await;
+        let total: usize = payload_frames
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        {
+            let st = lock(&self.inner.state);
+            if let Some(err) = st.closed.clone() {
+                return Err(err);
+            }
+            if total > st.peer_initial_stream_window.min(st.conn_send_credit) as usize {
+                return Ok(OpenBatch::Fallback(payload_frames));
+            }
+        }
+        let id = allocate_stream(&self.inner, kind)?;
+        let fits = {
+            let mut st = lock(&self.inner.state);
+            if let Some(err) = st.closed.clone() {
+                drop(st);
+                self.inner.remove_failed_stream(id);
+                return Err(err);
+            }
+            let conn_credit = st.conn_send_credit;
+            let stream_credit = st.streams.get(&id).map(|s| s.send_credit_stream);
+            let Some(stream_credit) = stream_credit else {
+                return Ok(OpenBatch::Fallback(payload_frames));
+            };
+            if total <= stream_credit.min(conn_credit) as usize {
+                if let Some(stream_state) = st.streams.get_mut(&id) {
+                    stream_state.send_credit_stream -= total as u32;
+                    if finish {
+                        stream_state.local_fin = true;
+                    }
+                }
+                st.conn_send_credit -= total as u32;
+                true
+            } else {
+                false
+            }
+        };
+        if !fits {
+            self.inner.remove_failed_stream(id);
+            return Ok(OpenBatch::Fallback(payload_frames));
+        }
+        let stream = Arc::new(MuxStream {
+            conn: self.clone(),
+            id,
+            kind,
+            local_initiator: true,
+            released: AtomicBool::new(false),
+        });
+        let chunk_limit = lock(&self.inner.state).max_mux_frame_payload.max(1);
+        let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
+        let use_small = non_empty + 1 + usize::from(finish) <= SMALL_FRAMES
+            && payload_frames.iter().all(|p| p.len() <= chunk_limit);
+        if use_small {
+            let mut small = SmallFrames::new();
+            let _ = small.push(MuxFrame::StreamOpen {
+                stream_id: id,
+                kind,
+            });
+            for payload in payload_frames {
+                if payload.is_empty() {
+                    continue;
+                }
+                let _ = small.push(MuxFrame::StreamData {
+                    stream_id: id,
+                    data: payload,
+                });
+            }
+            if finish {
+                let _ = small.push(MuxFrame::StreamFin { stream_id: id });
+            }
+            return match self.inner.enqueue_small_ack(small).await {
+                Ok(rx) => Ok(OpenBatch::Pending(stream, rx)),
+                Err(err) => {
+                    self.inner.remove_failed_stream(id);
+                    Err(err)
+                }
+            };
+        }
+        let mut frames = Vec::with_capacity(non_empty + 2);
+        frames.push(MuxFrame::StreamOpen {
+            stream_id: id,
+            kind,
+        });
+        for payload in payload_frames {
+            if payload.len() <= chunk_limit {
+                if !payload.is_empty() {
+                    frames.push(MuxFrame::StreamData {
+                        stream_id: id,
+                        data: payload,
+                    });
+                }
+            } else {
+                let mut off = 0usize;
+                while off < payload.len() {
+                    let end = (off + chunk_limit).min(payload.len());
+                    frames.push(MuxFrame::StreamData {
+                        stream_id: id,
+                        data: payload.slice(off..end),
+                    });
+                    off = end;
+                }
+            }
+        }
+        if finish {
+            frames.push(MuxFrame::StreamFin { stream_id: id });
+        }
+        match self.inner.enqueue_frames_ack(frames).await {
+            Ok(rx) => Ok(OpenBatch::Pending(stream, rx)),
+            Err(err) => {
+                self.inner.remove_failed_stream(id);
+                Err(err)
+            }
+        }
     }
 
     /// Send a PING frame (used by keepalive and tests).
@@ -655,7 +1000,7 @@ impl std::fmt::Debug for MuxConnection {
 
 #[derive(Default)]
 struct FrameAssembler {
-    chunks: VecDeque<Bytes>,
+    chunks: ChunkQueue,
     queued: usize,
     header: Option<FrameHeader>,
     eof: bool,
@@ -677,7 +1022,7 @@ impl FrameAssembler {
             return None;
         }
         self.queued -= n;
-        let first_len = self.chunks.front().map_or(0, |b| b.len());
+        let first_len = self.chunks.front_len();
         if first_len == n {
             return self.chunks.pop_front();
         }
@@ -715,13 +1060,69 @@ impl FrameAssembler {
     }
 }
 
+enum ParseStep {
+    Frame(Frame),
+    Eof,
+    NeedMore,
+}
+
+fn parse_assembler(asm: &mut FrameAssembler, limits: &FrameLimits) -> Result<ParseStep, RpcError> {
+    if asm.header.is_none() {
+        if asm.queued < FrameHeader::LEN {
+            if asm.eof {
+                if asm.queued == 0 {
+                    return Ok(ParseStep::Eof);
+                }
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("truncated stream frame header"));
+            }
+            return Ok(ParseStep::NeedMore);
+        }
+        let mut hbytes = [0u8; FrameHeader::LEN];
+        if asm.chunks.copy_out(FrameHeader::LEN, &mut hbytes) {
+            asm.queued -= FrameHeader::LEN;
+        } else {
+            let taken = asm.take(FrameHeader::LEN).ok_or_else(|| {
+                RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("truncated stream frame header")
+            })?;
+            if taken.len() != FrameHeader::LEN {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("truncated stream frame header"));
+            }
+            hbytes.copy_from_slice(&taken);
+        }
+        let header = FrameHeader::decode(&hbytes).map_err(proto_to_rpc)?;
+        header.validate(limits).map_err(proto_to_rpc)?;
+        asm.header = Some(header);
+    }
+    let header = asm.header;
+    let Some(header) = header else {
+        return Ok(ParseStep::NeedMore);
+    };
+    let len = header.len as usize;
+    if asm.queued < len {
+        if asm.eof {
+            return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                .with_message("truncated stream frame payload"));
+        }
+        return Ok(ParseStep::NeedMore);
+    }
+    let payload = asm.take(len).unwrap_or_default();
+    asm.header = None;
+    Ok(ParseStep::Frame(Frame {
+        ty: header.ty,
+        flags: header.flags,
+        payload,
+    }))
+}
+
 /// One logical stream within a [`MuxConnection`].
 pub struct MuxStream {
     conn: MuxConnection,
     id: u64,
     kind: StreamKind,
     local_initiator: bool,
-    assembler: tokio::sync::Mutex<FrameAssembler>,
     released: AtomicBool,
 }
 
@@ -880,6 +1281,9 @@ impl MuxStream {
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.len()));
         let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
+        let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
+        let use_small = non_empty + usize::from(finish) <= SMALL_FRAMES
+            && payload_frames.iter().all(|p| p.len() <= chunk_limit);
         let fits = {
             let mut st = lock(&self.conn.inner.state);
             if let Some(err) = st.closed.clone() {
@@ -920,16 +1324,44 @@ impl MuxStream {
             }
             return Ok(());
         }
-        let mut frames = Vec::with_capacity(payload_frames.len() + 1);
-        for payload in payload_frames {
-            let mut off = 0usize;
-            while off < payload.len() {
-                let end = (off + chunk_limit).min(payload.len());
-                frames.push(MuxFrame::StreamData {
+        if use_small {
+            let mut small = SmallFrames::new();
+            for payload in payload_frames {
+                if payload.is_empty() {
+                    continue;
+                }
+                let _ = small.push(MuxFrame::StreamData {
                     stream_id: self.id,
-                    data: payload.slice(off..end),
+                    data: payload,
                 });
-                off = end;
+            }
+            if finish {
+                let _ = small.push(MuxFrame::StreamFin { stream_id: self.id });
+            }
+            if small.len == 0 {
+                return Ok(());
+            }
+            return self.conn.inner.send_small_ack(small).await;
+        }
+        let mut frames = Vec::with_capacity(non_empty + 1);
+        for payload in payload_frames {
+            if payload.len() <= chunk_limit {
+                if !payload.is_empty() {
+                    frames.push(MuxFrame::StreamData {
+                        stream_id: self.id,
+                        data: payload,
+                    });
+                }
+            } else {
+                let mut off = 0usize;
+                while off < payload.len() {
+                    let end = (off + chunk_limit).min(payload.len());
+                    frames.push(MuxFrame::StreamData {
+                        stream_id: self.id,
+                        data: payload.slice(off..end),
+                    });
+                    off = end;
+                }
             }
         }
         if finish {
@@ -939,6 +1371,175 @@ impl MuxStream {
             return Ok(());
         }
         self.conn.inner.send_frames_ack(frames).await
+    }
+
+    /// Send a contiguous byte buffer containing one or more complete stream
+    /// frames using as few MuxFrame chunks as allowed by
+    /// `max_mux_frame_payload`, awaiting credit and write completion once for
+    /// the whole batch when it fits the current windows.
+    pub(crate) async fn send_bytes_batched(
+        &self,
+        data: Bytes,
+        finish: bool,
+    ) -> Result<(), RpcError> {
+        if data.is_empty() {
+            return if finish { self.finish().await } else { Ok(()) };
+        }
+        let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
+        let total = data.len();
+        let chunk_count = total.div_ceil(chunk_limit);
+        let fits = {
+            let mut st = lock(&self.conn.inner.state);
+            if let Some(err) = st.closed.clone() {
+                return Err(err);
+            }
+            let conn_credit = st.conn_send_credit;
+            let Some(stream) = st.streams.get(&self.id) else {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("stream no longer exists"));
+            };
+            if let Some(code) = stream.reset.or(stream.stop_sending) {
+                return Err(RpcError::from_reset_code(code));
+            }
+            if stream.local_fin {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Local)
+                    .with_message("send after FIN on logical stream"));
+            }
+            let stream_credit = stream.send_credit_stream;
+            if total <= stream_credit.min(conn_credit) as usize {
+                if let Some(stream) = st.streams.get_mut(&self.id) {
+                    stream.send_credit_stream -= total as u32;
+                    if finish {
+                        stream.local_fin = true;
+                    }
+                }
+                st.conn_send_credit -= total as u32;
+                true
+            } else {
+                false
+            }
+        };
+        if !fits {
+            self.send_bytes(data).await?;
+            if finish {
+                self.finish().await?;
+            }
+            return Ok(());
+        }
+        let mut rest = data;
+        if chunk_count + usize::from(finish) <= SMALL_FRAMES {
+            let mut small = SmallFrames::new();
+            while !rest.is_empty() {
+                let n = rest.len().min(chunk_limit);
+                let chunk = rest.split_to(n);
+                let _ = small.push(MuxFrame::StreamData {
+                    stream_id: self.id,
+                    data: chunk,
+                });
+            }
+            if finish {
+                let _ = small.push(MuxFrame::StreamFin { stream_id: self.id });
+            }
+            if small.len == 0 {
+                return Ok(());
+            }
+            return self.conn.inner.send_small_ack(small).await;
+        }
+        let mut frames = Vec::with_capacity(chunk_count + usize::from(finish));
+        while !rest.is_empty() {
+            let n = rest.len().min(chunk_limit);
+            let chunk = rest.split_to(n);
+            frames.push(MuxFrame::StreamData {
+                stream_id: self.id,
+                data: chunk,
+            });
+        }
+        if finish {
+            frames.push(MuxFrame::StreamFin { stream_id: self.id });
+        }
+        self.conn.inner.send_frames_ack(frames).await
+    }
+
+    /// Optimized two-frame finish path for unary-style response batches
+    /// (optional MESSAGE frame + STATUS frame + FIN) with inline storage.
+    pub(crate) async fn send_two_frames_and_finish(
+        &self,
+        first: Option<Bytes>,
+        second: Option<Bytes>,
+        finish: bool,
+    ) -> Result<(), RpcError> {
+        let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
+        let first_len = first.as_ref().map_or(0, |b| b.len());
+        let second_len = second.as_ref().map_or(0, |b| b.len());
+        let total = first_len.saturating_add(second_len);
+        let fits = {
+            let mut st = lock(&self.conn.inner.state);
+            if let Some(err) = st.closed.clone() {
+                return Err(err);
+            }
+            let conn_credit = st.conn_send_credit;
+            let Some(stream) = st.streams.get(&self.id) else {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("stream no longer exists"));
+            };
+            if let Some(code) = stream.reset.or(stream.stop_sending) {
+                return Err(RpcError::from_reset_code(code));
+            }
+            if stream.local_fin {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Local)
+                    .with_message("send after FIN on logical stream"));
+            }
+            let stream_credit = stream.send_credit_stream;
+            let fits_credit = total <= stream_credit.min(conn_credit) as usize;
+            if fits_credit && first_len <= chunk_limit && second_len <= chunk_limit {
+                if let Some(stream) = st.streams.get_mut(&self.id) {
+                    stream.send_credit_stream -= total as u32;
+                    if finish {
+                        stream.local_fin = true;
+                    }
+                }
+                st.conn_send_credit -= total as u32;
+                true
+            } else {
+                false
+            }
+        };
+        if !fits {
+            if let Some(frame) = first {
+                self.send_bytes(frame).await?;
+            }
+            if let Some(frame) = second {
+                self.send_bytes(frame).await?;
+            }
+            if finish {
+                self.finish().await?;
+            }
+            return Ok(());
+        }
+        let mut small = SmallFrames::new();
+        if let Some(frame) = first {
+            if !frame.is_empty() {
+                let _ = small.push(MuxFrame::StreamData {
+                    stream_id: self.id,
+                    data: frame,
+                });
+            }
+        }
+        if let Some(frame) = second {
+            if !frame.is_empty() {
+                let _ = small.push(MuxFrame::StreamData {
+                    stream_id: self.id,
+                    data: frame,
+                });
+            }
+        }
+        if finish {
+            let _ = small.push(MuxFrame::StreamFin { stream_id: self.id });
+        }
+        if small.len == 0 {
+            return Ok(());
+        }
+        self.conn.inner.send_small_ack(small).await
     }
 
     /// Send a `STREAM_FIN` frame (half-close send direction).
@@ -1024,59 +1625,47 @@ impl MuxStream {
     /// Read the next stream frame (`PREAMBLE`/`MESSAGE`/`STATUS`), reassembling
     /// frames split across `STREAM_DATA` chunks. Returns `Ok(None)` on clean
     /// end of stream.
+    /// Attempt to assemble a frame from already-buffered data without
+    /// awaiting. Returns `Ok(Some(Some(frame)))`, `Ok(Some(None))` for EOF,
+    /// or `Ok(None)` when more socket data is needed.
+    pub fn try_read_frame(&self, limits: &FrameLimits) -> Result<Option<Option<Frame>>, RpcError> {
+        let mut st = lock(&self.conn.inner.state);
+        if let Some(stream) = st.streams.get_mut(&self.id) {
+            match parse_assembler(&mut stream.assembler, limits)? {
+                ParseStep::Frame(frame) => Ok(Some(Some(frame))),
+                ParseStep::Eof => Ok(Some(None)),
+                ParseStep::NeedMore => Ok(None),
+            }
+        } else if st.completed.contains_key(&self.id) {
+            Ok(Some(None))
+        } else if let Some(err) = st.closed.clone() {
+            Err(err)
+        } else {
+            Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                .with_message("stream closed"))
+        }
+    }
+
     pub async fn read_frame(&self, limits: &FrameLimits) -> Result<Option<Frame>, RpcError> {
-        let mut asm = self.assembler.lock().await;
         loop {
-            if asm.header.is_none() {
-                loop {
-                    if asm.queued >= FrameHeader::LEN {
-                        break;
-                    }
-                    if asm.eof {
-                        if asm.queued == 0 {
-                            return Ok(None);
-                        }
-                        return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
-                            .with_message("truncated stream frame header"));
-                    }
-                    match self.recv_raw_chunk().await? {
-                        Some(chunk) => asm.push(chunk),
-                        None => asm.eof = true,
-                    }
-                }
-                let hbytes = asm.take(FrameHeader::LEN).ok_or_else(|| {
-                    RpcError::new(StatusCode::Internal, Origin::Transport)
-                        .with_message("truncated stream frame header")
-                })?;
-                let header = FrameHeader::decode(&hbytes).map_err(proto_to_rpc)?;
-                header.validate(limits).map_err(proto_to_rpc)?;
-                asm.header = Some(header);
+            if let Some(res) = self.try_read_frame(limits)? {
+                return Ok(res);
             }
-            let header = asm.header;
-            let Some(header) = header else {
-                continue;
-            };
-            let len = header.len as usize;
-            loop {
-                if asm.queued >= len {
-                    break;
+            let chunk = self.recv_raw_chunk().await?;
+            let mut st = lock(&self.conn.inner.state);
+            if let Some(stream) = st.streams.get_mut(&self.id) {
+                match chunk {
+                    Some(c) => stream.assembler.push(c),
+                    None => stream.assembler.eof = true,
                 }
-                if asm.eof {
-                    return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
-                        .with_message("truncated stream frame payload"));
-                }
-                match self.recv_raw_chunk().await? {
-                    Some(chunk) => asm.push(chunk),
-                    None => asm.eof = true,
-                }
+            } else if st.completed.contains_key(&self.id) {
+                return Ok(None);
+            } else if let Some(err) = st.closed.clone() {
+                return Err(err);
+            } else {
+                return Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                    .with_message("stream closed"));
             }
-            let payload = asm.take(len).unwrap_or_default();
-            asm.header = None;
-            return Ok(Some(Frame {
-                ty: header.ty,
-                flags: header.flags,
-                payload,
-            }));
         }
     }
 
@@ -1378,104 +1967,149 @@ fn protocol_error(msg: impl Into<String>) -> RpcError {
         .with_message(format!("connection protocol error: {}", msg.into()))
 }
 
-async fn read_with_close<R: AsyncRead + Unpin>(
-    conn: &MuxConn,
-    read: &mut R,
-    buf: &mut [u8],
+async fn ensure_read_bytes(
+    conn: &Arc<MuxConn>,
+    read: &mut OwnedReadHalf,
+    buf: &mut BytesMut,
+    needed: usize,
 ) -> Result<(), Option<RpcError>> {
-    let notified = conn.close_notify.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if let Some(err) = conn.closed_error() {
-        return Err(Some(err));
-    }
-    tokio::select! {
-        biased;
-        _ = &mut notified => {
-            if let Some(err) = conn.closed_error() {
-                Err(Some(err))
-            } else {
-                Err(None)
+    while buf.len() < needed {
+        buf.reserve((needed - buf.len()).max(4096));
+        let notified = conn.close_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(err) = conn.closed_error() {
+            return Err(Some(err));
+        }
+        let res = tokio::select! {
+            biased;
+            _ = &mut notified => return Err(None),
+            res = read.read_buf(buf) => res,
+        };
+        match res {
+            Ok(0) => {
+                return Err(Some(
+                    RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("connection closed by peer"),
+                ))
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(Some(
+                    RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message(format!("read failed: {e}")),
+                ))
             }
         }
-        res = read.read_exact(buf) => match res {
-            Ok(_) => Ok(()),
-            Err(_) => Err(Some(RpcError::new(
-                StatusCode::Unavailable,
-                Origin::Transport,
-            ).with_message("connection closed by peer"))),
-        },
     }
+    Ok(())
 }
 
-async fn reader_task(
-    read_half: OwnedReadHalf,
-    conn: Arc<MuxConn>,
-    incoming_tx: mpsc::Sender<Arc<MuxStream>>,
-) {
-    let mut read = BufReader::with_capacity(16 * 1024, read_half);
+async fn reader_task(mut read: OwnedReadHalf, conn: Arc<MuxConn>, incoming: IncomingSink) {
+    let mut read_buf = BytesMut::with_capacity(64 * 1024);
     loop {
         if conn.is_closed() {
             break;
         }
-        let mut header_bytes = [0u8; MUX_FRAME_HEADER_LEN];
-        match read_with_close(&conn, &mut read, &mut header_bytes).await {
-            Ok(()) => {}
-            Err(Some(err)) => {
+        if let Err(err) =
+            ensure_read_bytes(&conn, &mut read, &mut read_buf, MUX_FRAME_HEADER_LEN).await
+        {
+            if let Some(err) = err {
                 conn.close_with(err);
-                break;
             }
-            Err(None) => break,
-        }
-        let header = match MuxFrameHeader::decode(&header_bytes) {
-            Ok(h) => h,
-            Err(_) => {
-                conn.close_with(protocol_error("invalid mux frame header"));
-                break;
-            }
-        };
-        if let Err(e) = header.validate() {
-            conn.close_with(protocol_error(mux_error_message(e)));
-            let _ = conn
-                .enqueue_control(MuxFrame::GoAway {
-                    last_accepted_stream_id: conn.last_inbound_stream_id(),
-                })
-                .await;
             break;
         }
-        let payload_len = header.payload_len as usize;
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            match read_with_close(&conn, &mut read, &mut payload).await {
-                Ok(()) => {}
-                Err(Some(err)) => {
-                    conn.close_with(err);
+        let mut notify_after = false;
+        let mut header_error = false;
+        loop {
+            if read_buf.len() < MUX_FRAME_HEADER_LEN {
+                break;
+            }
+            let header = match MuxFrameHeader::decode(&read_buf[..MUX_FRAME_HEADER_LEN]) {
+                Ok(h) => h,
+                Err(_) => {
+                    header_error = true;
                     break;
                 }
-                Err(None) => break,
-            }
-        }
-        let payload = Bytes::from(payload);
-        let frame = match MuxFrame::decode_owned(&header, payload) {
-            Ok(f) => f,
-            Err(e) => {
+            };
+            if let Err(e) = header.validate() {
                 conn.close_with(protocol_error(mux_error_message(e)));
                 let _ = conn
                     .enqueue_control(MuxFrame::GoAway {
                         last_accepted_stream_id: conn.last_inbound_stream_id(),
                     })
                     .await;
+                return;
+            }
+            let payload_len = header.payload_len as usize;
+            let total = MUX_FRAME_HEADER_LEN.saturating_add(payload_len);
+            if read_buf.len() < total {
                 break;
             }
-        };
-        if let Err(err) = handle_inbound_frame(&conn, frame, &incoming_tx).await {
-            conn.close_with(err);
-            let _ = conn
-                .enqueue_control(MuxFrame::GoAway {
-                    last_accepted_stream_id: conn.last_inbound_stream_id(),
-                })
-                .await;
+            let mut frame_bytes = read_buf.split_to(total);
+            let payload = if payload_len > 0 {
+                let _header_bytes = frame_bytes.split_to(MUX_FRAME_HEADER_LEN);
+                frame_bytes.freeze()
+            } else {
+                Bytes::new()
+            };
+            let frame = match MuxFrame::decode_owned(&header, payload) {
+                Ok(f) => f,
+                Err(e) => {
+                    conn.close_with(protocol_error(mux_error_message(e)));
+                    let _ = conn
+                        .enqueue_control(MuxFrame::GoAway {
+                            last_accepted_stream_id: conn.last_inbound_stream_id(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            if let Err(err) = handle_inbound_frame(&conn, frame, &incoming).await {
+                conn.close_with(err);
+                let _ = conn
+                    .enqueue_control(MuxFrame::GoAway {
+                        last_accepted_stream_id: conn.last_inbound_stream_id(),
+                    })
+                    .await;
+                return;
+            }
+            notify_after = true;
+        }
+        if notify_after {
+            conn.notify.notify_waiters();
+        }
+        if header_error {
+            conn.close_with(protocol_error("invalid mux frame header"));
             break;
+        }
+        if read_buf.len() >= MUX_FRAME_HEADER_LEN {
+            if let Ok(header) = MuxFrameHeader::decode(&read_buf[..MUX_FRAME_HEADER_LEN]) {
+                if header.validate().is_ok() {
+                    let total = MUX_FRAME_HEADER_LEN.saturating_add(header.payload_len as usize);
+                    if read_buf.len() < total {
+                        if let Err(err) =
+                            ensure_read_bytes(&conn, &mut read, &mut read_buf, total).await
+                        {
+                            if let Some(err) = err {
+                                conn.close_with(err);
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    conn.close_with(protocol_error("invalid mux frame header"));
+                    let _ = conn
+                        .enqueue_control(MuxFrame::GoAway {
+                            last_accepted_stream_id: conn.last_inbound_stream_id(),
+                        })
+                        .await;
+                    break;
+                }
+            } else {
+                conn.close_with(protocol_error("invalid mux frame header"));
+                break;
+            }
         }
     }
 }
@@ -1483,7 +2117,7 @@ async fn reader_task(
 async fn handle_inbound_frame(
     conn: &Arc<MuxConn>,
     frame: MuxFrame,
-    incoming_tx: &mpsc::Sender<Arc<MuxStream>>,
+    incoming: &IncomingSink,
 ) -> Result<(), RpcError> {
     match frame {
         MuxFrame::StreamOpen { stream_id, kind } => {
@@ -1532,7 +2166,8 @@ async fn handle_inbound_frame(
                             remote_fin: false,
                             reset: None,
                             stop_sending: None,
-                            recv_buf: VecDeque::new(),
+                            recv_buf: ChunkQueue::default(),
+                            assembler: FrameAssembler::default(),
                             recv_window: RecvWindow::new(stream_recv_window),
                             send_credit_stream: send_window,
                             cancel: None,
@@ -1557,11 +2192,15 @@ async fn handle_inbound_frame(
                     id: stream_id,
                     kind,
                     local_initiator: false,
-                    assembler: tokio::sync::Mutex::new(FrameAssembler::default()),
                     released: AtomicBool::new(false),
                 });
-                if incoming_tx.send(stream).await.is_err() {
-                    return Err(protocol_error("incoming stream channel closed"));
+                match incoming {
+                    IncomingSink::Channel(tx) => {
+                        if tx.send(stream).await.is_err() {
+                            return Err(protocol_error("incoming stream channel closed"));
+                        }
+                    }
+                    IncomingSink::Handler(handler) => handler(stream),
                 }
             }
         }
@@ -1680,9 +2319,7 @@ async fn handle_inbound_frame(
             for f in frames {
                 conn.enqueue_control(f).await?;
             }
-            if notify {
-                conn.notify.notify_waiters();
-            }
+            let _ = notify;
         }
         MuxFrame::StreamFin { stream_id } => {
             let mut frames: Vec<MuxFrame> = Vec::new();
@@ -1739,7 +2376,6 @@ async fn handle_inbound_frame(
             for f in frames {
                 conn.enqueue_control(f).await?;
             }
-            conn.notify.notify_waiters();
         }
         MuxFrame::StreamReset {
             stream_id,
@@ -1761,7 +2397,6 @@ async fn handle_inbound_frame(
                     )));
                 }
             }
-            conn.notify.notify_waiters();
             if buffered > 0 {
                 conn.enqueue_control(MuxFrame::WindowUpdate {
                     stream_id: 0,
@@ -1790,7 +2425,6 @@ async fn handle_inbound_frame(
                     )));
                 }
             }
-            conn.notify.notify_waiters();
             conn.enqueue_control(MuxFrame::StreamReset {
                 stream_id,
                 error_code,
@@ -1841,7 +2475,6 @@ async fn handle_inbound_frame(
                     )));
                 }
             }
-            conn.notify.notify_waiters();
         }
         MuxFrame::Ping => {
             conn.enqueue_control(MuxFrame::Pong).await?;
@@ -1939,6 +2572,57 @@ async fn write_frame_scatter(write: &mut OwnedWriteHalf, frame: &MuxFrame) -> st
     Ok(())
 }
 
+async fn write_small_frames_scatter(
+    write: &mut OwnedWriteHalf,
+    small: &SmallFrames,
+) -> std::io::Result<()> {
+    const EMPTY: MuxFrame = MuxFrame::Ping;
+    let mut refs: [&MuxFrame; SMALL_FRAMES] = [&EMPTY; SMALL_FRAMES];
+    let mut count = 0usize;
+    for frame in small.frames.iter().flatten() {
+        if count < SMALL_FRAMES {
+            refs[count] = frame;
+            count += 1;
+        }
+    }
+    if count == 1 {
+        return write_frame_scatter(write, refs[0]).await;
+    }
+    let total = refs[..count].iter().fold(0usize, |acc, f| {
+        acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
+    });
+    if total <= 2048 {
+        let mut buf = [0u8; 2048];
+        let mut off = 0usize;
+        for frame in &refs[..count] {
+            let n = frame.encode_into_slice(&mut buf[off..]).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("mux frame encode failed: {e}"),
+                )
+            })?;
+            off += n;
+        }
+        return write.write_all(&buf[..off]).await;
+    }
+    if total <= 128 * 1024 {
+        let mut buf = Vec::with_capacity(total);
+        for frame in &refs[..count] {
+            frame.encode_into(&mut buf).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("mux frame encode failed: {e}"),
+                )
+            })?;
+        }
+        return write.write_all(&buf).await;
+    }
+    for frame in &refs[..count] {
+        write_frame_scatter(write, frame).await?;
+    }
+    Ok(())
+}
+
 async fn write_frames_scatter(
     write: &mut OwnedWriteHalf,
     frames: &[MuxFrame],
@@ -1952,6 +2636,20 @@ async fn write_frames_scatter(
     let total = frames.iter().fold(0usize, |acc, f| {
         acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
     });
+    if total <= 2048 {
+        let mut buf = [0u8; 2048];
+        let mut off = 0usize;
+        for frame in frames {
+            let n = frame.encode_into_slice(&mut buf[off..]).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("mux frame encode failed: {e}"),
+                )
+            })?;
+            off += n;
+        }
+        return write.write_all(&buf[..off]).await;
+    }
     if total <= 128 * 1024 {
         let mut buf = Vec::with_capacity(total);
         for frame in frames {
@@ -1994,6 +2692,9 @@ async fn writer_task(
         let write_fut = async {
             match &out.frames {
                 OutboundFrames::Single(frame) => write_frame_scatter(&mut write, frame)
+                    .await
+                    .map_err(|e| e.to_string()),
+                OutboundFrames::Small(small) => write_small_frames_scatter(&mut write, small)
                     .await
                     .map_err(|e| e.to_string()),
                 OutboundFrames::Batch(frames) => write_frames_scatter(&mut write, frames)

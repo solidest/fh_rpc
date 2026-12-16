@@ -376,3 +376,27 @@ async fn mux_protocol_violations() {
 
     server.shutdown().await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keepalive_timeout_closes_unresponsive_peer() {
+    let mut cfg = test_server_config();
+    cfg.mux.keepalive_interval = Some(Duration::from_millis(20));
+    cfg.mux.keepalive_timeout = Duration::from_millis(60);
+    let (server, addr) = bind_server(cfg).await;
+    let mut s = raw_handshake(addr).await;
+    let mut saw_ping = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!("server did not close unresponsive keepalive peer");
+        }
+        match tokio::time::timeout(remaining, read_mux_frame(&mut s)).await {
+            Ok(Some(MuxFrame::Ping)) => saw_ping = true,
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => panic!("keepalive close timed out"),
+        }
+    }
+    assert!(saw_ping, "expected at least one PING before timeout close");
+    server.shutdown().await;
+}

@@ -27,6 +27,17 @@ async fn invalid_server_and_client_configs_error() {
     ccfg.max_status_detail_size = usize::MAX;
     assert!(Client::new(ccfg).await.is_err());
 
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.max_inbox_publishers = 0;
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.max_inbox_publishers = 257;
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
+
     // Lowering max_message_size while leaving IPC defaults valid must pass.
     let mut scfg = ServerConfig::default();
     scfg.max_message_size = 1024;

@@ -72,6 +72,16 @@ impl<Resp: ServerMessage> ResponseSink<Resp> {
         drop(msg);
         self.call.send_encoded(Bytes::from(bytes)).await
     }
+
+    /// Encode and send multiple response messages in one batch. The framework
+    /// waits for flow-control credit and write completion for the whole batch
+    /// before returning; each message remains an independent stream frame.
+    pub async fn send_batch<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        self.call.send_messages_batch(msgs).await
+    }
 }
 
 // ---- Client-side streaming handles ----
@@ -136,6 +146,15 @@ impl<R: DecodeOwned> ClientStreamCall<R> {
         self.raw.send_message(Bytes::from(bytes)).await
     }
 
+    /// Encode and send multiple request messages in one batch; waits for
+    /// credit and write completion for the whole batch.
+    pub async fn send_batch<M: Encode>(
+        &mut self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        self.raw.send_messages_batch(msgs).await
+    }
+
     /// Half-close the request direction and wait for the single response.
     pub async fn finish(self) -> Result<R, RpcError> {
         let msg = self.raw.finish().await?;
@@ -172,6 +191,14 @@ impl<Req, Resp: DecodeOwned> BidiCall<Req, Resp> {
         self.raw.send_message(Bytes::from(bytes)).await
     }
 
+    /// Encode and send multiple request messages in one batch.
+    pub async fn send_batch<M: Encode>(
+        &mut self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        self.raw.send_messages_batch(msgs).await
+    }
+
     /// Half-close the request direction.
     pub async fn finish_send(&mut self) -> Result<(), RpcError> {
         self.raw.finish_send().await
@@ -204,6 +231,13 @@ impl<Req: ServerMessage> RequestSink<Req> {
         let bytes = encode_message(&msg, max)?;
         drop(msg);
         self.raw.send_message(Bytes::from(bytes)).await
+    }
+
+    pub async fn send_batch<M: Encode>(
+        &mut self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        self.raw.send_messages_batch(msgs).await
     }
 
     pub async fn finish(&mut self) -> Result<(), RpcError> {

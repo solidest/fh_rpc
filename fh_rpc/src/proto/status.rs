@@ -123,6 +123,118 @@ impl Status {
         Ok(out)
     }
 
+    /// Encode the STATUS payload into a caller-provided buffer, returning
+    /// the payload length. Avoids heap allocation for small/no-detail statuses.
+    pub(crate) fn encode_into_slice(
+        &self,
+        max_detail: usize,
+        out: &mut [u8],
+    ) -> Result<usize, ProtoError> {
+        let message = self.message.as_bytes();
+        if message.len() > MAX_STATUS_MESSAGE_LEN {
+            return Err(ProtoError::InvalidStatusMessage);
+        }
+        let detail = self.detail.as_deref().unwrap_or(&[]);
+        if detail.len() > max_detail {
+            return Err(ProtoError::TooLarge {
+                len: detail.len(),
+                max: max_detail,
+            });
+        }
+        if self.code == StatusCode::Ok && !detail.is_empty() {
+            return Err(ProtoError::OkWithDetail);
+        }
+        let message_len = u16::try_from(message.len()).map_err(|_| ProtoError::EncodeOverflow)?;
+        let detail_len = u32::try_from(detail.len()).map_err(|_| ProtoError::EncodeOverflow)?;
+        let total = 4usize
+            .checked_add(2)
+            .and_then(|v| v.checked_add(message.len()))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(detail.len()))
+            .ok_or(ProtoError::EncodeOverflow)?;
+        if total > STATUS_FIXED_OVERHEAD.saturating_add(max_detail) {
+            return Err(ProtoError::TooLarge {
+                len: total,
+                max: STATUS_FIXED_OVERHEAD.saturating_add(max_detail),
+            });
+        }
+        if out.len() < total {
+            return Err(ProtoError::TooLarge {
+                len: total,
+                max: out.len(),
+            });
+        }
+        let raw = if self.raw_code != self.code.as_u32() {
+            self.raw_code
+        } else {
+            self.code.as_u32()
+        };
+        let mut pos = 0usize;
+        out[pos..pos + 4].copy_from_slice(&raw.to_le_bytes());
+        pos += 4;
+        out[pos..pos + 2].copy_from_slice(&message_len.to_le_bytes());
+        pos += 2;
+        out[pos..pos + message.len()].copy_from_slice(message);
+        pos += message.len();
+        out[pos..pos + 4].copy_from_slice(&detail_len.to_le_bytes());
+        pos += 4;
+        out[pos..pos + detail.len()].copy_from_slice(detail);
+        pos += detail.len();
+        Ok(pos)
+    }
+
+    /// Encode this STATUS as a complete stream frame (6-byte header plus
+    /// payload) in a single allocation.
+    pub(crate) fn encode_frame(&self, max_detail: usize) -> Result<Vec<u8>, ProtoError> {
+        let message = self.message.as_bytes();
+        if message.len() > MAX_STATUS_MESSAGE_LEN {
+            return Err(ProtoError::InvalidStatusMessage);
+        }
+        let detail = self.detail.as_deref().unwrap_or(&[]);
+        if detail.len() > max_detail {
+            return Err(ProtoError::TooLarge {
+                len: detail.len(),
+                max: max_detail,
+            });
+        }
+        if self.code == StatusCode::Ok && !detail.is_empty() {
+            return Err(ProtoError::OkWithDetail);
+        }
+        let message_len = u16::try_from(message.len()).map_err(|_| ProtoError::EncodeOverflow)?;
+        let detail_len = u32::try_from(detail.len()).map_err(|_| ProtoError::EncodeOverflow)?;
+        let total = 4usize
+            .checked_add(2)
+            .and_then(|v| v.checked_add(message.len()))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(detail.len()))
+            .ok_or(ProtoError::EncodeOverflow)?;
+        if total > STATUS_FIXED_OVERHEAD.saturating_add(max_detail) {
+            return Err(ProtoError::TooLarge {
+                len: total,
+                max: STATUS_FIXED_OVERHEAD.saturating_add(max_detail),
+            });
+        }
+        let raw = if self.raw_code != self.code.as_u32() {
+            self.raw_code
+        } else {
+            self.code.as_u32()
+        };
+        let payload_len = u32::try_from(total).map_err(|_| ProtoError::EncodeOverflow)?;
+        let header = super::FrameHeader {
+            ty: super::FrameType::Status.as_u8(),
+            flags: 0,
+            len: payload_len,
+        };
+        let mut out = Vec::with_capacity(super::STREAM_FRAME_HEADER_LEN + total);
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(&raw.to_le_bytes());
+        out.extend_from_slice(&message_len.to_le_bytes());
+        out.extend_from_slice(message);
+        out.extend_from_slice(&detail_len.to_le_bytes());
+        out.extend_from_slice(detail);
+        Ok(out)
+    }
+
     /// Decode a STATUS payload, enforcing `max_detail`.
     pub fn decode(src: &[u8], max_detail: usize) -> Result<Status, ProtoError> {
         if src.len() < MIN_STATUS_LEN {

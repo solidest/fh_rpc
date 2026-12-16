@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Benchmark + allocation budget gate for fh_rpc (PRD 6.1 / AC-09).
+
+Runs the criterion benchmark suite and alloc_probe, validates the deterministic
+idle-memory / per-call allocation budgets, and compares benchmark medians
+against a saved baseline (default 15% regression tolerance).
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+IDLE_LIMIT = 256 * 1024
+ALLOC_LIMITS = {"tcp": 15.0, "ipc": 20.0}
+REGRESSION_TOLERANCE = 0.15
+
+
+def parse_time_to_ns(value: float, unit: str) -> float:
+    unit = unit.strip()
+    scale = {"ns": 1.0, "µs": 1e3, "us": 1e3, "ms": 1e6, "s": 1e9}[unit]
+    return value * scale
+
+
+def parse_throughput(value: float, unit: str) -> tuple[float, str]:
+    unit = unit.strip()
+    prefix = {
+        "": 1.0,
+        "K": 1e3,
+        "M": 1e6,
+        "G": 1e9,
+    }
+    if unit.endswith("elem/s"):
+        base = "elem/s"
+        p = unit[: -len("elem/s")]
+    elif unit.endswith("B/s"):
+        base = "B/s"
+        p = unit[: -len("B/s")]
+        for suffix, mult in (("Ki", 1024.0), ("Mi", 1024.0**2), ("Gi", 1024.0**3)):
+            if p.endswith(suffix):
+                return value * mult, base
+    else:
+        return value, unit
+    return value * prefix.get(p, 1.0), base
+
+
+def run_benchmarks() -> dict:
+    cmd = [
+        "cargo",
+        "bench",
+        "--bench",
+        "rpc_bench",
+        "--",
+        "--warm-up-time",
+        "0.3",
+        "--measurement-time",
+        "1",
+        "--sample-size",
+        "10",
+        "--noplot",
+    ]
+    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        raise SystemExit("benchmark run failed")
+
+    metrics: dict = {}
+    current = None
+    seen_time = False
+    seen_thrpt = False
+    in_change = False
+    bench_id = re.compile(r"^([A-Za-z0-9_]+/[A-Za-z0-9_]+)\s*$")
+    inline_bench = re.compile(
+        r"^([A-Za-z0-9_]+/[A-Za-z0-9_]+)\s+time:\s*\[\s*([0-9.]+)\s+([a-zµ]+)\s+([0-9.]+)\s+([a-zµ]+)\s+([0-9.]+)\s+([a-zµ]+)\s*\]"
+    )
+    time_re = re.compile(
+        r"^\s*time:\s*\[\s*([0-9.]+)\s+([a-zµ]+)\s+([0-9.]+)\s+([a-zµ]+)\s+([0-9.]+)\s+([a-zµ]+)\s*\]"
+    )
+    thrpt_re = re.compile(
+        r"^\s*thrpt:\s*\[\s*([0-9.]+)\s+([A-Za-z/]+)\s+([0-9.]+)\s+([A-Za-z/]+)\s+([0-9.]+)\s+([A-Za-z/]+)\s*\]"
+    )
+    for line in proc.stdout.splitlines():
+        inline = inline_bench.match(line.strip())
+        if inline:
+            current = inline.group(1)
+            metrics.setdefault(current, {})
+            metrics[current]["median_ns"] = parse_time_to_ns(
+                float(inline.group(4)), inline.group(5)
+            )
+            seen_time = True
+            seen_thrpt = False
+            in_change = False
+            continue
+        m = bench_id.match(line.strip())
+        if m and not line.startswith(" "):
+            current = m.group(1)
+            metrics.setdefault(current, {})
+            seen_time = False
+            seen_thrpt = False
+            in_change = False
+            continue
+        if current is None:
+            continue
+        if line.strip().startswith("change:"):
+            in_change = True
+            continue
+        if in_change:
+            continue
+        tm = time_re.match(line)
+        if tm and not seen_time:
+            metrics[current]["median_ns"] = parse_time_to_ns(float(tm.group(3)), tm.group(4))
+            seen_time = True
+            continue
+        th = thrpt_re.match(line)
+        if th and not seen_thrpt:
+            value, unit = parse_throughput(float(th.group(3)), th.group(4))
+            metrics[current]["throughput"] = value
+            metrics[current]["throughput_unit"] = unit
+            seen_thrpt = True
+    if not metrics:
+        sys.stderr.write(proc.stdout)
+        raise SystemExit("no benchmark metrics parsed")
+    return metrics
+
+
+def run_alloc_probe() -> dict:
+    cmd = [
+        "cargo",
+        "run",
+        "--release",
+        "--quiet",
+        "--example",
+        "alloc_probe",
+        "--all-features",
+    ]
+    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        raise SystemExit("alloc_probe failed")
+    result = {}
+    for line in proc.stdout.splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) >= 5 and parts[0] in ("tcp", "ipc"):
+            result[parts[0]] = {
+                "server_idle_bytes": int(parts[1]),
+                "client_idle_bytes": int(parts[2]),
+                "allocs_per_call": float(parts[3]),
+                "net_bytes_per_call": float(parts[4]),
+            }
+    return result
+
+
+def check_alloc_budgets(probe: dict) -> list[str]:
+    failures = []
+    for transport in ("tcp", "ipc"):
+        if transport not in probe:
+            failures.append(f"alloc_probe missing transport {transport}")
+            continue
+        data = probe[transport]
+        idle = data["server_idle_bytes"] + data["client_idle_bytes"]
+        print(
+            f"[alloc] {transport}: idle={idle} B (server={data['server_idle_bytes']}, "
+            f"client={data['client_idle_bytes']}), allocs/call={data['allocs_per_call']:.2f}"
+        )
+        if idle >= IDLE_LIMIT:
+            failures.append(
+                f"{transport} idle endpoint bytes {idle} >= {IDLE_LIMIT} (256 KiB)"
+            )
+        limit = ALLOC_LIMITS[transport]
+        if data["allocs_per_call"] > limit:
+            failures.append(
+                f"{transport} allocations/call {data['allocs_per_call']:.2f} > {limit}"
+            )
+    return failures
+
+
+def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
+    failures = []
+    for name, base in baseline.items():
+        cur = metrics.get(name)
+        if cur is None:
+            continue
+        b_time = base.get("median_ns")
+        c_time = cur.get("median_ns")
+        if b_time and c_time:
+            ratio = c_time / b_time
+            status = "ok" if ratio <= 1.0 + REGRESSION_TOLERANCE else "REGRESSED"
+            print(f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs ({ratio:.2f}x) {status}")
+            if ratio > 1.0 + REGRESSION_TOLERANCE:
+                failures.append(
+                    f"{name} time regressed {ratio:.2f}x vs baseline"
+                )
+        b_thr = base.get("throughput")
+        c_thr = cur.get("throughput")
+        if b_thr and c_thr and base.get("throughput_unit") == cur.get("throughput_unit"):
+            ratio = c_thr / b_thr
+            status = "ok" if ratio >= 1.0 - REGRESSION_TOLERANCE else "REGRESSED"
+            print(f"[bench] {name}: throughput {ratio:.2f}x baseline {status}")
+            if ratio < 1.0 - REGRESSION_TOLERANCE:
+                failures.append(
+                    f"{name} throughput regressed {ratio:.2f}x vs baseline"
+                )
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--baseline",
+        default=os.environ.get(
+            "FH_BENCH_BASELINE", str(ROOT / "target" / "bench_baseline.json")
+        ),
+    )
+    parser.add_argument("--save-baseline", action="store_true")
+    parser.add_argument("--skip-bench", action="store_true")
+    args = parser.parse_args()
+
+    failures: list[str] = []
+    probe = run_alloc_probe()
+    failures.extend(check_alloc_budgets(probe))
+
+    baseline_path = Path(args.baseline)
+    if not args.skip_bench:
+        metrics = run_benchmarks()
+        if args.save_baseline or not baseline_path.exists():
+            baseline_path.parent.mkdir(parents=True, exist_ok=True)
+            baseline_path.write_text(json.dumps(metrics, indent=2) + "\n")
+            print(f"[bench] saved baseline to {baseline_path}")
+        else:
+            try:
+                baseline = json.loads(baseline_path.read_text())
+            except Exception as exc:
+                print(f"[bench] could not read baseline {baseline_path}: {exc}")
+                baseline = {}
+            failures.extend(compare_baseline(metrics, baseline))
+            if not failures:
+                # Refresh baseline when everything passes so gradual tiny
+                # changes cannot accumulate into a large regression.
+                baseline_path.write_text(json.dumps(metrics, indent=2) + "\n")
+
+    if failures:
+        print("\nbench_gate failures:")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("bench_gate: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

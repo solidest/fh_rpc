@@ -152,6 +152,37 @@ pub fn encode_message<M: Encode + ?Sized>(
     Ok(out)
 }
 
+/// Encode a batch of messages directly into complete MESSAGE stream frames in
+/// one contiguous buffer, returning `(bytes, message_count)`.
+#[doc(hidden)]
+pub fn encode_stream_frames_batch<M: Encode>(
+    msgs: impl IntoIterator<Item = M>,
+    max_message_size: usize,
+) -> Result<(Vec<u8>, usize), crate::error::RpcError> {
+    let iter = msgs.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower.saturating_mul(1024).min(256 * 1024));
+    let mut count = 0usize;
+    for msg in iter {
+        let payload = encode_message(&msg, max_message_size)?;
+        let len = u32::try_from(payload.len()).map_err(|_| {
+            crate::error::RpcError::local_message(
+                crate::error::StatusCode::Internal,
+                "encode error: overflow",
+            )
+        })?;
+        let header = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len,
+        };
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(&payload);
+        count += 1;
+    }
+    Ok((out, count))
+}
+
 /// Decode owned payload into a client-facing message type.
 #[doc(hidden)]
 pub fn decode_owned_message<T: DecodeOwned>(

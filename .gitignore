@@ -4,3 +4,5 @@
 /fuzz/artifacts
 **/*.rs.bk
 .DS_Store
+.bench-cache
+__pycache__

@@ -23,8 +23,40 @@ use fh_rpc::{
 
 struct CountingAlloc;
 
+const BUCKETS: usize = 10;
+const BUCKET_LIMITS: [usize; BUCKETS] = [
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    4096,
+    16 * 1024,
+    64 * 1024,
+    usize::MAX,
+];
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
+static ALLOC_BUCKETS: [AtomicU64; BUCKETS] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn bucket_for(size: usize) -> usize {
+    BUCKET_LIMITS
+        .iter()
+        .position(|limit| size <= *limit)
+        .unwrap_or(BUCKETS - 1)
+}
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -32,6 +64,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !p.is_null() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            ALLOC_BUCKETS[bucket_for(layout.size())].fetch_add(1, Ordering::Relaxed);
         }
         p
     }
@@ -46,6 +79,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !p.is_null() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             LIVE_BYTES.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            ALLOC_BUCKETS[bucket_for(layout.size())].fetch_add(1, Ordering::Relaxed);
         }
         p
     }
@@ -96,6 +130,7 @@ struct Report {
     client_idle_bytes: isize,
     allocs_per_call_x100: u64,
     net_bytes_per_call_x100: isize,
+    buckets_x100: [u64; BUCKETS],
 }
 
 fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
@@ -154,6 +189,7 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
 
         let count = 100u64;
         let m0 = snapshot();
+        let b0: [u64; BUCKETS] = std::array::from_fn(|i| ALLOC_BUCKETS[i].load(Ordering::Relaxed));
         for _ in 0..count {
             let opts = CallOptions::deadline(Duration::from_secs(5));
             let msg = handle
@@ -163,6 +199,8 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             drop(msg);
         }
         let m1 = snapshot();
+        let b1: [u64; BUCKETS] = std::array::from_fn(|i| ALLOC_BUCKETS[i].load(Ordering::Relaxed));
+        let buckets_x100: [u64; BUCKETS] = std::array::from_fn(|i| b1[i] - b0[i]);
 
         client.close().await;
         server.shutdown().await;
@@ -173,6 +211,7 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             client_idle_bytes: c1.1 - c0.1,
             allocs_per_call_x100: m1.0 - m0.0,
             net_bytes_per_call_x100: m1.1 - m0.1,
+            buckets_x100,
         }
     })
 }
@@ -184,7 +223,7 @@ fn main() {
     reports.push(run_probe(TransportMode::Ipc, "ipc"));
 
     println!("transport | server_idle_bytes | client_idle_bytes | allocs/call | net_bytes/call");
-    for r in reports {
+    for r in &reports {
         println!(
             "{} | {} | {} | {:.2} | {:.1}",
             r.transport,
@@ -193,5 +232,14 @@ fn main() {
             r.allocs_per_call_x100 as f64 / 100.0,
             r.net_bytes_per_call_x100 as f64 / 100.0
         );
+    }
+    println!("size buckets (<= bytes): 32, 64, 128, 256, 512, 1024, 4096, 16384, 65536, >65536");
+    for r in &reports {
+        let values: Vec<String> = r
+            .buckets_x100
+            .iter()
+            .map(|v| format!("{:.2}", *v as f64 / 100.0))
+            .collect();
+        println!("{} buckets/call: {}", r.transport, values.join(" | "));
     }
 }

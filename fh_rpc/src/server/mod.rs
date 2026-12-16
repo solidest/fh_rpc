@@ -2,6 +2,7 @@
 
 pub mod call;
 pub mod conn;
+pub(crate) mod exec;
 pub mod registry;
 
 pub use call::ServerCall;

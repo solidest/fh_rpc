@@ -54,10 +54,16 @@ fn dispatch_stream(
             let mut parts = spec.split(',');
             let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
             let size: usize = parts.next().unwrap_or("1024").parse().unwrap_or(1024);
+            let batch = parts.next() == Some("batch");
             let tx = ResponseSink::<Vec<u8>>::new(call.clone());
             let payload = vec![0u8; size];
-            for _ in 0..count {
-                tx.send(payload.clone()).await?;
+            if batch {
+                let msgs: Vec<Vec<u8>> = (0..count).map(|_| payload.clone()).collect();
+                tx.send_batch(msgs).await?;
+            } else {
+                for _ in 0..count {
+                    tx.send(payload.clone()).await?;
+                }
             }
             call.finish_ok().await
         }
@@ -216,6 +222,26 @@ fn bench_streaming(c: &mut Criterion) {
             });
         });
 
+        let req_batch = handle.encode_request(&"32,1024,batch".to_string()).unwrap();
+        group.throughput(Throughput::Bytes(32 * 1024));
+        group.bench_function("server_stream_batch_32x1k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut stream = handle
+                        .start_server_stream::<Vec<u8>>("Bench/stream", req_batch.clone(), opts)
+                        .await
+                        .unwrap();
+                    let mut count = 0usize;
+                    while let Some(m) = stream.message().await {
+                        let m = m.unwrap();
+                        count += m.len();
+                    }
+                    assert_eq!(count, 32 * 1024);
+                })
+            });
+        });
+
         let req_large = handle.encode_request(&"8,16384".to_string()).unwrap();
         group.throughput(Throughput::Bytes(8 * 16 * 1024));
         group.bench_function("server_stream_8x16k", |b| {
@@ -250,6 +276,24 @@ fn bench_streaming(c: &mut Criterion) {
                     for _ in 0..8 {
                         call.send(payload.clone()).await.unwrap();
                     }
+                    let total = call.finish().await.unwrap();
+                    assert_eq!(total, 8 * 4096);
+                })
+            });
+        });
+
+        group.throughput(Throughput::Bytes(8 * 4096));
+        group.bench_function("client_stream_batch_8x4k", |b| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let opts = CallOptions::deadline(Duration::from_secs(5));
+                    let mut call = handle
+                        .start_client_stream::<i64>("Bench/upload", opts)
+                        .await
+                        .unwrap();
+                    let payload = vec![7u8; 4096];
+                    let msgs: Vec<Vec<u8>> = (0..8).map(|_| payload.clone()).collect();
+                    call.send_batch(msgs).await.unwrap();
                     let total = call.finish().await.unwrap();
                     assert_eq!(total, 8 * 4096);
                 })

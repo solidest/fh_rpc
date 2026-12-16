@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cancel::CancelToken;
 use crate::config::EventLevel;
@@ -16,14 +15,99 @@ use crate::proto::{reset_code as rc, CallMode, Frame, FrameLimits, FrameType, St
 use crate::trace;
 use crate::transport::TransportKind;
 
+/// Allocation-free fast-path async mutex flag for short critical sections.
+/// Uncontended acquisition is a single atomic CAS; the Notify waiter is only
+/// created when there is actual contention.
+pub(crate) struct AsyncFlag {
+    locked: AtomicBool,
+    waiting: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+pub(crate) struct AsyncFlagGuard<'a>(&'a AsyncFlag);
+
+impl AsyncFlag {
+    pub(crate) fn new() -> Self {
+        AsyncFlag {
+            locked: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) async fn lock(&self) -> AsyncFlagGuard<'_> {
+        loop {
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return AsyncFlagGuard(self);
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.locked.load(Ordering::Acquire) {
+                continue;
+            }
+            self.waiting.store(true, Ordering::Release);
+            if !self.locked.load(Ordering::Acquire) {
+                continue;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for AsyncFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.locked.store(false, Ordering::Release);
+        if self.0.waiting.swap(false, Ordering::AcqRel) {
+            self.0.notify.notify_waiters();
+        }
+    }
+}
+
+/// Small-route storage avoiding a heap allocation for typical
+/// `Service/method` names on the server hot path.
+#[derive(Clone)]
+pub(crate) enum RouteString {
+    Inline { len: u8, buf: [u8; 64] },
+    Heap(Box<str>),
+}
+
+impl RouteString {
+    pub(crate) fn from_str(s: &str) -> Self {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            RouteString::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            RouteString::Heap(s.into())
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            RouteString::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..*len as usize]).unwrap_or("")
+            }
+            RouteString::Heap(s) => s,
+        }
+    }
+}
+
 /// TCP implementation details for a server call.
 pub(crate) struct TcpServerBackend {
     pub request: Arc<MuxStream>,
     pub response: Arc<MuxStream>,
     pub same_stream: bool,
     pub limits: FrameLimits,
-    pub recv_lock: AsyncMutex<()>,
-    pub send_lock: AsyncMutex<()>,
+    pub recv_lock: AsyncFlag,
+    pub send_lock: AsyncFlag,
     pub status_done: AtomicBool,
 }
 
@@ -37,7 +121,7 @@ pub(crate) enum CallBackend {
 
 pub(crate) struct CallShared {
     pub mode: CallMode,
-    pub route: String,
+    pub route: RouteString,
     pub call_id: u64,
     pub transport: TransportKind,
     pub deadline: Option<tokio::time::Instant>,
@@ -52,8 +136,59 @@ pub(crate) struct CallShared {
     pub started: Instant,
     pub span: tracing::Span,
     pub event_level: EventLevel,
-    pub terminal: std::sync::Mutex<Option<(StatusCode, u32, Option<String>)>>,
-    pub unary_response_buf: std::sync::Mutex<Vec<Bytes>>,
+    pub terminal: std::sync::OnceLock<(StatusCode, u32, Option<String>)>,
+    pub unary_response_buf: std::sync::OnceLock<Bytes>,
+}
+
+fn encode_status_payload_fallback(status: &mut Status, max_detail: usize) -> Vec<u8> {
+    match status.encode(max_detail) {
+        Ok(v) => v,
+        Err(_) => {
+            *status = Status::new(StatusCode::ResourceExhausted)
+                .with_message("status payload exceeds configured limit");
+            match status.encode(max_detail) {
+                Ok(v) => v,
+                Err(_) => {
+                    *status =
+                        Status::new(StatusCode::Internal).with_message("status encoding failed");
+                    status.encode(max_detail).unwrap_or_else(|_| {
+                        let mut raw = Vec::with_capacity(10);
+                        raw.extend_from_slice(&(StatusCode::Internal.as_u32()).to_le_bytes());
+                        raw.extend_from_slice(&0u16.to_le_bytes());
+                        raw.extend_from_slice(&0u32.to_le_bytes());
+                        raw
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn encode_status_frame_fallback(status: &mut Status, max_detail: usize) -> Vec<u8> {
+    match status.encode_frame(max_detail) {
+        Ok(v) => v,
+        Err(_) => {
+            *status = Status::new(StatusCode::ResourceExhausted)
+                .with_message("status payload exceeds configured limit");
+            match status.encode_frame(max_detail) {
+                Ok(v) => v,
+                Err(_) => {
+                    *status =
+                        Status::new(StatusCode::Internal).with_message("status encoding failed");
+                    status.encode_frame(max_detail).unwrap_or_else(|_| {
+                        let mut raw = Vec::with_capacity(16);
+                        raw.push(crate::proto::FrameType::Status.as_u8());
+                        raw.push(0);
+                        raw.extend_from_slice(&10u32.to_le_bytes());
+                        raw.extend_from_slice(&(StatusCode::Internal.as_u32()).to_le_bytes());
+                        raw.extend_from_slice(&0u16.to_le_bytes());
+                        raw.extend_from_slice(&0u32.to_le_bytes());
+                        raw
+                    })
+                }
+            }
+        }
+    }
 }
 
 /// Handle passed to service dispatch functions (public API for manual
@@ -66,7 +201,7 @@ pub struct ServerCall {
 impl std::fmt::Debug for ServerCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerCall")
-            .field("route", &self.inner.route)
+            .field("route", &self.inner.route.as_str())
             .field("mode", &self.inner.mode)
             .field("call_id", &self.inner.call_id)
             .field("transport", &self.inner.transport)
@@ -78,7 +213,7 @@ impl ServerCall {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_tcp(
         mode: CallMode,
-        route: String,
+        route: RouteString,
         call_id: u64,
         transport: TransportKind,
         deadline: Option<tokio::time::Instant>,
@@ -107,8 +242,8 @@ impl ServerCall {
                 response,
                 same_stream,
                 limits,
-                recv_lock: AsyncMutex::new(()),
-                send_lock: AsyncMutex::new(()),
+                recv_lock: AsyncFlag::new(),
+                send_lock: AsyncFlag::new(),
                 status_done: AtomicBool::new(false),
             }),
             status_done: AtomicBool::new(false),
@@ -118,8 +253,8 @@ impl ServerCall {
             started: Instant::now(),
             span,
             event_level,
-            terminal: std::sync::Mutex::new(None),
-            unary_response_buf: std::sync::Mutex::new(Vec::new()),
+            terminal: std::sync::OnceLock::new(),
+            unary_response_buf: std::sync::OnceLock::new(),
         });
         ServerCall { inner }
     }
@@ -128,7 +263,7 @@ impl ServerCall {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_ipc(
         mode: CallMode,
-        route: String,
+        route: RouteString,
         call_id: u64,
         deadline: Option<tokio::time::Instant>,
         cancel_token: CancelToken,
@@ -155,8 +290,8 @@ impl ServerCall {
             started: Instant::now(),
             span,
             event_level,
-            terminal: std::sync::Mutex::new(None),
-            unary_response_buf: std::sync::Mutex::new(Vec::new()),
+            terminal: std::sync::OnceLock::new(),
+            unary_response_buf: std::sync::OnceLock::new(),
         });
         ServerCall { inner }
     }
@@ -166,7 +301,7 @@ impl ServerCall {
     }
 
     pub fn route(&self) -> &str {
-        &self.inner.route
+        self.inner.route.as_str()
     }
 
     pub fn call_id(&self) -> u64 {
@@ -309,32 +444,17 @@ impl ServerCall {
             CallBackend::Tcp(b) => {
                 let len = payload.len();
                 if self.inner.mode == CallMode::Unary {
-                    let flush = {
-                        let mut guard = match self.inner.unary_response_buf.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        guard.push(payload);
-                        let total: usize = guard.iter().map(|p| p.len()).sum();
-                        if guard.len() < 8 && total < 64 * 1024 {
-                            None
-                        } else {
-                            Some(std::mem::take(&mut *guard))
-                        }
-                    };
-                    if let Some(pending) = flush {
+                    if let Err(payload) = self.inner.unary_response_buf.set(payload) {
+                        // Unary responses are contractually single-message; if a
+                        // handler sends more than one, flush this one directly.
                         let _guard = b.send_lock.lock().await;
-                        let mut frames = Vec::with_capacity(pending.len());
-                        for p in pending {
-                            let bytes = Frame::message(p).encode().map_err(|e| {
-                                RpcError::local_message(
-                                    StatusCode::Internal,
-                                    format!("encode error: {e}"),
-                                )
-                            })?;
-                            frames.push(Bytes::from(bytes));
-                        }
-                        b.response.send_frames_and_finish(frames, false).await?;
+                        let bytes = Frame::message(payload).encode().map_err(|e| {
+                            RpcError::local_message(
+                                StatusCode::Internal,
+                                format!("encode error: {e}"),
+                            )
+                        })?;
+                        b.response.send_bytes(Bytes::from(bytes)).await?;
                     }
                     trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                     return Ok(());
@@ -353,6 +473,62 @@ impl ServerCall {
         }
     }
 
+    /// Encode and send a batch of messages. TCP builds all stream frames in
+    /// one contiguous buffer and writes them as one batch; IPC sends each
+    /// message through the per-call sample channel with credit flow control.
+    pub(crate) async fn send_messages_batch<M: Encode>(
+        &self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        self.check_deadline()?;
+        if self.inner.cancel_token.is_cancelled() {
+            return Err(RpcError::cancelled());
+        }
+        if self.inner.mode == CallMode::Unary {
+            for msg in msgs {
+                self.send_message(&msg).await?;
+            }
+            return Ok(());
+        }
+        match &self.inner.backend {
+            CallBackend::Tcp(b) => {
+                let (out, count) =
+                    crate::message::encode_stream_frames_batch(msgs, self.inner.max_message_size)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                let bytes = Bytes::from(out);
+                let len = bytes.len();
+                let _guard = b.send_lock.lock().await;
+                b.response.send_bytes_batched(bytes, false).await?;
+                self.inner
+                    .messages_sent
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                for _ in 0..count {
+                    trace::emit_response_decoded(
+                        &self.inner.span,
+                        self.inner.event_level,
+                        len / count,
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(feature = "ipc")]
+            CallBackend::Ipc(b) => {
+                let mut count = 0u64;
+                for msg in msgs {
+                    let payload =
+                        crate::message::encode_message(&msg, self.inner.max_message_size)?;
+                    b.send_stream_frame(&self.inner, Bytes::from(payload))
+                        .await?;
+                    count += 1;
+                }
+                self.inner.messages_sent.fetch_add(count, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
     /// Finish with STATUS Ok and `STREAM_FIN`.
     pub async fn finish_ok(&self) -> Result<(), RpcError> {
         self.finish_status(Status::ok()).await
@@ -365,6 +541,10 @@ impl ServerCall {
     }
 
     /// Finish the call with an explicit status payload.
+    #[cfg_attr(
+        not(feature = "ipc"),
+        allow(unused_variables, unused_assignments, unused_mut)
+    )]
     pub async fn finish_status(&self, mut status: Status) -> Result<(), RpcError> {
         if self.inner.status_done.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -380,74 +560,64 @@ impl ServerCall {
         if status.code == StatusCode::Ok && status.detail.is_some() {
             status.detail = None;
         }
-        let mut encoded = match status.encode(self.inner.max_status_detail_size) {
-            Ok(v) => v,
-            Err(_) => {
-                status = Status::new(StatusCode::ResourceExhausted)
-                    .with_message("status payload exceeds configured limit");
-                match status.encode(self.inner.max_status_detail_size) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        status = Status::new(StatusCode::Internal)
-                            .with_message("status encoding failed");
-                        status
-                            .encode(self.inner.max_status_detail_size)
-                            .unwrap_or_else(|_| {
-                                let mut raw = Vec::with_capacity(10);
-                                raw.extend_from_slice(
-                                    &(StatusCode::Internal.as_u32()).to_le_bytes(),
-                                );
-                                raw.extend_from_slice(&0u16.to_le_bytes());
-                                raw.extend_from_slice(&0u32.to_le_bytes());
-                                raw
-                            })
-                    }
+        let is_tcp = matches!(&self.inner.backend, CallBackend::Tcp(_));
+        let mut status_stack = [0u8; 640];
+        let mut status_stack_len = 0usize;
+        let mut encoded_payload_vec: Vec<u8> = Vec::new();
+        let encoded_frame = if is_tcp {
+            encode_status_frame_fallback(&mut status, self.inner.max_status_detail_size)
+        } else {
+            match status.encode_into_slice(self.inner.max_status_detail_size, &mut status_stack) {
+                Ok(n) => {
+                    status_stack_len = n;
+                    Vec::new()
+                }
+                Err(_) => {
+                    encoded_payload_vec = encode_status_payload_fallback(
+                        &mut status,
+                        self.inner.max_status_detail_size,
+                    );
+                    Vec::new()
                 }
             }
         };
-        {
-            let mut guard = match self.inner.terminal.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *guard = Some((
-                status.code,
-                status.raw_code,
-                if status.message.is_empty() {
-                    None
-                } else {
-                    Some(status.message.clone())
-                },
-            ));
-        }
+        let _ = self.inner.terminal.set((
+            status.code,
+            status.raw_code,
+            if status.message.is_empty() {
+                None
+            } else {
+                Some(status.message.clone())
+            },
+        ));
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let _guard = b.send_lock.lock().await;
-                let mut frames = Vec::new();
-                if self.inner.mode == CallMode::Unary {
-                    let pending = {
-                        let mut guard = match self.inner.unary_response_buf.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        std::mem::take(&mut *guard)
-                    };
-                    for p in pending {
-                        let bytes = Frame::message(p).encode().map_err(|e| {
-                            RpcError::local_message(
-                                StatusCode::Internal,
-                                format!("encode error: {e}"),
-                            )
-                        })?;
-                        frames.push(Bytes::from(bytes));
+                let status_bytes = Bytes::from(encoded_frame);
+                let res = if self.inner.mode == CallMode::Unary {
+                    if let Some(p) = self.inner.unary_response_buf.get() {
+                        let mut out = Vec::with_capacity(
+                            crate::proto::STREAM_FRAME_HEADER_LEN + p.len() + status_bytes.len(),
+                        );
+                        out.extend_from_slice(
+                            &crate::proto::FrameHeader {
+                                ty: crate::proto::FrameType::Message.as_u8(),
+                                flags: 0,
+                                len: p.len() as u32,
+                            }
+                            .encode(),
+                        );
+                        out.extend_from_slice(p);
+                        out.extend_from_slice(&status_bytes);
+                        b.response.send_bytes_batched(Bytes::from(out), true).await
+                    } else {
+                        b.response.send_bytes_batched(status_bytes, true).await
                     }
-                }
-                let frame = Frame::status(Bytes::from(std::mem::take(&mut encoded)));
-                let bytes = frame.encode().map_err(|e| {
-                    RpcError::local_message(StatusCode::Internal, format!("encode error: {e}"))
-                })?;
-                frames.push(Bytes::from(bytes));
-                let res = b.response.send_frames_and_finish(frames, true).await;
+                } else {
+                    b.response
+                        .send_two_frames_and_finish(None, Some(status_bytes), true)
+                        .await
+                };
                 if res.is_ok() {
                     self.inner.terminal_sent.store(true, Ordering::Release);
                 }
@@ -456,7 +626,12 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => {
-                let res = b.finish_status(&self.inner, encoded).await;
+                let payload: &[u8] = if !encoded_payload_vec.is_empty() {
+                    &encoded_payload_vec
+                } else {
+                    &status_stack[..status_stack_len]
+                };
+                let res = b.finish_status(&self.inner, payload).await;
                 if res.is_ok() {
                     self.inner.terminal_sent.store(true, Ordering::Release);
                 }
@@ -474,11 +649,7 @@ impl ServerCall {
     }
 
     pub(crate) fn terminal_status_info(&self) -> (StatusCode, u32, Option<String>) {
-        let guard = match self.inner.terminal.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match guard.as_ref() {
+        match self.inner.terminal.get() {
             Some((c, r, m)) => (*c, *r, m.clone()),
             None => (StatusCode::Ok, 0, None),
         }

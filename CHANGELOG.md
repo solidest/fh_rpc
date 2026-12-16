@@ -10,6 +10,15 @@
 
 ## [未发布]
 
+### 性能与内存优化二轮（PRD v1.7、DESIGN v1.6，2026-12-17）
+
+- **流式批量 API 与 TCP 批量帧编码**：新增 `ResponseSink::send_batch`、`ClientStreamCall::send_batch`、`BidiCall::send_batch`、`RequestSink::send_batch`；TCP 将批量消息直接编码为连续流内帧并切成少量 `MuxFrame` 分片写入（`MuxStream::send_bytes_batched`），线上仍逐消息成帧。TCP 小消息服务端流由 ~186 MiB/s 提升至批量 ~406 MiB/s，客户端流 ~194 → ~361 MiB/s；IPC 批量/逐消息流式 0.94–4.8 GiB/s。
+- **TCP 热路径与分配削减**：一元请求将 PREAMBLE/MESSAGE 合并为单缓冲区并与 `STREAM_OPEN` 一次写入；读端改为 64 KiB `BytesMut` 直接解析并零拷贝切帧（消除每帧 `Vec<u8>` 分配与头部切片分配）；`FrameAssembler`/接收缓冲采用内联首个 chunk；响应 STATUS 单次分配编码；服务端分发 future 在每调用流任务内以 `catch_unwind` 执行（保留 panic 隔离、去掉二次 spawn），连接读任务以回调直接派发新流；取消处理器内联 `CallState`/`OnceLock`、`CallShared` 终态 `OnceLock`、TCP 服务端锁改为无竞争零分配原子 `AsyncFlag`、路由使用内联 `RouteString`；TCP 顺序一元 ~32 µs，32 并发 ~108k 次/秒，稳态每调用总堆分配由 ~71.5 降至 ~13.2 次。
+- **IPC 热路径与分配削减**：`CreditLimiter` 原子信用替代每调用 `Semaphore` 并按半窗口批量 `CREDIT`（小队列逐样本），IPC 流式/控循环持续排空控制通道防积压；所有 IPC 流内帧保持共享内存样本零拷贝，信封/帧头直接写入 loaned 样本，借用 `PreambleRef`、内联 `RouteString` 与内联 `IpcControlState`；修复 IPC 大样本发送的逐字节拷贝（改用 `write_from_slice`/连续缓冲）。IPC 顺序一元 ~11 µs（~91k 次/秒），32 并发 ~172k 次/秒；每调用总堆分配由 ~85.3 降至 ~19.1 次。
+- **IPC 空闲内存约束**：定位 iceoryx2 订阅连接表按 `max_publishers` 与 `max(expired_connection_buffer, subscriber_max_borrowed_samples)` 分配；节点配置 `subscriber_expired_connection_buffer=4`，inbox 服务 `subscriber_max_borrowed_samples=4`，新增 `IpcConfig.max_inbox_publishers`（默认 48，范围 1..=256）；IPC 空闲服务端+客户端堆内存由 ~1.48 MB 降至 ~231.6 KB（<256 KB）。新增 IPC 优雅关闭发布者宽限（200 ms）与持续控制排空修复。
+- **基准/分配探针与门禁**：`examples/alloc_probe.rs` 增加按尺寸分桶统计，明确框架调用状态口径（≤2 次）与总堆分配口径（阶段目标 TCP ≤15 / IPC ≤20）；新增 `scripts/bench_gate.py` 校验内存/分配预算与 15% 基准退化容差；基准新增并发吞吐、批量流式与大消息流式用例。
+- **测试与 CI**：新增 IPC `DocBuf` 持有样本不强制复用、IPC 优雅关闭排空、IPC 请求信用背压、keepalive 超时断连、批量流式往返、`max_inbox_publishers` 配置边界测试；CI 扩展为 Ubuntu+macOS 双平台矩阵、夜间/手动 300s fuzz、缓存语料与基准基线门禁。
+
 ### 性能与实现优化（PRD v1.6、DESIGN v1.5，2026-12-17）
 
 - **IPC 通道 slot 池化**：将物理 iceoryx2 服务从“每调用创建/销毁”改为按 `(client_instance_id, slot_id)` 持久化的有界通道 slot 池；逻辑 `channel_id` 仍按调用唯一，`Discovery` 扩展为 28 字节（`FHDS` magic + client/call/slot id）。同一 slot 上每次调用独立初始化信用与控制状态；客户端借用计数阻止仍被 `DocBuf` 持有的共享内存样本所在 slot 被复用，并在检出时校验发布者存活；空闲 slot 超时回收并可在下一调用重建。修复池化切换窗口内的控制消息丢失（服务端有界 pending 暂存）、控制/数据跨通道 `FIN` 与数据帧到达竞态（接收端重查一次）、样本零接收者重试不静默丢弃，以及 `c2s` 未建订阅者时拒绝通道控制最佳努力处理。IPC 一元延迟由 ~9.3 ms 降至 ~20 µs，流式吞吐提升至 GiB/s 量级。

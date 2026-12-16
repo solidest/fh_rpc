@@ -74,6 +74,9 @@ pub struct IpcConfig {
     pub enabled: bool,
     pub namespace: String,
     pub max_concurrent_channels: usize,
+    /// Maximum concurrent client inbox publishers (bounded discovery
+    /// connection table; default 48 keeps idle heap under 256 KiB).
+    pub max_inbox_publishers: usize,
     pub channel_queue_capacity: usize,
     pub channel_idle_timeout: Duration,
     pub sample_payload_limit: usize,
@@ -86,6 +89,7 @@ impl Default for IpcConfig {
             enabled: true,
             namespace: "fh_rpc".into(),
             max_concurrent_channels: 256,
+            max_inbox_publishers: 48,
             channel_queue_capacity: 64,
             channel_idle_timeout: Duration::from_secs(30),
             sample_payload_limit: DEFAULT_MAX_MESSAGE_SIZE,
@@ -389,6 +393,12 @@ fn check_limits(
         return Err(ConfigError::new(format!(
             "ipc.max_concurrent_channels {} out of range 1..=65535",
             ipc.max_concurrent_channels
+        )));
+    }
+    if ipc.max_inbox_publishers == 0 || ipc.max_inbox_publishers > 256 {
+        return Err(ConfigError(format!(
+            "ipc.max_inbox_publishers {} out of range 1..=256",
+            ipc.max_inbox_publishers
         )));
     }
     if ipc.channel_queue_capacity == 0 || ipc.channel_queue_capacity > 4096 {

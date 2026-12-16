@@ -70,13 +70,49 @@ pub(crate) fn remaining_ms(deadline: Option<tokio::time::Instant>) -> u64 {
     ceil.min((u64::MAX - 1) as u128) as u64
 }
 
-/// Synchronous cancellation action attached to a call.
-pub(crate) trait CancelAction: Send + Sync {
-    fn cancel(&self, code: u32);
-    fn mark_done(&self);
+/// Synchronous cancellation handler attached to a call. Stored inline in
+/// `CallState` to avoid a separate heap allocation per call.
+pub(crate) enum CancelAction {
+    Tcp(TcpCancelAction),
+    #[cfg(feature = "ipc")]
+    Ipc {
+        resources: Arc<crate::transport::ipc::client::IpcClientResources>,
+        done: AtomicBool,
+    },
 }
 
-struct TcpCancelAction {
+impl CancelAction {
+    #[cfg(feature = "ipc")]
+    pub(crate) fn ipc(resources: Arc<crate::transport::ipc::client::IpcClientResources>) -> Self {
+        CancelAction::Ipc {
+            resources,
+            done: AtomicBool::new(false),
+        }
+    }
+
+    fn cancel(&self, code: u32) {
+        match self {
+            CancelAction::Tcp(action) => action.cancel(code),
+            #[cfg(feature = "ipc")]
+            CancelAction::Ipc { resources, done } => {
+                if done.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                resources.send_control_sync(crate::transport::ipc::ControlMessage::cancel(code));
+            }
+        }
+    }
+
+    fn mark_done(&self) {
+        match self {
+            CancelAction::Tcp(action) => action.mark_done(),
+            #[cfg(feature = "ipc")]
+            CancelAction::Ipc { done, .. } => done.store(true, Ordering::Release),
+        }
+    }
+}
+
+pub(crate) struct TcpCancelAction {
     request: Mutex<Option<Arc<MuxStream>>>,
     response: Mutex<Option<Arc<MuxStream>>>,
     same_stream: bool,
@@ -114,9 +150,7 @@ impl TcpCancelAction {
     fn clear_request(&self) -> Option<Arc<MuxStream>> {
         lock(&self.request).take()
     }
-}
 
-impl CancelAction for TcpCancelAction {
     fn cancel(&self, code: u32) {
         if self.done.swap(true, Ordering::AcqRel) {
             return;
@@ -155,7 +189,7 @@ pub(crate) struct CallState {
     pub(crate) messages_sent: AtomicU64,
     pub(crate) messages_received: AtomicU64,
     finished: AtomicBool,
-    cancel: Mutex<Option<Arc<dyn CancelAction>>>,
+    cancel: std::sync::OnceLock<CancelAction>,
     cancel_code: AtomicU32,
     max_message_size: AtomicUsize,
 }
@@ -176,7 +210,7 @@ impl CallState {
             messages_sent: AtomicU64::new(0),
             messages_received: AtomicU64::new(0),
             finished: AtomicBool::new(false),
-            cancel: Mutex::new(None),
+            cancel: std::sync::OnceLock::new(),
             cancel_code: AtomicU32::new(reset_code::CANCELLED),
             max_message_size: AtomicUsize::new(64 * 1024 * 1024),
         }
@@ -190,22 +224,33 @@ impl CallState {
         self.max_message_size.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_cancel(&self, action: Arc<dyn CancelAction>) {
-        *lock(&self.cancel) = Some(action);
+    pub(crate) fn set_cancel(&self, action: CancelAction) {
+        let _ = self.cancel.set(action);
     }
 
     pub(crate) fn cancel_now(&self, code: u32) {
         self.cancel_code.store(code, Ordering::Release);
-        let action = lock(&self.cancel).clone();
-        if let Some(a) = action {
+        if let Some(a) = self.cancel.get() {
             a.cancel(code);
         }
     }
 
     fn mark_done(&self) {
-        let action = lock(&self.cancel).clone();
-        if let Some(a) = action {
+        if let Some(a) = self.cancel.get() {
             a.mark_done();
+        }
+    }
+
+    fn set_cancel_response(&self, stream: Arc<MuxStream>) {
+        if let Some(CancelAction::Tcp(action)) = self.cancel.get() {
+            action.set_response(stream);
+        }
+    }
+
+    fn clear_cancel_request(&self) -> Option<Arc<MuxStream>> {
+        match self.cancel.get() {
+            Some(CancelAction::Tcp(action)) => action.clear_request(),
+            _ => None,
         }
     }
 
@@ -317,6 +362,7 @@ where
 {
     tokio::pin!(fut);
     tokio::select! {
+        biased;
         res = &mut fut => res,
         err = state.wait_interrupt() => Err(err),
     }
@@ -380,12 +426,14 @@ pub(crate) fn preamble_frame(
     route: &str,
     trace_ctx: Option<TraceContext>,
 ) -> Result<Bytes, RpcError> {
-    let pre = Preamble::request(mode, call_id, remaining_ms(deadline), route, trace_ctx);
-    let flags = pre.flags;
-    let payload = pre.encode().map_err(proto_rpc)?;
-    let bytes = Frame::preamble(flags, payload)
-        .encode()
-        .map_err(proto_rpc)?;
+    let bytes = crate::proto::preamble::encode_request_frame(
+        mode,
+        call_id,
+        remaining_ms(deadline),
+        route,
+        trace_ctx.as_ref(),
+    )
+    .map_err(proto_rpc)?;
     Ok(Bytes::from(bytes))
 }
 
@@ -615,11 +663,18 @@ impl TcpResponseReader {
             return Ok(None);
         }
         self.state.check_interrupt()?;
-        let read = self.stream.read_frame(&self.limits);
-        tokio::pin!(read);
-        let frame_res = tokio::select! {
-            res = &mut read => res,
-            err = self.state.wait_interrupt() => Err(err),
+        let frame_res = match self.stream.try_read_frame(&self.limits) {
+            Ok(Some(frame)) => Ok(frame),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let read = self.stream.read_frame(&self.limits);
+                tokio::pin!(read);
+                tokio::select! {
+                    biased;
+                    res = &mut read => res,
+                    err = self.state.wait_interrupt() => Err(err),
+                }
+            }
         };
         let frame = match frame_res {
             Ok(Some(f)) => f,
@@ -716,12 +771,38 @@ impl TcpRequestWriter {
         let send = self.stream.send_bytes(frame);
         tokio::pin!(send);
         let res = tokio::select! {
+            biased;
             r = &mut send => r,
             err = self.state.wait_interrupt() => Err(err),
         };
         match res {
             Ok(()) => {
                 self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
+                trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
+                Ok(())
+            }
+            Err(e) => {
+                self.state.finish_err(&e);
+                Err(e)
+            }
+        }
+    }
+
+    async fn send_encoded_batch(&mut self, bytes: Bytes, count: u64) -> Result<(), RpcError> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.state.check_interrupt()?;
+        let send = self.stream.send_bytes_batched(bytes, false);
+        tokio::pin!(send);
+        let res = tokio::select! {
+            biased;
+            r = &mut send => r,
+            err = self.state.wait_interrupt() => Err(err),
+        };
+        match res {
+            Ok(()) => {
+                self.state.messages_sent.fetch_add(count, Ordering::Relaxed);
                 trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
                 Ok(())
             }
@@ -740,6 +821,7 @@ impl TcpRequestWriter {
         let fin = self.stream.finish();
         tokio::pin!(fin);
         let res = tokio::select! {
+            biased;
             r = &mut fin => r,
             err = self.state.wait_interrupt() => Err(err),
         };
@@ -856,6 +938,32 @@ impl RawClientStreamCall {
         }
     }
 
+    pub(crate) async fn send_messages_batch<M: crate::message::Encode>(
+        &mut self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        let max = self.max_message_size();
+        match &mut self.backend {
+            ClientStreamBackend::Tcp(c) => {
+                let (out, count) = crate::message::encode_stream_frames_batch(msgs, max)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                c.writer
+                    .send_encoded_batch(Bytes::from(out), count as u64)
+                    .await
+            }
+            #[cfg(feature = "ipc")]
+            ClientStreamBackend::Ipc(c) => {
+                for msg in msgs {
+                    let payload = crate::message::encode_message(&msg, max)?;
+                    c.send_message(Bytes::from(payload)).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn finish(mut self) -> Result<Message, RpcError> {
         self.done = true;
         match &mut self.backend {
@@ -957,6 +1065,32 @@ impl RawBidiCall {
         }
     }
 
+    pub(crate) async fn send_messages_batch<M: crate::message::Encode>(
+        &mut self,
+        msgs: impl IntoIterator<Item = M>,
+    ) -> Result<(), RpcError> {
+        let max = self.max_message_size();
+        match &mut self.backend {
+            BidiBackend::Tcp(c) => {
+                let (out, count) = crate::message::encode_stream_frames_batch(msgs, max)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                c.writer
+                    .send_encoded_batch(Bytes::from(out), count as u64)
+                    .await
+            }
+            #[cfg(feature = "ipc")]
+            BidiBackend::Ipc(c) => {
+                for msg in msgs {
+                    let payload = crate::message::encode_message(&msg, max)?;
+                    c.send_message(Bytes::from(payload)).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn finish_send(&mut self) -> Result<(), RpcError> {
         match &mut self.backend {
             BidiBackend::Tcp(c) => c.writer.finish_send().await,
@@ -1039,41 +1173,97 @@ pub(crate) async fn unary_tcp(
             return Err(e);
         }
     };
-    let stream = match interruptible(&state, conn.open_stream(StreamKind::Bidi)).await {
-        Ok(s) => s,
+    let limits = FrameLimits::new(
+        inner.config.max_message_size,
+        inner.config.max_status_detail_size,
+    );
+    let frames: [Bytes; 1] = match (|| -> Result<[Bytes; 1], RpcError> {
+        let mut out = Vec::with_capacity(256 + req.len());
+        crate::proto::preamble::encode_request_frame_into(
+            &mut out,
+            CallMode::Unary,
+            call_id,
+            remaining_ms(opt.deadline),
+            route,
+            trace_ctx.as_ref(),
+        )
+        .map_err(proto_rpc)?;
+        let len = u32::try_from(req.len())
+            .map_err(|_| RpcError::local_message(StatusCode::Internal, "encode error: overflow"))?;
+        let header = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len,
+        };
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(&req);
+        Ok([Bytes::from(out)])
+    })() {
+        Ok(f) => f,
         Err(e) => {
             state.finish_err(&e);
             return Err(e);
         }
     };
-    let action = Arc::new(TcpCancelAction::new(
-        Some(Arc::clone(&stream)),
-        None,
-        true,
-        None,
-    ));
-    state.set_cancel(action);
-
-    let limits = FrameLimits::new(
-        inner.config.max_message_size,
-        inner.config.max_status_detail_size,
-    );
-    let send_res = {
-        let frames: Result<Vec<Bytes>, RpcError> = (|| {
-            let pre = preamble_frame(CallMode::Unary, call_id, opt.deadline, route, trace_ctx)?;
-            let msg = message_frame(Bytes::from(req))?;
-            Ok(vec![pre, msg])
-        })();
-        match frames {
-            Ok(frames) => interruptible(&state, stream.send_frames_and_finish(frames, true)).await,
-            Err(e) => Err(e),
+    let opened = interruptible(
+        &state,
+        conn.open_stream_batch_split(StreamKind::Bidi, frames, true),
+    )
+    .await;
+    let stream = match opened {
+        Ok(crate::mux::conn::OpenBatch::Pending(stream, rx)) => {
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                true,
+                None,
+            )));
+            let ack_res = interruptible(&state, async move {
+                match rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            })
+            .await;
+            if let Err(e) = ack_res {
+                state.finish_err(&e);
+                let _ = stream.release().await;
+                return Err(e);
+            }
+            stream
+        }
+        Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
+            let stream = match interruptible(&state, conn.open_stream(StreamKind::Bidi)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    state.finish_err(&e);
+                    return Err(e);
+                }
+            };
+            state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
+                Some(Arc::clone(&stream)),
+                None,
+                true,
+                None,
+            )));
+            if let Err(e) = interruptible(
+                &state,
+                stream.send_frames_and_finish(frames.into_iter().collect(), true),
+            )
+            .await
+            {
+                state.finish_err(&e);
+                let _ = stream.release().await;
+                return Err(e);
+            }
+            stream
+        }
+        Err(e) => {
+            state.finish_err(&e);
+            return Err(e);
         }
     };
-    if let Err(e) = send_res {
-        state.finish_err(&e);
-        let _ = stream.release().await;
-        return Err(e);
-    }
     state.messages_sent.fetch_add(1, Ordering::Relaxed);
 
     let mut reader = TcpResponseReader::new(
@@ -1159,13 +1349,12 @@ pub(crate) async fn start_server_stream_tcp(
         let mut map = lock(&entry.pending_streams);
         map.insert(call_id, tx);
     }
-    let action = Arc::new(TcpCancelAction::new(
+    state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
         Some(Arc::clone(&stream)),
         None,
         false,
         Some((Arc::clone(&entry.pending_streams), call_id)),
-    ));
-    state.set_cancel(Arc::clone(&action) as Arc<dyn CancelAction>);
+    )));
 
     let send_res = {
         let pre = preamble_frame(
@@ -1190,7 +1379,7 @@ pub(crate) async fn start_server_stream_tcp(
         let _ = stream.release().await;
         return Err(e);
     }
-    if let Some(req_stream) = action.clear_request() {
+    if let Some(req_stream) = state.clear_cancel_request() {
         req_stream.release().await;
     }
     let response = match interruptible(&state, async move {
@@ -1208,7 +1397,7 @@ pub(crate) async fn start_server_stream_tcp(
             return Err(e);
         }
     };
-    action.set_response(Arc::clone(&response));
+    state.set_cancel_response(Arc::clone(&response));
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,
@@ -1249,13 +1438,12 @@ async fn start_streaming_tcp(
         let mut map = lock(&entry.pending_streams);
         map.insert(call_id, tx);
     }
-    let action = Arc::new(TcpCancelAction::new(
+    state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
         Some(Arc::clone(&stream)),
         None,
         false,
         Some((Arc::clone(&entry.pending_streams), call_id)),
-    ));
-    state.set_cancel(Arc::clone(&action) as Arc<dyn CancelAction>);
+    )));
     let pre = preamble_frame(mode, call_id, opt.deadline, route, trace_ctx);
     let send_fut = async {
         let pre = pre?;
@@ -1280,7 +1468,7 @@ async fn start_streaming_tcp(
             return Err(e);
         }
     };
-    action.set_response(Arc::clone(&response));
+    state.set_cancel_response(Arc::clone(&response));
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,

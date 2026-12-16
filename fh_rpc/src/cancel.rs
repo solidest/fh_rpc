@@ -1,19 +1,24 @@
 //! Cancellation primitives (DESIGN 9.2).
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 struct Shared {
-    tx: watch::Sender<bool>,
+    cancelled: AtomicBool,
+}
+
+fn cancel_notify() -> &'static Notify {
+    static NOTIFY: OnceLock<Notify> = OnceLock::new();
+    NOTIFY.get_or_init(Notify::new)
 }
 
 /// Token passed to a call; resolves when cancelled.
 #[derive(Clone)]
 pub struct CancelToken {
     inner: Arc<Shared>,
-    rx: watch::Receiver<bool>,
 }
 
 /// Handle used to trigger cancellation.
@@ -25,13 +30,14 @@ pub struct CancelHandle {
 impl CancelToken {
     /// Create a linked `(CancelHandle, CancelToken)` pair.
     pub fn new() -> (CancelHandle, CancelToken) {
-        let (tx, rx) = watch::channel(false);
-        let shared = Arc::new(Shared { tx });
+        let shared = Arc::new(Shared {
+            cancelled: AtomicBool::new(false),
+        });
         (
             CancelHandle {
                 inner: shared.clone(),
             },
-            CancelToken { inner: shared, rx },
+            CancelToken { inner: shared },
         )
     }
 
@@ -48,20 +54,25 @@ impl CancelToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
+        self.inner.cancelled.load(Ordering::Acquire)
     }
 
     /// Future that completes when the token is cancelled.
     pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut rx = self.rx.clone();
+        let inner = Arc::clone(&self.inner);
+        let notify = cancel_notify();
         async move {
             loop {
-                if *rx.borrow_and_update() {
+                if inner.cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                if rx.changed().await.is_err() {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.cancelled.load(Ordering::Acquire) {
                     return;
                 }
+                notified.await;
             }
         }
     }
@@ -75,7 +86,9 @@ impl CancelHandle {
 
     /// Trigger cancellation. Idempotent.
     pub fn cancel(&self) {
-        let _ = self.inner.tx.send(true);
+        if !self.inner.cancelled.swap(true, Ordering::AcqRel) {
+            cancel_notify().notify_waiters();
+        }
     }
 }
 

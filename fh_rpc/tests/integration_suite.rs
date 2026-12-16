@@ -22,6 +22,7 @@ pub trait TestService {
     async fn panic_call(&self, req: i64) -> Result<i64, RpcError>;
     async fn slow(&self, req: i64) -> Result<i64, RpcError>;
     async fn stream_n(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
+    async fn stream_n_batch(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
     async fn upload(&self, req: RequestStream<String>) -> Result<String, RpcError>;
     async fn bidi(
         &self,
@@ -121,6 +122,22 @@ impl TestService for TestSvc {
             self.c.stream_sent.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    async fn stream_n_batch(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
+        let mut parts = req.split(',');
+        let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let size: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
+        let mut msgs = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut msg = format!("{i}:");
+            while msg.len() < size {
+                msg.push('y');
+            }
+            self.c.stream_sent.fetch_add(1, Ordering::SeqCst);
+            msgs.push(msg);
+        }
+        tx.send_batch(msgs).await
     }
 
     async fn upload(&self, mut req: RequestStream<String>) -> Result<String, RpcError> {
@@ -1207,6 +1224,118 @@ async fn repeated_stream_cancellation_keeps_credits_healthy() {
         }
         env.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_streaming_api_roundtrip() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let mut stream = env.stub.stream_n_batch("24,64".to_string()).await.unwrap();
+        let mut got = Vec::new();
+        while let Some(m) = stream.message().await {
+            got.push(m.unwrap());
+        }
+        assert_eq!(got.len(), 24);
+        for (i, m) in got.iter().enumerate() {
+            assert!(m.starts_with(&format!("{i}:")));
+        }
+        let mut call = env.stub.upload().await.unwrap();
+        let batch: Vec<String> = (0..6).map(|i| format!("b{i}")).collect();
+        let expected: String = batch.concat();
+        call.send_batch(batch).await.unwrap();
+        let total = call.finish().await.unwrap();
+        assert_eq!(total, expected);
+        env.shutdown().await;
+    }
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_docbuf_samples_are_not_reused_while_held() {
+    let env = Env::start(Tr::Ipc, |_, _| {}).await;
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        env.stub.echo_with(deadline_opts(), build_doc(101)),
+    )
+    .await
+    .expect("first IPC call hung")
+    .unwrap();
+    // Holding `first` keeps a shared-memory sample borrowed; a second call
+    // must use another slot (or wait) without corrupting the first sample.
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        env.stub.echo_with(deadline_opts(), build_doc(202)),
+    )
+    .await
+    .expect("second IPC call hung while previous DocBuf held")
+    .unwrap();
+    assert_eq!(doc_value(&first.as_doc()), 101);
+    assert_eq!(doc_value(&second.as_doc()), 202);
+    drop(first);
+    let third = env
+        .stub
+        .echo_with(deadline_opts(), build_doc(303))
+        .await
+        .unwrap();
+    assert_eq!(doc_value(&third.as_doc()), 303);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_graceful_shutdown_drains_inflight_call() {
+    let mut env = Env::start(Tr::Ipc, |s, _| {
+        s.graceful_timeout = Duration::from_secs(2);
+    })
+    .await;
+    let stub = env.stub.clone();
+    let slow = tokio::spawn(async move { stub.slow(180).await });
+    assert!(
+        wait_until(
+            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            Duration::from_secs(1)
+        )
+        .await
+    );
+    let server = env.server.take().unwrap();
+    let shutdown = tokio::spawn(async move { server.shutdown().await });
+    let res = tokio::time::timeout(Duration::from_secs(2), slow)
+        .await
+        .expect("in-flight IPC call did not finish during graceful shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res, 180);
+    tokio::time::timeout(Duration::from_secs(3), shutdown)
+        .await
+        .expect("IPC shutdown hung")
+        .unwrap();
+    env.client.close().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_request_credit_backpressure_no_loss() {
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.channel_queue_capacity = 2;
+        c.ipc.channel_queue_capacity = 2;
+    })
+    .await;
+    let mut call = env.stub.upload().await.unwrap();
+    let mut expected = String::new();
+    for i in 0..30 {
+        let msg = format!("m{i}-{}", "z".repeat(32));
+        expected.push_str(&msg);
+        tokio::time::timeout(Duration::from_secs(2), call.send(msg))
+            .await
+            .expect("IPC request send blocked past credit recovery")
+            .unwrap();
+    }
+    let total = tokio::time::timeout(Duration::from_secs(2), call.finish())
+        .await
+        .expect("IPC upload finish hung")
+        .unwrap();
+    assert_eq!(total, expected);
+    env.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use std::sync::atomic::AtomicU32;
 
 use crate::cancel::{CancelHandle, CancelToken};
 use crate::config::{EventLevel, IpcConfig};
@@ -17,17 +17,18 @@ use crate::message::Message;
 use crate::proto::{
     reset_code, CallMode, Frame, FrameLimits, FrameType, Preamble, Status, PROTOCOL_VERSION,
 };
-use crate::server::call::CallShared;
+use crate::server::call::{AsyncFlag, CallShared, RouteString};
+use crate::server::exec::{run_dispatch, DispatchOutcome};
 use crate::server::{CallGuard, ServerCall, ServerShared};
 use crate::trace;
 
 use super::{
     channel_id_for, channel_names, create_node, create_or_open_service, create_publisher,
-    create_service, create_subscriber, decode_stream_frame_from_raw, encode_control_envelope,
-    encode_stream_envelope, inbox_name, open_service, parse_control_from_raw, parse_raw_sample,
-    poll_idle, send_sample_bytes, ChannelSlot, ControlKind, ControlMessage, Discovery, FrameKind,
-    IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter,
-    ReceivedFrame,
+    create_service, create_subscriber, decode_stream_frame_from_raw, encode_control_envelope_stack,
+    inbox_name, open_service, parse_control_from_raw, parse_raw_sample, poll_idle,
+    send_sample_bytes, send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind,
+    ControlMessage, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState, IpcNode,
+    IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter, ReceivedFrame,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,7 +86,8 @@ impl IpcServerRuntime {
     ) -> Result<Self, String> {
         let node = Arc::new(create_node()?);
         let inbox = inbox_name(config, port);
-        let inbox_factory = create_or_open_service(&node, &inbox, 128, 256, 1)?;
+        let inbox_factory =
+            create_or_open_service(&node, &inbox, 128, config.max_inbox_publishers, 1, 4)?;
         let inbox_sub = create_subscriber(&inbox_factory, 128)?;
         drop(inbox_factory);
 
@@ -320,25 +322,35 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
     let status =
         Status::new(StatusCode::ResourceExhausted).with_message("max_concurrent_channels exceeded");
     if let Ok(payload) = status.encode(config.sample_payload_limit.min(64 * 1024)) {
-        if let Ok(frame_bytes) = Frame::status(Bytes::from(payload)).encode() {
-            let env = encode_stream_envelope(channel_id, &frame_bytes);
-            let _ = send_sample_bytes(&resp_pub, &env).await;
-            poll_idle().await;
-            let _ = send_sample_bytes(&resp_pub, &env).await;
-        }
+        let _ = send_stream_frame_parts(
+            &resp_pub,
+            channel_id,
+            FrameType::Status.as_u8(),
+            0,
+            &payload,
+        )
+        .await;
+        poll_idle().await;
+        let _ = send_stream_frame_parts(
+            &resp_pub,
+            channel_id,
+            FrameType::Status.as_u8(),
+            0,
+            &payload,
+        )
+        .await;
     }
-    let _ = send_sample_bytes(
-        &s2c_pub,
-        &encode_control_envelope(channel_id, &ControlMessage::fin()),
-    )
-    .await;
+    let fin_env = encode_control_envelope_stack(channel_id, &ControlMessage::fin());
+    let _ = send_sample_bytes(&s2c_pub, &fin_env).await;
     spawn_resp_publisher_grace(resp_factory, Arc::clone(&resp_pub));
 }
 
 struct ServerCallControl {
     channel_id: u64,
-    ctl_state: Arc<IpcControlState>,
-    resp_credits: Arc<Semaphore>,
+    ctl_state: IpcControlState,
+    resp_credits: CreditLimiter,
+    pending_req_credit: AtomicU32,
+    req_credit_threshold: u32,
 }
 
 struct ServerSlotCore {
@@ -363,7 +375,7 @@ impl ServerSlotCore {
     }
 
     async fn send_control(&self, channel_id: u64, msg: ControlMessage) -> Result<(), RpcError> {
-        let env = encode_control_envelope(channel_id, &msg);
+        let env = encode_control_envelope_stack(channel_id, &msg);
         send_sample_bytes(&self.s2c_pub, &env)
             .await
             .map_err(|e| e.to_rpc())
@@ -482,13 +494,25 @@ async fn accept_channel(
             map: Arc::clone(&channel_cancels),
             key,
         };
+        let threshold = ((queue_capacity / 2).max(1)) as u32;
         let call = Arc::new(ServerCallControl {
             channel_id,
-            ctl_state: Arc::new(IpcControlState::new(Some(cancel_handle))),
-            resp_credits: Arc::new(Semaphore::new(queue_capacity)),
+            ctl_state: IpcControlState::new(Some(cancel_handle)),
+            resp_credits: CreditLimiter::new(queue_capacity),
+            // The PREAMBLE sample was consumed by wait_next_first_frame.
+            pending_req_credit: AtomicU32::new(1),
+            req_credit_threshold: threshold,
         });
         *lock(&core.current) = Some(Arc::clone(&call));
         core.notify.notify_waiters();
+        if threshold <= 1 {
+            let n = call.pending_req_credit.swap(0, Ordering::AcqRel);
+            if n > 0 {
+                let _ = core
+                    .send_control(channel_id, ControlMessage::credit(n))
+                    .await;
+            }
+        }
         let backend = IpcServerBackend::new(
             Arc::clone(&core),
             Arc::clone(&call),
@@ -505,9 +529,37 @@ async fn accept_channel(
             }
         }
     }
+    let shutting_down = shutdown.load(Ordering::Acquire) || shared.is_shutdown();
     core.closed.store(true, Ordering::Release);
     control_task.abort();
-    let _ = resp_factory;
+    if shutting_down {
+        // Keep slot publishers alive briefly so responses written immediately
+        // before shutdown are delivered to pooled client subscribers before
+        // iceoryx2 tears down the publisher-side samples.
+        spawn_slot_publisher_grace(Arc::clone(&core), resp_factory);
+    } else {
+        let _ = resp_factory;
+    }
+}
+
+fn spawn_slot_publisher_grace(core: Arc<ServerSlotCore>, factory: IpcServiceFactory) {
+    use iceoryx2::prelude::PortFactory as _;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            loop {
+                if factory.dynamic_config().number_of_subscribers() == 0 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                poll_idle().await;
+            }
+            drop(core);
+            drop(factory);
+        });
+    }
 }
 
 async fn wait_next_first_frame(
@@ -529,7 +581,6 @@ async fn wait_next_first_frame(
         match core.req_sub.receive() {
             Ok(Some(sample)) => {
                 waiter.activity();
-                let sample = Box::new(sample);
                 let raw = match parse_raw_sample(sample, None, max_env) {
                     Ok(raw) => raw,
                     Err(e) => {
@@ -563,9 +614,6 @@ async fn wait_next_first_frame(
                             continue;
                         }
                         *last_call_id = cid;
-                        let _ = core
-                            .send_control(channel_id, ControlMessage::credit(1))
-                            .await;
                         return Some((frame, channel_id));
                     }
                 } else if *last_call_id > 0 {
@@ -573,9 +621,6 @@ async fn wait_next_first_frame(
                     // call; the next call must start with PREAMBLE.
                     continue;
                 }
-                let _ = core
-                    .send_control(channel_id, ControlMessage::credit(1))
-                    .await;
                 return Some((frame, channel_id));
             }
             Ok(None) => {
@@ -605,33 +650,13 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
     let mut pending: HashMap<u64, Vec<ControlMessage>> = HashMap::new();
     let mut recent: VecDeque<u64> = VecDeque::new();
     let mut last_current: Option<u64> = None;
+    let mut waiter = PollWaiter::new();
     loop {
         if core.closed.load(Ordering::Acquire) {
-            break;
+            return;
         }
-        if lock(&core.current).is_none() {
-            last_current = None;
-            let notified = core.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if core.closed.load(Ordering::Acquire) {
-                break;
-            }
-            if lock(&core.current).is_none() {
-                notified.await;
-            }
-            continue;
-        }
-        let mut waiter = PollWaiter::new();
-        loop {
-            if core.closed.load(Ordering::Acquire) {
-                return;
-            }
-            let current = lock(&core.current).clone();
-            let Some(call) = current else {
-                last_current = None;
-                break;
-            };
+        let current = lock(&core.current).clone();
+        if let Some(call) = &current {
             if last_current != Some(call.channel_id) {
                 last_current = Some(call.channel_id);
                 if recent.len() >= 64 {
@@ -642,59 +667,64 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 pending.clear();
                 if let Some(msgs) = stashed {
                     for m in msgs {
-                        apply_server_control(&call, &m);
+                        apply_server_control(call, &m);
                     }
                 }
             }
-            match core.c2s_sub.receive() {
-                Ok(Some(sample)) => {
-                    waiter.activity();
-                    let sample = Box::new(sample);
-                    let raw = match parse_raw_sample(sample, None, 64) {
-                        Ok(raw) => raw,
-                        Err(e) => {
-                            tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
-                            continue;
-                        }
-                    };
-                    if raw.kind != FrameKind::Control {
+        } else {
+            last_current = None;
+        }
+        match core.c2s_sub.receive() {
+            Ok(Some(sample)) => {
+                waiter.activity();
+                let raw = match parse_raw_sample(sample, None, 64) {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
                         continue;
                     }
-                    let channel_id = raw.channel_id;
-                    let msg = match parse_control_from_raw(raw) {
-                        Ok(msg) => msg,
-                        Err(_) => {
-                            tracing::error!(target: "fh_rpc", "invalid IPC control message dropped");
+                };
+                if raw.kind != FrameKind::Control {
+                    continue;
+                }
+                let channel_id = raw.channel_id;
+                let msg = match parse_control_from_raw(raw) {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        tracing::error!(target: "fh_rpc", "invalid IPC control message dropped");
+                        continue;
+                    }
+                };
+                let fresh = lock(&core.current).clone();
+                match fresh {
+                    Some(c) if c.channel_id == channel_id => apply_server_control(&c, &msg),
+                    _ => {
+                        if recent.contains(&channel_id) {
                             continue;
                         }
-                    };
-                    let current = lock(&core.current).clone();
-                    match current {
-                        Some(c) if c.channel_id == channel_id => apply_server_control(&c, &msg),
-                        _ => {
-                            if recent.contains(&channel_id) {
-                                continue;
-                            }
-                            let entry = pending.entry(channel_id).or_default();
-                            if entry.len() < 32 {
-                                entry.push(msg);
-                            }
+                        let entry = pending.entry(channel_id).or_default();
+                        if entry.len() < 32 {
+                            entry.push(msg);
                         }
                     }
                 }
-                Ok(None) => {
-                    let pubs = core.c2s_factory.dynamic_config().number_of_publishers();
-                    if pubs > 0 {
-                        seen_publisher = true;
-                    } else if seen_publisher {
+            }
+            Ok(None) => {
+                let pubs = core.c2s_factory.dynamic_config().number_of_publishers();
+                if pubs > 0 {
+                    seen_publisher = true;
+                } else if seen_publisher {
+                    if let Some(call) = lock(&core.current).clone() {
                         call.ctl_state.set_peer_gone();
                     }
-                    waiter.wait().await;
                 }
-                Err(_) => {
+                waiter.wait().await;
+            }
+            Err(_) => {
+                if let Some(call) = lock(&core.current).clone() {
                     call.ctl_state.set_peer_gone();
-                    return;
                 }
+                return;
             }
         }
     }
@@ -703,7 +733,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
 fn apply_server_control(call: &ServerCallControl, msg: &ControlMessage) {
     match ControlKind::from_u8(msg.kind) {
         Some(ControlKind::Credit) => {
-            call.resp_credits.add_permits(msg.reserved as usize);
+            call.resp_credits.add(msg.reserved as usize);
         }
         Some(ControlKind::Fin) => {
             call.ctl_state.remote_fin.store(true, Ordering::Release);
@@ -724,8 +754,8 @@ pub(crate) struct IpcServerBackend {
     core: Arc<ServerSlotCore>,
     call: Arc<ServerCallControl>,
     channel_id: u64,
-    send_lock: AsyncMutex<()>,
-    recv_lock: AsyncMutex<()>,
+    send_lock: AsyncFlag,
+    recv_lock: AsyncFlag,
     seen_req_publishers: AtomicBool,
     idle_timeout: Duration,
 }
@@ -741,8 +771,8 @@ impl IpcServerBackend {
             core,
             call,
             channel_id,
-            send_lock: AsyncMutex::new(()),
-            recv_lock: AsyncMutex::new(()),
+            send_lock: AsyncFlag::new(),
+            recv_lock: AsyncFlag::new(),
             seen_req_publishers: AtomicBool::new(false),
             idle_timeout,
         }
@@ -775,14 +805,14 @@ impl IpcServerBackend {
     }
 
     async fn send_control(&self, msg: ControlMessage) -> Result<(), RpcError> {
-        let env = encode_control_envelope(self.channel_id, &msg);
+        let env = encode_control_envelope_stack(self.channel_id, &msg);
         send_sample_bytes(&self.core.s2c_pub, &env)
             .await
             .map_err(|e| e.to_rpc())
     }
 
     fn send_control_sync(&self, msg: ControlMessage) {
-        let env = encode_control_envelope(self.channel_id, &msg);
+        let env = encode_control_envelope_stack(self.channel_id, &msg);
         if let Ok(sample) = self.core.s2c_pub.loan_slice_uninit(env.len()) {
             let sample = sample.write_from_fn(|i| env[i]);
             let _ = sample.send();
@@ -792,24 +822,29 @@ impl IpcServerBackend {
     async fn acquire_resp_credit_timeout(
         &self,
         timeout: Duration,
-    ) -> Result<OwnedSemaphorePermit, RpcError> {
-        let sem = Arc::clone(&self.call.resp_credits);
-        match tokio::time::timeout(timeout, sem.acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("IPC credit channel closed")),
-            Err(_) => Err(
-                RpcError::new(StatusCode::DeadlineExceeded, Origin::Transport)
-                    .with_message("IPC send credit wait timed out"),
-            ),
+    ) -> Result<CreditPermit<'_>, RpcError> {
+        if let Some(permit) = self.call.resp_credits.try_take() {
+            return Ok(permit);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let wait = self.call.resp_credits.wait_for_credit();
+            if tokio::time::timeout_at(deadline, wait).await.is_err() {
+                return Err(
+                    RpcError::new(StatusCode::DeadlineExceeded, Origin::Transport)
+                        .with_message("IPC send credit wait timed out"),
+                );
+            }
+            if let Some(permit) = self.call.resp_credits.try_take() {
+                return Ok(permit);
+            }
         }
     }
 
     async fn acquire_resp_credit_shared(
         &self,
         shared: &CallShared,
-    ) -> Result<OwnedSemaphorePermit, RpcError> {
-        let sem = Arc::clone(&self.call.resp_credits);
+    ) -> Result<CreditPermit<'_>, RpcError> {
         loop {
             if let Some(code) = self.call.ctl_state.error() {
                 return Err(RpcError::from_reset_code(code));
@@ -822,16 +857,14 @@ impl IpcServerBackend {
                     return Err(RpcError::deadline_exceeded());
                 }
             }
-            let acquire = sem.clone().acquire_owned();
-            tokio::pin!(acquire);
+            if let Some(permit) = self.call.resp_credits.try_take() {
+                return Ok(permit);
+            }
+            let wait = self.call.resp_credits.wait_for_credit();
+            tokio::pin!(wait);
             tokio::select! {
-                res = &mut acquire => {
-                    return match res {
-                        Ok(p) => Ok(p),
-                        Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                            .with_message("IPC credit channel closed")),
-                    };
-                }
+                biased;
+                _ = &mut wait => {}
                 _ = shared.cancel_token.cancelled() => {
                     return Err(RpcError::cancelled());
                 }
@@ -873,8 +906,19 @@ impl IpcServerBackend {
             match super::try_receive(&self.core.req_sub) {
                 Ok(Some(sample)) => {
                     waiter.activity();
-                    // Return request credit for the consumed sample.
-                    let _ = self.send_control(ControlMessage::credit(1)).await;
+                    // Batch request credit returns once half the queue has
+                    // been consumed (or immediately for tiny queues).
+                    let pending = self
+                        .call
+                        .pending_req_credit
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    if pending >= self.call.req_credit_threshold {
+                        let n = self.call.pending_req_credit.swap(0, Ordering::AcqRel);
+                        if n > 0 {
+                            let _ = self.send_control(ControlMessage::credit(n)).await;
+                        }
+                    }
                     match parse_raw_sample(sample, Some(self.channel_id), self.max_env_payload()) {
                         Ok(raw) => match decode_stream_frame_from_raw(
                             raw,
@@ -978,11 +1022,16 @@ impl IpcServerBackend {
         }
         let _send_guard = self.send_lock.lock().await;
         let permit = self.acquire_resp_credit_shared(shared).await?;
-        let frame = Frame::message(payload).encode().map_err(proto_rpc_local)?;
-        let env = encode_stream_envelope(self.channel_id, &frame);
-        let send = send_sample_bytes(&self.core.resp_pub, &env);
+        let send = send_stream_frame_parts(
+            &self.core.resp_pub,
+            self.channel_id,
+            FrameType::Message.as_u8(),
+            0,
+            &payload,
+        );
         tokio::pin!(send);
         let res = tokio::select! {
+            biased;
             r = &mut send => r,
             _ = shared.cancel_token.cancelled() => return Err(RpcError::cancelled()),
             _ = async {
@@ -1004,7 +1053,7 @@ impl IpcServerBackend {
     pub(crate) async fn finish_status(
         &self,
         shared: &CallShared,
-        encoded: Vec<u8>,
+        encoded: &[u8],
     ) -> Result<(), RpcError> {
         let _send_guard = self.send_lock.lock().await;
         let deadline_expired = shared
@@ -1017,11 +1066,14 @@ impl IpcServerBackend {
         } else {
             self.acquire_resp_credit_shared(shared).await?
         };
-        let frame = Frame::status(Bytes::from(encoded))
-            .encode()
-            .map_err(proto_rpc_local)?;
-        let env = encode_stream_envelope(self.channel_id, &frame);
-        let res = send_sample_bytes(&self.core.resp_pub, &env).await;
+        let res = send_stream_frame_parts(
+            &self.core.resp_pub,
+            self.channel_id,
+            FrameType::Status.as_u8(),
+            0,
+            encoded,
+        )
+        .await;
         match &res {
             Ok(()) => permit.forget(),
             Err(_) => drop(permit),
@@ -1038,8 +1090,7 @@ impl IpcServerBackend {
     ) -> Result<(), RpcError> {
         let _send_guard = self.send_lock.lock().await;
         let permit = self.acquire_resp_credit_timeout(timeout).await?;
-        let env = encode_stream_envelope(self.channel_id, frame_bytes);
-        let res = send_sample_bytes(&self.core.resp_pub, &env).await;
+        let res = send_stream_frame_bytes(&self.core.resp_pub, self.channel_id, frame_bytes).await;
         match &res {
             Ok(()) => permit.forget(),
             Err(_) => drop(permit),
@@ -1162,7 +1213,7 @@ async fn run_ipc_pipeline(
         backend.send_fin_control().await;
         return;
     }
-    let preamble = match Preamble::decode(first.payload.as_slice()) {
+    let preamble = match Preamble::decode_ref(first.payload.as_slice()) {
         Ok(p) => p,
         Err(_) => {
             if let Ok(f) = encode_status_frame(
@@ -1180,8 +1231,7 @@ async fn run_ipc_pipeline(
     };
     let call_id = preamble.call_id;
     let deadline = deadline_from_remaining(preamble.deadline_remaining_ms);
-    let method = preamble.method_name.clone().unwrap_or_default();
-    let route = method.clone();
+    let trace_context = preamble.trace_context;
 
     let mode_opt = preamble.call_mode();
     if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() {
@@ -1207,8 +1257,9 @@ async fn run_ipc_pipeline(
         Some(m) => m,
         None => return,
     };
+    let route = RouteString::from_str(preamble.method_name.unwrap_or(""));
 
-    let (trace_id, span_id, parent_span_id, sampled) = match preamble.trace_context {
+    let (trace_id, span_id, parent_span_id, sampled) = match trace_context {
         Some(tc) => (
             tc.trace_id,
             trace::generate_span_id(),
@@ -1222,13 +1273,13 @@ async fn run_ipc_pipeline(
             true,
         ),
     };
-    let is_health_route = route == "__fh_rpc/health";
+    let is_health_route = route.as_str() == "__fh_rpc/health";
     let span = if is_health_route {
         tracing::Span::none()
     } else {
         trace::make_span(
             true,
-            &route,
+            route.as_str(),
             mode,
             call_id,
             crate::transport::TransportKind::Ipc,
@@ -1239,7 +1290,7 @@ async fn run_ipc_pipeline(
         )
     };
     let started = Instant::now();
-    trace::emit_call_start(&span, event_level, call_id, &route);
+    trace::emit_call_start(&span, event_level, call_id, route.as_str());
 
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -1302,11 +1353,11 @@ async fn run_ipc_pipeline(
         }
     }
 
-    let is_health = route == "__fh_rpc/health";
+    let is_health = route.as_str() == "__fh_rpc/health";
     let entry = if is_health {
         None
     } else {
-        shared.lookup_method(&route)
+        shared.lookup_method(route.as_str())
     };
     if !is_health && entry.is_none() {
         drop(endpoint_permit);
@@ -1363,44 +1414,25 @@ async fn run_ipc_pipeline(
     );
     let _call_guard = CallGuard::new_ipc(Arc::clone(&shared), endpoint_permit);
 
-    let dispatch_fut: Pin<Box<dyn Future<Output = ()> + Send + 'static>> = if is_health {
-        Box::pin(run_health(call.clone()))
+    let created: Result<Pin<Box<dyn Future<Output = ()> + Send + 'static>>, ()> = if is_health {
+        Ok(Box::pin(run_health(call.clone())))
     } else {
         let entry = match entry {
             Some(e) => e,
             None => return,
         };
-        (entry.dispatch)(Arc::clone(&entry.service), call.clone())
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (entry.dispatch)(Arc::clone(&entry.service), call.clone())
+        }))
+        .map_err(|_| ())
     };
-    let mut task = tokio::spawn(dispatch_fut);
-    let deadline_fut = async {
-        match deadline {
-            Some(d) => tokio::time::sleep_until(d).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(deadline_fut);
-    enum Outcome {
-        Done(Result<(), tokio::task::JoinError>),
-        Cancelled,
-        Deadline,
-    }
-    let outcome = tokio::select! {
-        res = &mut task => Outcome::Done(res),
-        _ = cancel_token.cancelled() => {
-            task.abort();
-            let _ = task.await;
-            Outcome::Cancelled
-        }
-        _ = &mut deadline_fut => {
-            task.abort();
-            let _ = task.await;
-            Outcome::Deadline
-        }
+    let outcome = match created {
+        Ok(fut) => run_dispatch(fut, &cancel_token, deadline).await,
+        Err(()) => DispatchOutcome::Panicked,
     };
 
     match outcome {
-        Outcome::Done(Ok(())) => {
+        DispatchOutcome::Done => {
             if !call.status_done_flag() {
                 let _ = call.finish_ok().await;
             }
@@ -1421,48 +1453,31 @@ async fn run_ipc_pipeline(
                 },
             );
         }
-        Outcome::Done(Err(join_err)) => {
-            if join_err.is_panic() {
-                let err = RpcError::new(StatusCode::Internal, Origin::Remote)
-                    .with_message("service handler panicked");
-                if !call.status_done_flag() {
-                    let _ = call.finish_error(&err).await;
-                }
-                if event_level >= EventLevel::Error {
-                    tracing::error!(target: "fh_rpc", call_id = call_id, "service handler panicked");
-                }
-                trace::finish_span(
-                    call.span(),
-                    call.event_level(),
-                    trace::FinishInfo {
-                        code: StatusCode::Internal,
-                        raw_code: StatusCode::Internal.as_u32(),
-                        success: false,
-                        duration_ms: trace::elapsed_ms(call.started()),
-                        messages_sent: call.messages_sent(),
-                        messages_received: call.messages_received(),
-                        reason: Some("service handler panicked".into()),
-                        cancelled: false,
-                    },
-                );
-            } else {
-                trace::finish_span(
-                    call.span(),
-                    call.event_level(),
-                    trace::FinishInfo {
-                        code: StatusCode::Cancelled,
-                        raw_code: StatusCode::Cancelled.as_u32(),
-                        success: false,
-                        duration_ms: trace::elapsed_ms(call.started()),
-                        messages_sent: call.messages_sent(),
-                        messages_received: call.messages_received(),
-                        reason: Some("handler aborted".into()),
-                        cancelled: true,
-                    },
-                );
+        DispatchOutcome::Panicked => {
+            let err = RpcError::new(StatusCode::Internal, Origin::Remote)
+                .with_message("service handler panicked");
+            if !call.status_done_flag() {
+                let _ = call.finish_error(&err).await;
             }
+            if event_level >= EventLevel::Error {
+                tracing::error!(target: "fh_rpc", call_id = call_id, "service handler panicked");
+            }
+            trace::finish_span(
+                call.span(),
+                event_level,
+                trace::FinishInfo {
+                    code: StatusCode::Internal,
+                    raw_code: StatusCode::Internal.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(call.started()),
+                    messages_sent: call.messages_sent(),
+                    messages_received: call.messages_received(),
+                    reason: Some("service handler panicked".into()),
+                    cancelled: false,
+                },
+            );
         }
-        Outcome::Cancelled => {
+        DispatchOutcome::Cancelled => {
             let err = call
                 .peer_reset_code()
                 .map(RpcError::from_reset_code)
@@ -1482,7 +1497,7 @@ async fn run_ipc_pipeline(
                 },
             );
         }
-        Outcome::Deadline => {
+        DispatchOutcome::Deadline => {
             if !call.terminal_sent_flag() {
                 if !call.status_done_flag() {
                     let status =

@@ -131,8 +131,16 @@ pub(crate) fn ipc_supported() -> bool {
 }
 
 pub(crate) fn create_node() -> Result<IpcNode, String> {
+    let mut config = iceoryx2::prelude::Config::global_config().clone();
+    // Keep expired-connection storage small; subscribers with large borrow
+    // limits otherwise allocate a large per-subscriber connection table.
+    config
+        .defaults
+        .publish_subscribe
+        .subscriber_expired_connection_buffer = 4;
     NodeBuilder::new()
         .signal_handling_mode(SignalHandlingMode::Disabled)
+        .config(&config)
         .create::<iceoryx2::prelude::ipc_threadsafe::Service>()
         .map_err(|e| format!("iceoryx2 node creation failed: {e:?}"))
 }
@@ -168,12 +176,13 @@ pub(crate) fn create_or_open_service(
     buffer_capacity: usize,
     max_publishers: usize,
     max_subscribers: usize,
+    max_borrowed_samples: usize,
 ) -> Result<IpcServiceFactory, String> {
     let sname = service_name(name)?;
     node.service_builder(&sname)
         .publish_subscribe::<[u8]>()
         .subscriber_max_buffer_size(buffer_capacity.max(1))
-        .subscriber_max_borrowed_samples(buffer_capacity.max(4))
+        .subscriber_max_borrowed_samples(max_borrowed_samples.max(1))
         .max_publishers(max_publishers.max(1))
         .max_subscribers(max_subscribers.max(1))
         .max_nodes(64)
@@ -220,7 +229,7 @@ pub(crate) fn create_subscriber(
 /// Owned iceoryx2 shared-memory sample backing a message payload.
 pub enum IpcSample {
     Raw {
-        sample: Box<IpcRawSample>,
+        sample: IpcRawSample,
         start: usize,
         len: usize,
         borrow_counter: Option<Arc<AtomicUsize>>,
@@ -250,7 +259,7 @@ impl std::fmt::Debug for IpcSample {
 
 impl IpcSample {
     pub(crate) fn from_raw_with_counter(
-        sample: Box<IpcRawSample>,
+        sample: IpcRawSample,
         start: usize,
         len: usize,
         borrow_counter: Option<Arc<AtomicUsize>>,
@@ -298,7 +307,7 @@ pub(crate) struct ReceivedFrame {
 pub(crate) struct RawEnvelope {
     pub kind: FrameKind,
     pub channel_id: u64,
-    pub sample: Box<IpcRawSample>,
+    pub sample: IpcRawSample,
     pub payload_start: usize,
     pub payload_len: usize,
 }
@@ -320,7 +329,7 @@ impl RawEnvelope {
 
 /// Parse and validate envelope header directly on a received sample.
 pub(crate) fn parse_raw_sample(
-    sample: Box<IpcRawSample>,
+    sample: IpcRawSample,
     expected_channel: Option<u64>,
     max_payload: usize,
 ) -> Result<RawEnvelope, EnvelopeError> {
@@ -398,21 +407,18 @@ pub(crate) fn decode_stream_frame_from_raw(
         return Err(ProtoError::TrailingData);
     }
     let data_start = raw.payload_start + crate::proto::STREAM_FRAME_HEADER_LEN;
-    let result_payload = if header.ty == crate::proto::FrameType::Message.as_u8() {
-        if let Some(counter) = &borrow_counter {
-            counter.fetch_add(1, Ordering::AcqRel);
-        }
-        OwnedPayload::Ipc(IpcSample::from_raw_with_counter(
-            raw.sample,
-            data_start,
-            len,
-            borrow_counter,
-        ))
-    } else {
-        OwnedPayload::Bytes(Bytes::copy_from_slice(
-            &payload[crate::proto::STREAM_FRAME_HEADER_LEN..],
-        ))
-    };
+    if let Some(counter) = &borrow_counter {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+    // Keep every frame payload as a view into the received shared-memory
+    // sample; preamble/status decoding borrows the slice directly and drops
+    // the sample immediately after, avoiding a copy per frame.
+    let result_payload = OwnedPayload::Ipc(IpcSample::from_raw_with_counter(
+        raw.sample,
+        data_start,
+        len,
+        borrow_counter,
+    ));
     Ok(ReceivedFrame {
         ty: header.ty,
         payload: result_payload,
@@ -426,28 +432,131 @@ pub(crate) fn parse_control_from_raw(raw: RawEnvelope) -> Result<ControlMessage,
     ControlMessage::decode(raw.payload_slice())
 }
 
-/// Encode a stream frame into an envelope sample payload with channel header.
-pub(crate) fn encode_stream_envelope(channel_id: u64, frame_bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + frame_bytes.len());
-    out.extend_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
-    out.push(ENVELOPE_VERSION);
-    out.push(FrameKind::StreamFrame as u8);
-    out.extend_from_slice(&channel_id.to_le_bytes());
-    out.extend_from_slice(&(frame_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(frame_bytes);
+/// Encode a control envelope into a fixed 25-byte stack buffer.
+pub(crate) fn encode_control_envelope_stack(
+    channel_id: u64,
+    msg: &ControlMessage,
+) -> [u8; ENVELOPE_HEADER_LEN + crate::transport::ipc::envelope::CONTROL_PAYLOAD_LEN] {
+    let payload = msg.encode();
+    let mut out = [0u8; ENVELOPE_HEADER_LEN + crate::transport::ipc::envelope::CONTROL_PAYLOAD_LEN];
+    out[0..2].copy_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
+    out[2] = ENVELOPE_VERSION;
+    out[3] = FrameKind::Control as u8;
+    out[4..12].copy_from_slice(&channel_id.to_le_bytes());
+    out[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    out[ENVELOPE_HEADER_LEN..].copy_from_slice(&payload);
     out
 }
 
-pub(crate) fn encode_control_envelope(channel_id: u64, msg: &ControlMessage) -> Vec<u8> {
-    let payload = msg.encode();
-    let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + payload.len());
-    out.extend_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
-    out.push(ENVELOPE_VERSION);
-    out.push(FrameKind::Control as u8);
-    out.extend_from_slice(&channel_id.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
-    out
+/// Loan one shared-memory sample and fill it from a sequence of parts without
+/// an intermediate envelope buffer allocation.
+pub(crate) async fn send_sample_parts(
+    publisher: &IpcPublisher,
+    parts: &[&[u8]],
+) -> Result<(), IpcSendError> {
+    let total = parts
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+    let contiguous: Option<Vec<u8>> = if parts.len() > 1 && total > 512 {
+        let mut buf = Vec::with_capacity(total);
+        for part in parts {
+            buf.extend_from_slice(part);
+        }
+        Some(buf)
+    } else {
+        None
+    };
+    let mut attempts = 0u32;
+    loop {
+        match publisher.loan_slice_uninit(total) {
+            Ok(sample) => {
+                let sample = if let Some(buf) = &contiguous {
+                    sample.write_from_slice(buf)
+                } else if let [only] = parts {
+                    sample.write_from_slice(only)
+                } else {
+                    sample.write_from_fn(|i| {
+                        let mut offset = 0usize;
+                        for part in parts {
+                            if i < offset + part.len() {
+                                return part[i - offset];
+                            }
+                            offset += part.len();
+                        }
+                        0
+                    })
+                };
+                match sample.send() {
+                    Ok(0) => {
+                        attempts = attempts.saturating_add(1);
+                        if attempts > 20_000 {
+                            return Err(IpcSendError::SendFailed(
+                                "no IPC subscriber accepted the sample".into(),
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_micros(100)).await;
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(e) => return Err(IpcSendError::SendFailed(format!("{e:?}"))),
+                }
+            }
+            Err(_) => {
+                attempts = attempts.saturating_add(1);
+                if attempts > 20_000 {
+                    return Err(IpcSendError::LoanFailed);
+                }
+                tokio::time::sleep(Duration::from_micros(100)).await;
+            }
+        }
+    }
+}
+
+fn envelope_header(
+    channel_id: u64,
+    kind: FrameKind,
+    payload_len: usize,
+) -> [u8; ENVELOPE_HEADER_LEN] {
+    let mut header = [0u8; ENVELOPE_HEADER_LEN];
+    header[0..2].copy_from_slice(&ENVELOPE_MAGIC.to_le_bytes());
+    header[2] = ENVELOPE_VERSION;
+    header[3] = kind as u8;
+    header[4..12].copy_from_slice(&channel_id.to_le_bytes());
+    header[12..16].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    header
+}
+
+/// Send a complete stream-frame byte buffer inside an envelope without an
+/// intermediate envelope Vec allocation.
+pub(crate) async fn send_stream_frame_bytes(
+    publisher: &IpcPublisher,
+    channel_id: u64,
+    frame_bytes: &[u8],
+) -> Result<(), IpcSendError> {
+    let header = envelope_header(channel_id, FrameKind::StreamFrame, frame_bytes.len());
+    send_sample_parts(publisher, &[&header, frame_bytes]).await
+}
+
+/// Send one MESSAGE/STATUS stream frame by writing envelope and stream-frame
+/// headers directly into the loaned sample (no intermediate frame Vec).
+pub(crate) async fn send_stream_frame_parts(
+    publisher: &IpcPublisher,
+    channel_id: u64,
+    ty: u8,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), IpcSendError> {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| IpcSendError::LoanFailed)?;
+    let frame_payload_len = 6usize
+        .checked_add(payload.len())
+        .ok_or(IpcSendError::LoanFailed)?;
+    let header = envelope_header(channel_id, FrameKind::StreamFrame, frame_payload_len);
+    let stream_header = crate::proto::FrameHeader {
+        ty,
+        flags,
+        len: payload_len,
+    }
+    .encode();
+    send_sample_parts(publisher, &[&header, &stream_header, payload]).await
 }
 
 /// Error sending an IPC sample.
@@ -482,7 +591,7 @@ pub(crate) async fn send_sample_bytes(
     loop {
         match publisher.loan_slice_uninit(bytes.len()) {
             Ok(sample) => {
-                let sample = sample.write_from_fn(|i| bytes[i]);
+                let sample = sample.write_from_slice(bytes);
                 match sample.send() {
                     Ok(0) => {
                         // No subscriber accepted the sample (full queue or
@@ -512,14 +621,109 @@ pub(crate) async fn send_sample_bytes(
 }
 
 /// Try to receive immediately one sample.
-pub(crate) fn try_receive(
-    subscriber: &IpcSubscriber,
-) -> Result<Option<Box<IpcRawSample>>, RpcError> {
+pub(crate) fn try_receive(subscriber: &IpcSubscriber) -> Result<Option<IpcRawSample>, RpcError> {
     match subscriber.receive() {
-        Ok(Some(sample)) => Ok(Some(Box::new(sample))),
+        Ok(Some(sample)) => Ok(Some(sample)),
         Ok(None) => Ok(None),
         Err(e) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
             .with_message(format!("IPC receive failed: {e:?}"))),
+    }
+}
+
+/// Lightweight per-call credit limiter: uncontended take/add paths use only
+/// atomics; the Notify waiter is initialized lazily only when credits are
+/// actually exhausted.
+pub(crate) struct CreditLimiter {
+    available: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+pub(crate) struct CreditPermit<'a> {
+    limiter: &'a CreditLimiter,
+    committed: bool,
+}
+
+impl CreditLimiter {
+    pub(crate) fn new(initial: usize) -> Self {
+        CreditLimiter {
+            available: std::sync::atomic::AtomicUsize::new(initial),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn try_take(&self) -> Option<CreditPermit<'_>> {
+        loop {
+            let cur = self.available.load(std::sync::atomic::Ordering::Acquire);
+            if cur == 0 {
+                return None;
+            }
+            if self
+                .available
+                .compare_exchange(
+                    cur,
+                    cur - 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return Some(CreditPermit {
+                    limiter: self,
+                    committed: false,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn add(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.available
+            .fetch_add(count, std::sync::atomic::Ordering::AcqRel);
+        if self
+            .waiting
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn refund_one(&self) {
+        self.add(1);
+    }
+
+    pub(crate) async fn wait_for_credit(&self) {
+        loop {
+            if self.available.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            self.waiting
+                .store(true, std::sync::atomic::Ordering::Release);
+            if self.available.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl CreditPermit<'_> {
+    pub(crate) fn forget(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CreditPermit<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.limiter.refund_one();
+        }
     }
 }
 

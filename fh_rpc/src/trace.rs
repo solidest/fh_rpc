@@ -80,6 +80,9 @@ pub(crate) fn make_span(
     parent_span_id: Option<u64>,
     sampled: bool,
 ) -> Span {
+    if !tracing::span_enabled!(Level::INFO) {
+        return Span::none();
+    }
     let (service, method) = split_route(route);
     let name = if server {
         format!("fh_rpc.server {service}/{method}")
