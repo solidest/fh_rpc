@@ -127,7 +127,7 @@ async fn ipc_client_survives_server_process_crash() {
     // an unavailable transport error rather than reusing a dead slot silently.
     let _ = child.kill();
     let _ = child.wait();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     let err = tokio::time::timeout(
         Duration::from_secs(5),
         handle.call_unary_bytes(
@@ -139,9 +139,6 @@ async fn ipc_client_survives_server_process_crash() {
     .await
     .expect("call after peer crash hung")
     .expect_err("call must fail after server process exit");
-    assert!(matches!(
-        err.code(),
-        StatusCode::Unavailable | StatusCode::DeadlineExceeded
-    ));
+    assert_eq!(err.code(), StatusCode::Unavailable);
     client.close().await;
 }

@@ -35,6 +35,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const SMALL_FRAMES: usize = 4;
+const MAX_SCATTER_FRAMES: usize = 32;
 
 struct SmallFrames {
     frames: [Option<MuxFrame>; SMALL_FRAMES],
@@ -715,7 +716,6 @@ impl MuxConn {
 
     async fn fast_write_frame_refs(self: &Arc<Self>, refs: &[&MuxFrame]) -> Result<bool, RpcError> {
         use std::io::IoSlice;
-        const MAX_SCATTER_FRAMES: usize = 16;
         if refs.is_empty() {
             return Ok(true);
         }
@@ -976,7 +976,7 @@ impl MuxConn {
             acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
         });
         let refs: Vec<&MuxFrame> = frames.iter().collect();
-        if total > 2048 && refs.len() <= 16 {
+        if total > 2048 && refs.len() <= MAX_SCATTER_FRAMES {
             if self.fast_write_frame_refs(&refs).await? {
                 return Ok(());
             }
@@ -1043,6 +1043,14 @@ pub(crate) enum OpenBatch<const N: usize> {
 
 fn allocate_stream(conn: &MuxConn, kind: StreamKind) -> Result<u64, RpcError> {
     let mut st = lock(&conn.state);
+    allocate_stream_locked(&mut st, conn.is_client, kind)
+}
+
+fn allocate_stream_locked(
+    st: &mut SharedState,
+    is_client: bool,
+    kind: StreamKind,
+) -> Result<u64, RpcError> {
     if let Some(err) = &st.closed {
         return Err(err.clone());
     }
@@ -1057,7 +1065,7 @@ fn allocate_stream(conn: &MuxConn, kind: StreamKind) -> Result<u64, RpcError> {
                 .with_message("peer incoming stream limit reached"),
         );
     }
-    let base = if conn.is_client { 2 } else { 3 };
+    let base = if is_client { 2 } else { 3 };
     let mut candidate = st.local_next_stream_id;
     if candidate == 0 || candidate % 2 != base % 2 {
         candidate = base;
@@ -1405,45 +1413,36 @@ impl MuxConnection {
         let total: usize = payload_frames
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.len()));
-        {
-            let st = lock(&self.inner.state);
+        let (id, chunk_limit) = {
+            let mut st = lock(&self.inner.state);
             if let Some(err) = st.closed.clone() {
                 return Err(err);
             }
             if total > st.peer_initial_stream_window.min(st.conn_send_credit) as usize {
                 return Ok(OpenBatch::Fallback(payload_frames));
             }
-        }
-        let id = allocate_stream(&self.inner, kind)?;
-        let fits = {
-            let mut st = lock(&self.inner.state);
-            if let Some(err) = st.closed.clone() {
+            let id = allocate_stream_locked(&mut st, self.inner.is_client, kind)?;
+            let stream_credit = st
+                .streams
+                .get(&id)
+                .map(|s| s.send_credit_stream)
+                .unwrap_or(0);
+            let conn_credit = st.conn_send_credit;
+            if total > stream_credit.min(conn_credit) as usize {
                 drop(st);
                 self.inner.remove_failed_stream(id);
-                return Err(err);
-            }
-            let conn_credit = st.conn_send_credit;
-            let stream_credit = st.streams.get(&id).map(|s| s.send_credit_stream);
-            let Some(stream_credit) = stream_credit else {
                 return Ok(OpenBatch::Fallback(payload_frames));
-            };
-            if total <= stream_credit.min(conn_credit) as usize {
-                if let Some(stream_state) = st.streams.get_mut(&id) {
-                    stream_state.send_credit_stream -= total as u32;
-                    if finish {
-                        stream_state.local_fin = true;
-                    }
-                }
-                st.conn_send_credit -= total as u32;
-                true
-            } else {
-                false
             }
+            if let Some(stream_state) = st.streams.get_mut(&id) {
+                stream_state.send_credit_stream -= total as u32;
+                if finish {
+                    stream_state.local_fin = true;
+                }
+            }
+            st.conn_send_credit -= total as u32;
+            let chunk_limit = st.max_mux_frame_payload.max(1);
+            (id, chunk_limit)
         };
-        if !fits {
-            self.inner.remove_failed_stream(id);
-            return Ok(OpenBatch::Fallback(payload_frames));
-        }
         let stream = Arc::new(MuxStream {
             conn: self.clone(),
             id,
@@ -1451,7 +1450,6 @@ impl MuxConnection {
             local_initiator: true,
             released: AtomicBool::new(false),
         });
-        let chunk_limit = lock(&self.inner.state).max_mux_frame_payload.max(1);
         let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
         let use_small = non_empty + 1 + usize::from(finish) <= SMALL_FRAMES
             && payload_frames.iter().all(|p| p.len() <= chunk_limit);
@@ -1521,7 +1519,7 @@ impl MuxConnection {
                 acc.saturating_add(MUX_FRAME_HEADER_LEN + f.payload_len())
             });
             let refs: Vec<&MuxFrame> = frames.iter().collect();
-            if total > 2048 && refs.len() <= 16 {
+            if total > 2048 && refs.len() <= MAX_SCATTER_FRAMES {
                 if self.inner.fast_write_frame_refs(&refs).await? {
                     return Ok(OpenBatch::Ready(stream));
                 }

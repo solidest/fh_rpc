@@ -142,31 +142,49 @@ impl IpcClientRuntime {
                 > 0
     }
 
+    fn cleanup_dead_nodes(&self) {
+        let _ = self.node.try_cleanup_dead_nodes();
+        // Stale inbox publishers may point at a crashed server node; drop the
+        // cache so the next channel setup re-opens/fails promptly.
+        lock(&self.inbox_pubs).clear();
+    }
+
     fn checkout_slot(&self, port: u16) -> Option<Arc<IpcClientSlot>> {
-        let mut pools = lock(&self.slots);
-        let list = pools.get_mut(&port)?;
-        let now = self.now_ms();
-        let timeout = self.slot_idle_timeout_ms();
-        let mut i = 0;
-        while i < list.len() {
-            let slot = &list[i];
-            let expired =
-                now.saturating_sub(slot.core.last_used_ms.load(Ordering::Acquire)) > timeout;
-            if expired || slot.core.closed.load(Ordering::Acquire) {
-                list.swap_remove(i);
-                continue;
+        let mut cleaned = false;
+        'checkout: loop {
+            let now = self.now_ms();
+            let timeout = self.slot_idle_timeout_ms();
+            let mut pools = lock(&self.slots);
+            let list = pools.get_mut(&port)?;
+            let mut i = 0;
+            while i < list.len() {
+                let slot = &list[i];
+                let expired =
+                    now.saturating_sub(slot.core.last_used_ms.load(Ordering::Acquire)) > timeout;
+                if expired || slot.core.closed.load(Ordering::Acquire) {
+                    list.swap_remove(i);
+                    continue;
+                }
+                if slot.core.borrow_count.load(Ordering::Acquire) != 0 {
+                    i += 1;
+                    continue;
+                }
+                if !cleaned
+                    && now.saturating_sub(slot.core.last_used_ms.load(Ordering::Acquire)) > 200
+                {
+                    drop(pools);
+                    self.cleanup_dead_nodes();
+                    cleaned = true;
+                    continue 'checkout;
+                }
+                if !Self::slot_alive(slot) {
+                    list.swap_remove(i);
+                    continue;
+                }
+                return Some(list.swap_remove(i));
             }
-            if slot.core.borrow_count.load(Ordering::Acquire) != 0 {
-                i += 1;
-                continue;
-            }
-            if !Self::slot_alive(slot) {
-                list.swap_remove(i);
-                continue;
-            }
-            return Some(list.swap_remove(i));
+            return None;
         }
-        None
     }
 
     fn return_slot(&self, port: u16, slot: Arc<IpcClientSlot>) {

@@ -608,6 +608,32 @@ mod tests {
             assert_eq!(got, owned);
             assert_eq!(bool::decode(&got).unwrap(), v);
         }
+        // Malformed scalar inputs must never panic and must return errors via
+        // the fh_data fallback path.
+        for bad in [
+            &b"FHB2"[..],
+            &b"FHB3\x02\x00\x01\x00\x00\x00\x01"[..],
+            &b"FHB2\x02\x00\x02\x00\x00\x00\x49"[..],
+            &b"FHB2\x02\x00\x03\x00\x00\x00\x05\x80\x00"[..],
+            &b"FHB2\x02\x00\x04\x00\x00\x00\x05\x80\x01a"[..],
+        ] {
+            assert!(String::decode(bad).is_err());
+            assert!(Vec::<u8>::decode(bad).is_err());
+            assert!(i64::decode(bad).is_err());
+        }
+        // Non-scalar documents fall back to the full decoder and type-check.
+        let mut b = fh_data::DocBuilder::new();
+        b.begin_object().unwrap();
+        b.key("k").unwrap();
+        b.int(7).unwrap();
+        b.end_object().unwrap();
+        let mut obj = Vec::new();
+        b.finish().unwrap().encode_fhbin_into(&mut obj).unwrap();
+        assert!(String::decode(&obj).is_err());
+        assert!(Vec::<u8>::decode(&obj).is_err());
+        assert!(i64::decode(&obj).is_err());
+        assert!(bool::decode(&obj).is_err());
+        assert!(f64::decode(&obj).is_err());
         for v in [0.0f64, -1.5, f64::MIN_POSITIVE, f64::MAX] {
             let mut got = Vec::new();
             v.encode(&mut got).unwrap();
