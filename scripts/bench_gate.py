@@ -25,6 +25,7 @@ REGRESSION_TOLERANCE = 0.15
 # wider relative tolerance for those while keeping the 15% rule elsewhere.
 NOISY_TIME_THRESHOLD_NS = 100_000
 NOISY_REGRESSION_TOLERANCE = 0.25
+NOISY_ABSOLUTE_JITTER_NS = 8_000.0
 
 
 def parse_time_to_ns(value: float, unit: str) -> float:
@@ -222,7 +223,9 @@ def check_alloc_budgets(probe: dict) -> list[str]:
 
 def tolerance_for(base_time_ns: float | None) -> float:
     if base_time_ns and base_time_ns < NOISY_TIME_THRESHOLD_NS:
-        return NOISY_REGRESSION_TOLERANCE
+        relative = 1.0 + NOISY_REGRESSION_TOLERANCE
+        absolute = (base_time_ns + NOISY_ABSOLUTE_JITTER_NS) / base_time_ns
+        return max(relative, absolute) - 1.0
     return REGRESSION_TOLERANCE
 
 

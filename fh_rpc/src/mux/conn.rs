@@ -352,6 +352,7 @@ struct SharedState {
 
 struct MuxConn {
     state: Mutex<SharedState>,
+    closed_flag: AtomicBool,
     notify: Notify,
     close_notify: Notify,
     pong_notify: Notify,
@@ -365,10 +366,13 @@ struct MuxConn {
 
 impl MuxConn {
     fn is_closed(&self) -> bool {
-        lock(&self.state).closed.is_some()
+        self.closed_flag.load(Ordering::Acquire)
     }
 
     fn closed_error(&self) -> Option<RpcError> {
+        if !self.closed_flag.load(Ordering::Acquire) {
+            return None;
+        }
         lock(&self.state).closed.clone()
     }
 
@@ -381,6 +385,7 @@ impl MuxConn {
                 return;
             }
             st.closed = Some(err);
+            self.closed_flag.store(true, Ordering::Release);
             handles = st
                 .streams
                 .values_mut()
@@ -605,14 +610,6 @@ impl MuxConn {
         );
         header[MUX_FRAME_HEADER_LEN..].copy_from_slice(&frame_header);
         let wire_len = header.len().saturating_add(payload.len());
-        if wire_len <= 2048 {
-            let mut buf = [0u8; 2048];
-            buf[..header.len()].copy_from_slice(&header);
-            buf[header.len()..wire_len].copy_from_slice(payload);
-            return self
-                .fast_write_wire(WireBuf::Stack { buf, len: wire_len })
-                .await;
-        }
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
@@ -631,7 +628,12 @@ impl MuxConn {
                 .with_message("mux writer closed"));
         };
         let iov = [IoSlice::new(&header), IoSlice::new(payload.as_ref())];
-        let write_res = match writer.try_write_vectored(&iov) {
+        let iov = if payload.is_empty() {
+            &iov[..1]
+        } else {
+            &iov[..]
+        };
+        let write_res = match writer.try_write_vectored(iov) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Err(e) = writer.writable().await {
                     let _ = guard.take();
@@ -641,7 +643,7 @@ impl MuxConn {
                     self.close_with(err.clone());
                     return Err(err);
                 }
-                writer.try_write_vectored(&iov)
+                writer.try_write_vectored(iov)
             }
             other => other,
         };
@@ -1209,6 +1211,7 @@ impl MuxConnection {
                 sent_goaway_last: None,
                 pending_pings: 0,
             }),
+            closed_flag: AtomicBool::new(false),
             notify: Notify::new(),
             close_notify: Notify::new(),
             pong_notify: Notify::new(),

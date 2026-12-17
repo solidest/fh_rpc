@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.13 |
-| 文档版本 | v1.12 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.14 |
+| 文档版本 | v1.13 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -26,6 +26,7 @@
 | v1.10 | 2026-12-17 | 单帧编码消息快路径同步：`MuxStream::send_encoded_frame` 对可装入单个 `MuxFrame` 的 6 字节流帧头+载荷优先走 `fast_write_encoded_frame`（≤2048 字节线长栈上组帧后直写；更大单块用 2 个 `IoSlice` 零拷贝 `try_write_vectored`，部分写回退后台任务保序），信用预留失败或快路径未写入时退款回退通用分段路径；服务端/客户端流式消息与 server-stream 请求改用该路径，消除每消息帧 `Vec` 分配与双重复制；新增 `tests/ipc_multiprocess.rs` 独立子进程 IPC 崩溃清理测试；对应 PRD v1.11。 |
 | v1.11 | 2026-12-17 | 内置字符串/字节编码优化同步：`String`/`str`/`Vec<u8>`/`[u8]` 的 `Encode` 使用 `doc::DocBuilder::with_source` 借用源与 `str_borrowed`/`bytes_borrowed` 构造文档后编码，避免 builder 辅助缓冲复制，并按载荷长度+32 预保留输出 `Vec` 容量以减少大消息编码扩容；新增借用编码与 owned 编码逐字节一致单元测试；TCP 客户端流 8×4 KiB 逐消息 ~490 MiB/s 达标，TCP 服务端流逐消息 ~294 MiB/s、`send_batch` ~509 MiB/s，IPC 流式 ~0.97–5.01 GiB/s；对应 PRD v1.12。 |
 | v1.12 | 2026-12-17 | TCP 写路径减法同步：`fast_write_wire`、`fast_write_encoded_frame`、`fast_write_frame_refs` 先直接执行 `try_write`/`try_write_vectored`，仅在 `WouldBlock` 时等待 `writable()` 后重试（仍保持取消安全 guard 与部分写后台收尾）；新增小发送缓冲（4 KiB）大消息流式部分写回归测试 `tcp_small_send_buffer_partial_writes_roundtrip`；TCP 客户端流 8×4 KiB 逐消息 ~502 MiB/s 达标、服务端流逐消息 ~299 MiB/s、`send_batch` ~515 MiB/s；对应 PRD v1.13。 |
+| v1.13 | 2026-12-17 | 标量直编与热路径减法同步：内置标量 `Encode`（字符串/字节/整数/布尔/f64）直接写 FhBin v2 头与标量记录，移除 `DocBuilder` 中间结构分配与复制并保留与 owned 编码逐字节一致单测；`fast_write_encoded_frame` 统一走 `try_write_vectored`（去掉小消息 2 KiB 栈缓冲零初始化与拷贝）；`MuxConn` 增加 `closed_flag` 原子位使 `is_closed`/`closed_error` 成功路径无锁；TCP 32 并发一元 ~116k 次/秒、服务端流逐消息 ~318 MiB/s、客户端流逐消息 ~524 MiB/s、IPC 流式 1.25–7.37 GiB/s；对应 PRD v1.14。 |
 
 ---
 
@@ -1336,6 +1337,7 @@ struct EndpointEntry {
 - 一元热路径（客户端）：端点缓存返回 `Arc<Vec<EndpointEntry>>`（单端点无候选 Vec 分配）→ 取 `Ready` 连接 → 生成 `call_id`（原子）→ 单缓冲区编码 PREAMBLE+MESSAGE → 与 `STREAM_OPEN` 合并为单次写批次（含 `STREAM_FIN`）→ 读响应 → 解码 → 状态检查。避免不必要的 channel 与 spawn（客户端一元调用直接在调用方任务上驱动）；`STREAM_OPEN` 分配在串行化打开锁内按 ID 顺序入队，保证并发调用下服务端接收到的流 ID 单调递增。取消处理器内联于 `CallState`（`OnceLock`），常见路径零互斥锁分配。
 - TCP 写快路径（v1.7/v1.8）：连接写半部由共享 `tokio::sync::Mutex` 持有，无排队帧（`pending_outbound == 0`）时调用任务通过 `try_lock_owned` 直接 `try_write`/`try_write_vectored` 写入；未写完时由持有 guard 的后台任务完成剩余字节并在完成后才递减 `pending_outbound`，保证直写与 writer task 的字节顺序、取消安全（等待 `writable()` 被 drop 时 guard 自动释放）与部分写回退。`IoSlice` 分散写覆盖小批次与最多 16 帧的 Batch/大 OPEN 批次（栈上编码帧头与内联控制载荷，仅部分写回退时才物化连续缓冲）；大于 2 KiB 的流内帧通过 `send_bytes_parts` 将 6 字节帧头与载荷作为独立 `STREAM_DATA` 分段零拷贝写入同一写事务，接收端 `FrameAssembler` 直接产出载荷 `Bytes` 视图（无复制），避免每消息大缓冲分配与复制；批量 `send_batch` 编码复用单个 scratch 缓冲，避免每消息临时 `Vec` 分配；批量预编码帧按总长精确预留一次拷贝；流式请求/响应方向均将 `STREAM_OPEN` 与 `PREAMBLE` 合并为一次写批次，客户端流把响应流打开等待延迟到 `finish`，使请求前言、数据与 FIN 可与服务端响应打开/读取流水化。
 - IPC 分配削减与分段写入（v1.7/v1.8）：客户端每调用资源内联信用/控制状态并以 `Weak<IpcClientResources>` 注册到 slot（去掉每调用 `ClientCallControl` Arc）；服务端 IPC 调用复用 `CallShared` 内置取消语义（`IpcControlState`），去掉每调用 `CancelToken` 与配置克隆；`send_sample_parts` 对 ≤2048 字节的多段帧在栈上组装后单次 `write_from_slice` 写入共享内存，消除小帧堆分配与逐字节闭包开销；每调用 6 个 iceoryx2 loan 元数据分配（每约 104 B）与用户分发 `Box::pin`/服务端 `CallShared` 等构成剩余下限。
+- 内置标量直接编码与热路径减法（v1.13）：`String`/`str`/`Vec<u8>`/`[u8]` 及整数/布尔/`f64` 的 `Encode` 按 FhBin v2 规范直接写入 10 字节头、标量记录与未验证短/长文本/二进制标记（短文本 <=15 用 `0x09+len`、短二进制 `0x19+len`、长字符串/二进制用 varint 长度，整数按 fixint `0x49+` 或 zigzag varint），与 `fh_data::DocBuilder` owned 编码逐字节一致并由单元测试覆盖边界长度与整数极值；不再为每条内置消息分配/复制 builder 节点。`fast_write_encoded_frame` 统一使用 2 个 `IoSlice` 的 `try_write_vectored` 写出单 MuxFrame 流帧，去掉小消息 2 KiB 栈缓冲零初始化与复制；`MuxConn` 增加原子 `closed_flag`，使 `is_closed`/`closed_error` 非关闭路径无需获取状态互斥锁。
 - TCP 直写就绪探测优化（v1.12）：三个直接写快路径（`fast_write_wire`、`fast_write_encoded_frame`、`fast_write_frame_refs`）先执行非阻塞 `try_write`/`try_write_vectored`，仅在返回 `WouldBlock` 时才 `writer.writable().await` 后重试，避免连续小消息写入反复构造就绪 future；取消安全与部分写由持锁后台任务收尾的语义不变。配合内置借用编码与单帧快路径，TCP 客户端流 8×4 KiB 逐消息 ~502 MiB/s（~526 MB/s）、服务端流逐消息 ~299 MiB/s（~314 MB/s）、`send_batch` ~515 MiB/s；同时以 4 KiB 发送缓冲的大消息回归测试覆盖部分写回退与字节顺序。
 - 内置消息编码快路径（v1.11）：`String`/`str`/`Vec<u8>`/`[u8]` 的 `Encode` 通过 `fh_data::DocBuilder::with_source` 绑定输入切片并使用 `str_borrowed`/`bytes_borrowed` 构造文档，编码时输入字节只复制进最终 FhBin 输出一次（消除 builder 缓冲复制），并在编码前按载荷长度+32 预保留输出容量；与 owned builder 编码逐字节一致（单元测试锁定）。TCP 客户端流 8×4 KiB 逐消息提升到 ~490 MiB/s（~514 MB/s 达标），服务端流逐消息 ~294 MiB/s、批量 ~509 MiB/s，IPC 各流式口径 0.97–5.0 GiB/s。
 - 单帧消息快路径（v1.10）：`MuxStream::send_encoded_frame` 直接把 6 字节流帧头与载荷编码为单个 `STREAM_DATA` `MuxFrame`；线长 ≤2048 字节时在栈上组装后走 `fast_write_wire`，大载荷通过 2 个 `IoSlice` 的 `try_write_vectored` 零拷贝直写，部分写仍由持锁后台任务完成剩余字节并保持顺序；若快路径因待写队列/竞争未写入则退回本地信用并走通用分段路径。服务端/客户端逐消息流式与 server-stream 请求使用该路径，避免每消息帧 `Vec` 分配与复制，TCP 服务端流 32×1 KiB 逐消息 ~271 MiB/s、客户端预编码 ~640 MiB/s。
@@ -1354,7 +1356,7 @@ struct EndpointEntry {
 ### 12.4 基准与性能目标（对应 PRD 6.1）
 
 - 基准脚本置于 `benches/rpc_bench.rs`（criterion）：一元顺序延迟、32 并发在途吞吐、单向/双向流式（逐消息、`send_batch` 与 `send_encoded_batch` 预编码 API；小消息 32×1KB 与大消息 8×16KB / 8×64KB）、编解码开销对比 fh_data 自身基准；内存/CPU 占用由 `examples/alloc_probe.rs`（基准辅助 `GlobalAlloc` 计数探针 + 尺寸分桶、活跃 IPC slot 内存差与 `ps` 空闲 CPU 探针，审查边界见报告）测量空闲端点存活字节、稳态每调用分配、活跃 slot 内存与空闲 CPU。
-- 门禁脚本 `scripts/bench_gate.py` 运行基准与 `alloc_probe`：校验空闲端点 <256 KB、每调用总分配 TCP ≤15 / IPC ≤20、IPC 活跃 slot ≤4 MiB 与空闲 CPU ≤2.0%，默认重复 3 次取各项中位数并与保存的基线比较（基线 <100 µs 的微基准使用 25% 噪声容差，其余 15%；CI 通过缓存保存基线），供 PR #/push 阻断回归；6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；2026-12-17 第 7–9 轮优化后测量结果见 [`BENCHMARKS.md`](BENCHMARKS.md)。
+- 门禁脚本 `scripts/bench_gate.py` 运行基准与 `alloc_probe`：校验空闲端点 <256 KB、每调用总分配 TCP ≤15 / IPC ≤20、IPC 活跃 slot ≤4 MiB 与空闲 CPU ≤2.0%，默认重复 3 次取各项中位数并与保存的基线比较（基线 <100 µs 的微基准使用 25% 相对容差或 8 µs 绝对抖动下限，其余 15%；CI 通过缓存保存基线），供 PR #/push 阻断回归；6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；2026-12-17 第 7–9 轮优化后测量结果见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 ---
 

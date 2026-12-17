@@ -151,17 +151,6 @@ impl Encode for fh_data::DocBuilder<'_> {
 
 // ---- Built-in scalar and container types ----
 
-fn encode_doc<F>(out: &mut Vec<u8>, build: F) -> Result<(), EncodeError>
-where
-    F: FnOnce(&mut fh_data::DocBuilder<'_>) -> Result<(), fh_data::Error>,
-{
-    let mut builder = fh_data::DocBuilder::new();
-    build(&mut builder)?;
-    let doc = builder.finish()?;
-    doc.encode_fhbin_into(out)?;
-    Ok(())
-}
-
 fn decode_doc<'a>(src: &'a [u8]) -> Result<fh_data::Doc<'a>, DecodeError> {
     fh_data::decode(src).map_err(DecodeError::FhBin)
 }
@@ -170,11 +159,7 @@ macro_rules! int_impl {
     ($ty:ty, $as:ident, $variant:ident) => {
         impl Encode for $ty {
             fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-                let v = *self as i64;
-                encode_doc(out, |b| {
-                    b.$variant(v)?;
-                    Ok(())
-                })
+                encode_int_scalar(out, *self as i64)
             }
         }
 
@@ -215,10 +200,7 @@ int_impl!(u64, as_i64, int);
 
 impl Encode for bool {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.bool(*self)?;
-            Ok(())
-        })
+        encode_bool_scalar(out, *self)
     }
 }
 
@@ -242,10 +224,7 @@ impl DecodeOwned for bool {
 
 impl Encode for f64 {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.dec(*self)?;
-            Ok(())
-        })
+        encode_f64_scalar(out, *self)
     }
 }
 
@@ -267,36 +246,99 @@ impl DecodeOwned for f64 {
     }
 }
 
-fn encode_borrowed_text(out: &mut Vec<u8>, text: &str) -> Result<(), EncodeError> {
-    let bytes = text.as_bytes();
-    let mut builder = fh_data::DocBuilder::with_source(bytes);
-    builder.str_borrowed(bytes)?;
-    let doc = builder.finish()?;
-    out.clear();
-    out.reserve(bytes.len().saturating_add(32));
-    doc.encode_fhbin_into(out)?;
-    Ok(())
+const FHBIN_HEADER: [u8; 10] = [b'F', b'H', b'B', b'2', 2, 0, 0, 0, 0, 0];
+
+fn push_varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
 }
 
-fn encode_borrowed_bin(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EncodeError> {
-    let mut builder = fh_data::DocBuilder::with_source(bytes);
-    builder.bytes_borrowed(bytes)?;
-    let doc = builder.finish()?;
+fn finish_scalar(out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    let node_len = out.len().saturating_sub(FHBIN_HEADER.len());
+    match u32::try_from(node_len) {
+        Ok(n) => {
+            out[6..10].copy_from_slice(&n.to_le_bytes());
+            Ok(())
+        }
+        Err(_) => {
+            out.clear();
+            Err(EncodeError::Other("fhbin encode length overflow".into()))
+        }
+    }
+}
+
+fn encode_text(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EncodeError> {
     out.clear();
     out.reserve(bytes.len().saturating_add(32));
-    doc.encode_fhbin_into(out)?;
-    Ok(())
+    out.extend_from_slice(&FHBIN_HEADER);
+    if bytes.len() <= 15 {
+        out.push(0x09 + bytes.len() as u8);
+    } else {
+        out.push(0x05);
+        push_varint(bytes.len() as u64, out);
+    }
+    out.extend_from_slice(bytes);
+    finish_scalar(out)
+}
+
+fn encode_bin(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EncodeError> {
+    out.clear();
+    out.reserve(bytes.len().saturating_add(32));
+    out.extend_from_slice(&FHBIN_HEADER);
+    if bytes.len() <= 15 {
+        out.push(0x19 + bytes.len() as u8);
+    } else {
+        out.push(0x06);
+        push_varint(bytes.len() as u64, out);
+    }
+    out.extend_from_slice(bytes);
+    finish_scalar(out)
+}
+
+fn encode_int_scalar(out: &mut Vec<u8>, v: i64) -> Result<(), EncodeError> {
+    out.clear();
+    out.reserve(24);
+    out.extend_from_slice(&FHBIN_HEADER);
+    let fix = v.wrapping_add(32) as u64;
+    if fix <= 159 {
+        out.push(0x49 + fix as u8);
+    } else {
+        out.push(0x03);
+        let z = (v.wrapping_shl(1) ^ (v >> 63)) as u64;
+        push_varint(z, out);
+    }
+    finish_scalar(out)
+}
+
+fn encode_bool_scalar(out: &mut Vec<u8>, v: bool) -> Result<(), EncodeError> {
+    out.clear();
+    out.reserve(16);
+    out.extend_from_slice(&FHBIN_HEADER);
+    out.push(if v { 0x02 } else { 0x01 });
+    finish_scalar(out)
+}
+
+fn encode_f64_scalar(out: &mut Vec<u8>, v: f64) -> Result<(), EncodeError> {
+    out.clear();
+    out.reserve(24);
+    out.extend_from_slice(&FHBIN_HEADER);
+    out.push(0x04);
+    out.extend_from_slice(&v.to_le_bytes());
+    finish_scalar(out)
 }
 
 impl Encode for String {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_borrowed_text(out, self.as_str())
+        encode_text(out, self.as_bytes())
     }
 }
 
 impl Encode for str {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_borrowed_text(out, self)
+        encode_text(out, self.as_bytes())
     }
 }
 
@@ -322,13 +364,13 @@ impl DecodeOwned for String {
 
 impl Encode for Vec<u8> {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_borrowed_bin(out, self.as_slice())
+        encode_bin(out, self.as_slice())
     }
 }
 
 impl Encode for [u8] {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_borrowed_bin(out, self)
+        encode_bin(out, self)
     }
 }
 
@@ -379,28 +421,92 @@ impl DecodeOwned for () {
 mod tests {
     use super::*;
 
-    #[test]
-    fn borrowed_builtin_encoding_matches_owned() {
-        let s = "borrowed-text-".repeat(300);
-        let mut owned = Vec::new();
+    fn owned_text(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
         let mut b = fh_data::DocBuilder::new();
-        b.str(&s).unwrap();
+        b.str(s).unwrap();
         let d = b.finish().unwrap();
-        d.encode_fhbin_into(&mut owned).unwrap();
-        let mut got = Vec::new();
-        s.encode(&mut got).unwrap();
-        assert_eq!(got, owned);
-        assert_eq!(String::decode(&got).unwrap(), s);
+        d.encode_fhbin_into(&mut out).unwrap();
+        out
+    }
 
-        let bin: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-        let mut owned_bin = Vec::new();
+    fn owned_bin(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
         let mut b = fh_data::DocBuilder::new();
-        b.bytes(&bin).unwrap();
+        b.bytes(bytes).unwrap();
         let d = b.finish().unwrap();
-        d.encode_fhbin_into(&mut owned_bin).unwrap();
-        let mut got_bin = Vec::new();
-        bin.encode(&mut got_bin).unwrap();
-        assert_eq!(got_bin, owned_bin);
-        assert_eq!(Vec::<u8>::decode(&got_bin).unwrap(), bin);
+        d.encode_fhbin_into(&mut out).unwrap();
+        out
+    }
+
+    fn owned_int(v: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut b = fh_data::DocBuilder::new();
+        b.int(v).unwrap();
+        let d = b.finish().unwrap();
+        d.encode_fhbin_into(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn direct_scalar_encoding_matches_owned() {
+        for len in [0usize, 1, 15, 16, 127, 128, 300, 4096] {
+            let s = "a".repeat(len);
+            let mut got = Vec::new();
+            s.encode(&mut got).unwrap();
+            assert_eq!(got, owned_text(&s), "text len {len}");
+            assert_eq!(String::decode(&got).unwrap(), s);
+
+            let bin: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut got = Vec::new();
+            bin.encode(&mut got).unwrap();
+            assert_eq!(got, owned_bin(&bin), "bin len {len}");
+            assert_eq!(Vec::<u8>::decode(&got).unwrap(), bin);
+        }
+        let unicode = "hello-世界-".repeat(40);
+        let mut got = Vec::new();
+        unicode.encode(&mut got).unwrap();
+        assert_eq!(got, owned_text(&unicode));
+        assert_eq!(String::decode(&got).unwrap(), unicode);
+
+        for v in [
+            i64::MIN,
+            i64::MIN + 1,
+            -33,
+            -32,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            16383,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            let mut got = Vec::new();
+            v.encode(&mut got).unwrap();
+            assert_eq!(got, owned_int(v), "int {v}");
+            assert_eq!(i64::decode(&got).unwrap(), v);
+        }
+        for v in [true, false] {
+            let mut got = Vec::new();
+            v.encode(&mut got).unwrap();
+            let mut owned = Vec::new();
+            let mut b = fh_data::DocBuilder::new();
+            b.bool(v).unwrap();
+            b.finish().unwrap().encode_fhbin_into(&mut owned).unwrap();
+            assert_eq!(got, owned);
+            assert_eq!(bool::decode(&got).unwrap(), v);
+        }
+        for v in [0.0f64, -1.5, f64::MIN_POSITIVE, f64::MAX] {
+            let mut got = Vec::new();
+            v.encode(&mut got).unwrap();
+            let mut owned = Vec::new();
+            let mut b = fh_data::DocBuilder::new();
+            b.dec(v).unwrap();
+            b.finish().unwrap().encode_fhbin_into(&mut owned).unwrap();
+            assert_eq!(got, owned);
+            assert_eq!(f64::decode(&got).unwrap(), v);
+        }
     }
 }
