@@ -709,7 +709,7 @@ impl ServerCall {
                 Some(status.message.clone())
             },
         ));
-        match &self.inner.backend {
+        let res = match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let _guard = b.send_lock.lock().await;
                 let status_bytes = Bytes::from(encoded_frame);
@@ -793,13 +793,35 @@ impl ServerCall {
                     });
                     &capped_payload
                 };
-                let res = b.finish_status(&self.inner, payload).await;
+                let timeout =
+                    tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(1000));
+                let res = match timeout {
+                    Some(limit) => {
+                        match tokio::time::timeout_at(limit, b.finish_status(&self.inner, payload))
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(RpcError::deadline_exceeded()),
+                        }
+                    }
+                    None => b.finish_status(&self.inner, payload).await,
+                };
                 if res.is_ok() {
                     self.inner.terminal_sent.store(true, Ordering::Release);
                 }
                 res
             }
+        };
+        if res.is_err() {
+            let reset = match status.code {
+                StatusCode::DeadlineExceeded => crate::proto::reset_code::DEADLINE_EXCEEDED,
+                StatusCode::Cancelled => crate::proto::reset_code::CANCELLED,
+                StatusCode::ResourceExhausted => crate::proto::reset_code::MESSAGE_TOO_LARGE,
+                _ => crate::proto::reset_code::INTERNAL,
+            };
+            self.abort_response(reset).await;
         }
+        res
     }
 
     pub(crate) fn terminal_sent_flag(&self) -> bool {
@@ -844,7 +866,7 @@ impl ServerCall {
     pub(crate) async fn abort_response(&self, code: u32) {
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
-                if !b.status_done.load(Ordering::Acquire) {
+                if !self.inner.terminal_sent.load(Ordering::Acquire) {
                     b.response.reset(code).await;
                 }
             }

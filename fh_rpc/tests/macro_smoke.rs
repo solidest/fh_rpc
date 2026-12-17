@@ -276,3 +276,54 @@ async fn macro_explicit_method_lifetime_declaration() {
     client.close().await;
     server.shutdown().await;
 }
+
+#[fh_rpc::service]
+pub trait RawMethodName {
+    async fn r#type(&self, req: i64) -> Result<i64, RpcError>;
+}
+
+struct RawMethodImpl;
+impl RawMethodName for RawMethodImpl {
+    async fn r#type(&self, req: i64) -> Result<i64, RpcError> {
+        Ok(req + 10)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macro_raw_method_identifier_uses_plain_route() {
+    let mut server = fh_rpc::Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fh_rpc::ServerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    register_raw_method_name(&mut server, RawMethodImpl).unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("RawMethodName", vec![addr]);
+    let mut cfg = fh_rpc::ClientConfig::default();
+    cfg.transport_mode = fh_rpc::TransportMode::Tcp;
+    cfg.resolver = resolver;
+    let client = fh_rpc::Client::new(cfg).await.unwrap();
+    let stub = RawMethodNameClient::new(client.handle());
+    let resp = tokio::time::timeout(Duration::from_secs(2), stub.r#type(5))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp, 15);
+    let bytes = client.handle().encode_request(&1i64).unwrap();
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.handle().call_unary_bytes(
+            "RawMethodName/type",
+            bytes,
+            fh_rpc::CallOptions::deadline(Duration::from_secs(2)),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(<i64 as fh_rpc::Decode>::decode(out.as_slice()).unwrap(), 11);
+    client.close().await;
+    server.shutdown().await;
+}

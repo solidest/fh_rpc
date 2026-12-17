@@ -289,10 +289,14 @@ impl ClientInner {
     ) {
         self.record_outcome(entry, result);
         if let Err(e) = result {
-            if kind == TransportKind::Ipc && e.code() == StatusCode::Unavailable {
+            if kind == TransportKind::Ipc
+                && e.code() == StatusCode::Unavailable
+                && e.origin() == crate::error::Origin::Transport
+            {
                 #[cfg(feature = "ipc")]
                 if let Some(rt) = &self.ipc {
-                    rt.clear_endpoint_pool(entry.addr().port());
+                    let addr = entry.addr();
+                    rt.clear_endpoint_pool((addr.ip().to_canonical(), addr.port()));
                 }
                 entry.set_transport(None);
             }
@@ -321,7 +325,8 @@ async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear
     }
     if clear_pending {
         let drained: Vec<_> = {
-            let mut pending = lock(&entry.pending_streams);
+            let current = entry.pending();
+            let mut pending = lock(&current);
             pending.drain().map(|(_, tx)| tx).collect()
         };
         for tx in drained {

@@ -426,18 +426,19 @@ fn bench_codec(c: &mut Criterion) {
             std::hint::black_box(d.node_count())
         });
     });
-    // Framework Encode/Decode wrappers (PRD 6.1 codec overhead vs fh_data).
+    // Actual RPC message encode/decode paths (PRD 6.1 overhead vs fh_data).
+    let encoded_bytes = Bytes::from(encoded.clone());
     group.bench_function("rpc_encode", |bencher| {
         bencher.iter(|| {
-            let mut out = Vec::with_capacity(encoded.len());
-            <fh_data::Doc<'_> as fh_rpc::Encode>::encode(&doc, &mut out).unwrap();
-            out
+            let out = encode_message(&doc, 64 * 1024 * 1024).unwrap();
+            std::hint::black_box(out)
         });
     });
     group.bench_function("rpc_decode", |bencher| {
         bencher.iter(|| {
-            let d: fh_data::Doc<'_> = fh_rpc::Decode::decode(&encoded).unwrap();
-            std::hint::black_box(d.node_count())
+            let payload = fh_rpc::message::OwnedPayload::from_bytes(encoded_bytes.clone());
+            let d: fh_rpc::DocBuf = fh_rpc::message::decode_owned_message(payload).unwrap();
+            std::hint::black_box(d.as_bytes().len())
         });
     });
     group.finish();

@@ -51,7 +51,7 @@ pub struct EndpointEntry {
     active_failures: AtomicU32,
     active_successes: AtomicU32,
     pub(crate) tcp_conn: tokio::sync::Mutex<EndpointConnState>,
-    pub(crate) pending_streams: PendingStreamMap,
+    pub(crate) pending_streams: Mutex<PendingStreamMap>,
 }
 
 impl EndpointEntry {
@@ -65,7 +65,7 @@ impl EndpointEntry {
             active_failures: AtomicU32::new(0),
             active_successes: AtomicU32::new(0),
             tcp_conn: tokio::sync::Mutex::new(EndpointConnState::Idle),
-            pending_streams: Arc::new(Mutex::new(HashMap::new())),
+            pending_streams: Mutex::new(Arc::new(Mutex::new(HashMap::new()))),
         }
     }
 
@@ -150,6 +150,26 @@ impl EndpointEntry {
         } else {
             false
         }
+    }
+}
+
+impl EndpointEntry {
+    pub(crate) fn pending(&self) -> PendingStreamMap {
+        let guard = self
+            .pending_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard)
+    }
+
+    pub(crate) fn reset_pending(&self) -> PendingStreamMap {
+        let fresh: PendingStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut guard = self
+            .pending_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::clone(&fresh);
+        fresh
     }
 }
 

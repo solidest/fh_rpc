@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.19 |
-| 文档版本 | v1.18 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.20 |
+| 文档版本 | v1.19 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -32,6 +32,7 @@
 | v1.16 | 2026-12-17 | 评审修复同步：标量快速解码增加规范编码校验（0x03 整数落 fixint 范围、0x05/0x06 长度 ≤15 时回退 fh_data）且 fixint 范围修正为 0x49..=0xe8；`fast_write_frame_refs` 部分写对 >128 KiB 批次完整物化并只写剩余字节，绝不返回未写回退；IPC 客户端在过期/关闭/失效槽位丢弃与检出为空时清理死节点及 inbox 缓存（空闲阈值 25 ms），跨进程崩溃测试使用确定性测试时钟并严格断言 Unavailable；门禁延迟/吞吐容差分离（1–100 µs 延迟 25% 或至多 40% 的 8 µs 抖动、吞吐 25%）；分散写上限统一文档为 32 帧；对应 PRD v1.17。 |
 | v1.17 | 2026-12-17 | 全量评审修复实现同步：TCP 接收窗/重组缓冲以声明窗口为硬上限（流内帧总长超窗返回 `ResourceExhausted`），发送信用改由 `CreditGuard` 原子预留/提交/退款，写任务在关闭通知/写超时下取消并唤醒 PONG 等待，协议错误先刷新 GOAWAY 再关闭连接，移除错误流的 GOAWAY 校验；客户端 `CallState`/挂起流 RAII 清理、`Client::close`/刷新/Drop 唤醒挂起流、连接关闭竞态检查；服务端校验调用模式匹配、截止时间优先于就绪 handler、unary 错误状态丢弃缓冲响应；IPC 信用上限钳制、控制同步发送重试、发布者活性检测、首样本未知信封版本 `Unimplemented` 与响应 PREAMBLE 错误发送 `CANCEL`、拒绝并发限流；隐藏 `Preamble`/`TraceContext` 导出；内置整数与 serde 数值范围/单字符校验拒绝截断；宏支持显式方法生命周期、生成分发生命周期省略并严格校验属性与 `register_fn`；`RequestSink` 可由 `BidiCall::into_request_sink` 获取并支持 `cancel`；未知 reset 码映射 `Unknown` 保留原码；`CancelToken` 改每令牌 `Notify`；ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片；门禁增加绝对目标/编解码相对比/缺失损坏基线失败/PR 运行；对应 PRD v1.18。 |
 | v1.18 | 2026-12-17 | 二次评审修复实现同步：TCP 重组等待时强制刷出半窗口信用消除大帧死锁；`wait_reset` 监听请求流 reset/REFUSED 唤醒流式调用；open-stream 记录 `open_sent` 避免取消时对未打开流发送 RESET 并守卫 OPEN 取消泄漏；终态 STATUS 发送按截止时间/500 ms 有界，`fail_with_goaway` 100 ms 有界；部分写任务重新检查关闭状态；重组缓冲合并小 chunk 防元数据放大，重置清空 assembler；已退休流按单调流 ID 范围判定迟到帧；GOAWAY 后新 `STREAM_OPEN` 仅拒绝该流；`local_fin` 预留在取消时回滚；IPC 预编码/STATUS 受 `sample_payload_limit` 约束（配置下限 522），错误路径标记不可复用并发送 CANCEL，peer-death 启动宽限，命名空间/slot 键包含端点地址（通配绑定回落 `any`），拒绝路径有界排队/排空，活动中流不受 slot 空闲超时影响；健康探测不产生 `call.error`；`RequestSink` 无 `ServerMessage` 约束且 `finish` 正常终结；serde map key/unit/enum 与 `()` 旧空载荷兼容；宏 `&self` 校验与 raw 标识符支持；门禁不自动覆盖基线；对应 PRD v1.19。 |
+| v1.19 | 2026-12-17 | 第三轮评审修复同步：TCP 读任务在所有入站控制响应使用非阻塞/异步入队并在可能 await 前唤醒数据 waker；服务端终态发送失败由 `finish_status` 统一 abort/reset，Done Span 需 `terminal_sent`；释放服务端入站流发送 `STOP_SENDING`；客户端流式请求流 `finish` 保留 reset 可观测性；流式响应先解码再标记调用完成；IPC 信用在接收队列为空时冲刷、拒绝等待有界、控制发送重试至 slot 关闭、按端点键清理缓存、未知控制版本映射 UNIMPLEMENTED；客户端 pending 表按连接代隔离；宏 raw 方法名与 `ServerMessage::Owned`、类型路径校验；门禁损坏基线严格拒绝且不自动覆盖、CI PR 基线策略；codec 基准增加实际消息路径。对应 PRD v1.20。 |
 
 ---
 
@@ -1343,7 +1344,7 @@ struct EndpointEntry {
 |---|---|---|
 | 空闲端点 | `Server`/`Client` 仅持有 `TcpListener`/可选 iceoryx2 端点句柄、注册表、配置、LB/Resolver/选择器状态；无预分配大缓冲（IPC slot 池按需创建，受 `max_concurrent_channels` 约束；inbox 发现连接表受 `max_inbox_publishers` 约束；数据服务借用样本受 `max_borrowed_samples` 约束）；空闲控制轮询指数退避 | 空闲端点 < 256 KB（实测：TCP ~13.8 KB，IPC 服务端+客户端 ~231.8 KB，不含进程外共享内存）；空闲 CPU ≤ 2%（实测 ~0–1.33%） |
 | IPC 活跃 slot | 每个 slot 的 iceoryx2 服务/端口与样本连接表受 `max_borrowed_samples`（数据 16 / 控制 4）与 `channel_queue_capacity` 约束 | 每活跃调用 slot（客户端+服务端）≤ 4 MiB（实测 ~4.14 MB，确定性 9 并发 hold 采样） |
-| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.2 / ~11.0 次） |
+| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.2 / ~11.0 次；第三轮修复后保持门禁预算） |
 | 编码缓冲 | 一元调用将 PREAMBLE/MESSAGE/STATUS 等帧合并为单次写入批次；后续可复用连接/任务级 `BufferPool`（`Vec<u8>`） | 稳态尽量 0 新增（当前每批次分配，偏差见基准报告） |
 | 解码 | `Doc`/`DocBuf` 零拷贝借用 `Bytes` 帧负载，无中间 `Vec` | 0 拷贝 |
 | 帧读缓冲 | 多路复用层读任务将 `STREAM_DATA` 载荷以 `Bytes` 片段挂入逻辑流的受窗口约束缓冲；流内帧读取直接消费片段，跨片段帧用 `BytesMut` 拼接一次 | 仅跨片段时 1 次 |

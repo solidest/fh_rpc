@@ -389,6 +389,7 @@ pub(crate) fn validate_encoded_message_frame(
 
 /// Decode owned payload into a client-facing message type.
 #[doc(hidden)]
+#[inline]
 pub fn decode_owned_message<T: DecodeOwned>(
     payload: OwnedPayload,
 ) -> Result<T, crate::error::RpcError> {

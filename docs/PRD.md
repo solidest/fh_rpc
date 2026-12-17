@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.19 |
+| 文档版本 | v1.20 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.18）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.19）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -37,6 +37,7 @@
 | v1.17 | 2026-12-17 | 评审修复同步：标量快速解码拒绝非规范 FhBin 编码（短长度必须短标签、fixint 范围必须 fixint）并修正 fixint 快速范围为 `0x49..=0xe8`；TCP 分散写部分写在 >128 KiB 批次下只发送剩余字节避免重复；IPC 客户端在丢弃过期/关闭/失效槽位及检出返回 None 时触发死节点清理与 inbox 缓存清理（空闲阈值 25 ms），跨进程崩溃测试改为确定性测试时钟并严格断言 `Unavailable`；门禁延迟/吞吐容差分离（吞吐 25% 相对容差，8 µs 抖动仅用于 1–100 µs 延迟且封顶 40%）；同步 CHANGELOG/README/CLAUDE/DESIGN 版本交叉引用与 32 帧分散写描述；与 DESIGN v1.16 交叉引用一致。 |
 | v1.18 | 2026-12-17 | 全量评审修复同步：TCP 接收缓冲与流内帧重组以声明的流/连接窗口为硬上限（单个流内帧超出窗口返回 `ResourceExhausted`）；发送信用以 RAII 守卫预留/提交/退款，取消与重置控制/信用归还取消安全；修复客户端 Drop/close/resolve 挂起流清理、服务端模式不匹配校验与截止时间优先级、未知 reset 码映射 `Unknown` 并保留原始码值；IPC 增加信用上限钳制、控制同步重试、发布者活性检测、未知信封版本 `Unimplemented` 与 PREAMBLE 错误发送 `CANCEL`；隐藏 `Preamble`/`TraceContext` 公共导出；整数与 serde 数值范围校验拒绝截断；宏支持显式方法生命周期并严格校验属性与 `register_fn`；tracing ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片刷新避免无界物化；门禁增加 PRD 绝对目标、编解码相对 80% 基线与缺失/损坏基线判定并在 PR 运行；与 DESIGN v1.17 交叉引用一致。 |
 | v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
+| v1.20 | 2026-12-17 | 第三轮全量评审修复同步：TCP 读任务控制帧响应改非阻塞入队并在转交流前唤醒数据 waker，消除队列满背压死锁；服务端终态 STATUS 失败/超时后自动 reset/abort 且 Done Span 以实际 terminal_sent 判定成功；服务端早退/拒绝释放入站流发送 `STOP_SENDING`；流式 `finish` 在请求流保持 reset 可观测性并容忍对端 `STOP_SENDING`；IPC 信用/接收队列在空闲时冲刷挂起信用解决两端容量不一致死锁，请求队列拒绝等待有界且随关闭退出；客户端流式 IPC 失败收敛 slot/transport 缓存并区分远端与传输 `Unavailable`；Macro raw 方法路由与 `ServerMessage::Owned` 映射、`&self` 校验；基准门禁强化损坏 baseline、并发延迟阈值、PR 基线策略，codec 增加实际消息路径基准；文档与实现同步。 |
 
 ---
 

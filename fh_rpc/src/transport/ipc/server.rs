@@ -195,6 +195,9 @@ async fn accept_loop(
     let reject_limit = Arc::new(tokio::sync::Semaphore::new(
         config.max_concurrent_channels.max(1),
     ));
+    let reject_waiters = Arc::new(tokio::sync::Semaphore::new(
+        config.max_concurrent_channels.max(1),
+    ));
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -244,17 +247,29 @@ async fn accept_loop(
                         });
                     }
                     None => {
+                        let Ok(waiter) = Arc::clone(&reject_waiters).try_acquire_owned() else {
+                            tracing::error!(
+                                target: "fh_rpc",
+                                "IPC reject queue full; dropping discovery"
+                            );
+                            continue;
+                        };
                         let sem = Arc::clone(&reject_limit);
                         let node = Arc::clone(&node);
                         let cfg = config.clone();
                         let shutdown = Arc::clone(&shutdown);
                         tokio::spawn(async move {
-                            let Ok(_permit) = sem.acquire_owned().await else {
-                                return;
+                            let _waiter = waiter;
+                            let permit = loop {
+                                if shutdown.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                match Arc::clone(&sem).try_acquire_owned() {
+                                    Ok(p) => break p,
+                                    Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                                }
                             };
-                            if shutdown.load(Ordering::Acquire) {
-                                return;
-                            }
+                            let _permit = permit;
                             reject_channel(node, cfg, bind_ip, port, discovery, shutdown).await;
                         });
                     }
@@ -994,7 +1009,12 @@ impl IpcServerBackend {
                 let core = Arc::clone(&self.core);
                 let bytes = env.to_vec();
                 handle.spawn(async move {
-                    let _ = send_sample_bytes(&core.s2c_pub, &bytes).await;
+                    while !core.closed.load(Ordering::Acquire) {
+                        if send_sample_bytes(&core.s2c_pub, &bytes).await.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 });
             }
         }
@@ -1125,6 +1145,10 @@ impl IpcServerBackend {
                     }
                 }
                 Ok(None) => {
+                    let pending = self.call.pending_req_credit.swap(0, Ordering::AcqRel);
+                    if pending > 0 {
+                        self.send_control_sync(ControlMessage::credit(pending));
+                    }
                     if self.call.ctl_state.is_remote_fin() {
                         // FIN control and request data use independent IPC
                         // channels; re-check the request queue once so a frame
@@ -1349,6 +1373,7 @@ impl IpcServerBackend {
 
     pub(crate) async fn abort_response(&self, code: u32) {
         self.send_control_sync(ControlMessage::stop_sending(code));
+        self.send_control_sync(ControlMessage::fin());
     }
 
     pub(crate) fn is_peer_cancelled(&self) -> bool {
@@ -1667,15 +1692,40 @@ async fn run_ipc_pipeline(
     }
 
     if mode != CallMode::Unary {
-        if let Ok(frame) = encode_response_preamble(mode.as_u8(), call_id, deadline) {
-            if backend
+        let ok = match encode_response_preamble(mode.as_u8(), call_id, deadline) {
+            Ok(frame) => backend
                 .send_frame_bytes_best_effort(&frame, Duration::from_millis(500))
                 .await
-                .is_err()
-            {
-                drop(endpoint_permit);
-                return;
-            }
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !ok {
+            send_error_response(
+                &backend,
+                mode,
+                call_id,
+                deadline,
+                StatusCode::Internal,
+                "failed to send response preamble",
+                &limits,
+            )
+            .await;
+            trace::finish_span(
+                &span,
+                event_level,
+                trace::FinishInfo {
+                    code: StatusCode::Internal,
+                    raw_code: StatusCode::Internal.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("failed to send response preamble".into()),
+                    cancelled: false,
+                },
+            );
+            drop(endpoint_permit);
+            return;
         }
     }
 
@@ -1714,7 +1764,7 @@ async fn run_ipc_pipeline(
                 let _ = call.finish_ok().await;
             }
             let (code, raw, reason) = call.terminal_status_info();
-            let success = code == StatusCode::Ok;
+            let success = code == StatusCode::Ok && call.terminal_sent_flag();
             trace::finish_span(
                 call.span(),
                 call.event_level(),
@@ -1759,6 +1809,9 @@ async fn run_ipc_pipeline(
                 .peer_reset_code()
                 .map(RpcError::from_reset_code)
                 .unwrap_or_else(RpcError::cancelled);
+            if !call.status_done_flag() && err.code() == StatusCode::Unimplemented {
+                let _ = call.finish_error(&err).await;
+            }
             trace::finish_span(
                 call.span(),
                 call.event_level(),

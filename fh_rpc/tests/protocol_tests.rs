@@ -59,7 +59,10 @@ async fn read_mux_frame(stream: &mut TcpStream) -> Option<MuxFrame> {
     header.validate().ok()?;
     let mut payload = vec![0u8; header.payload_len as usize];
     if !payload.is_empty() {
-        stream.read_exact(&mut payload).await.ok()?;
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut payload))
+            .await
+            .ok()?
+            .ok()?;
     }
     MuxFrame::decode_body(&header, &payload).ok()
 }
@@ -70,22 +73,20 @@ async fn send_mux(stream: &mut TcpStream, frame: &MuxFrame) {
 }
 
 async fn expect_closed(stream: &mut TcpStream) {
-    let mut b = [0u8; 1];
-    let res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut b)).await;
-    match res {
-        Ok(Ok(0)) | Ok(Err(_)) => {}
-        Ok(Ok(_)) => {
-            // Drain until EOF (e.g. GOAWAY may precede close).
-            let mut buf = [0u8; 64];
-            loop {
-                match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) => break,
-                    Ok(Ok(_)) => continue,
-                    Err(_) => break,
-                }
-            }
+    let deadline = tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(2))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!("connection was not closed before deadline");
         }
-        Err(_) => panic!("connection was not closed"),
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(_)) => continue,
+            Err(_) => panic!("connection was not closed before deadline"),
+        }
     }
 }
 

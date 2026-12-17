@@ -118,9 +118,18 @@ async fn send_status_and_fin(
     let frame = Frame::status(Bytes::from(payload))
         .encode()
         .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
-    stream.send_bytes(Bytes::from(frame)).await?;
-    stream.finish().await?;
-    Ok(())
+    let fut = async {
+        stream.send_bytes(Bytes::from(frame)).await?;
+        stream.finish().await?;
+        Ok::<(), RpcError>(())
+    };
+    match tokio::time::timeout(std::time::Duration::from_millis(500), fut).await {
+        Ok(r) => r,
+        Err(_) => {
+            stream.reset(reset_code::INTERNAL).await;
+            Err(RpcError::deadline_exceeded())
+        }
+    }
 }
 
 fn response_preamble_frame(
@@ -167,11 +176,16 @@ async fn handle_unimplemented(
             if let Ok(encoded) = pre.encode() {
                 let flags = if pre.trace_context.is_some() { 0x02 } else { 0 };
                 if let Ok(frame) = Frame::preamble(flags, Bytes::from(encoded)).encode() {
-                    let _ = response.send_bytes(Bytes::from(frame)).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        response.send_bytes(Bytes::from(frame)),
+                    )
+                    .await;
                 }
             }
             let _ = send_status_and_fin(&response, StatusCode::Unimplemented, msg, limits).await;
-            response.finish().await.ok();
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), response.finish())
+                .await;
             response.release().await;
         }
         Err(_) => {
@@ -257,50 +271,59 @@ async fn handle_incoming_stream(
                 return;
             }
         };
-        let opened = stream
-            .connection()
-            .open_stream_batch_split(StreamKind::Uni, [pre], false)
-            .await;
-        match opened {
-            Ok(crate::mux::conn::OpenBatch::Ready(resp)) => Some(resp),
-            Ok(crate::mux::conn::OpenBatch::Pending(resp, rx)) => {
-                let ack = rx.await.map_err(|_| {
-                    RpcError::local_message(StatusCode::Unavailable, "mux writer dropped frame")
-                });
-                match ack {
-                    Ok(Ok(())) => Some(resp),
-                    Ok(Err(e)) | Err(e) => {
-                        let code = reset_code_for_rpc(&e);
-                        stream.reset(code).await;
+        let open_fut = async {
+            let opened = stream
+                .connection()
+                .open_stream_batch_split(StreamKind::Uni, [pre], false)
+                .await?;
+            match opened {
+                crate::mux::conn::OpenBatch::Ready(resp) => Ok(resp),
+                crate::mux::conn::OpenBatch::Pending(resp, rx) => match rx.await {
+                    Ok(Ok(())) => Ok(resp),
+                    Ok(Err(e)) => {
                         resp.release().await;
-                        stream.release().await;
-                        return;
+                        Err(e)
                     }
-                }
-            }
-            Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
-                match stream.connection().open_stream(StreamKind::Uni).await {
-                    Ok(resp) => {
-                        let pre = frames.into_iter().next().unwrap_or_default();
-                        if !pre.is_empty() {
-                            if let Err(e) = resp.send_bytes(pre).await {
-                                let code = reset_code_for_rpc(&e);
-                                stream.reset(code).await;
-                                resp.release().await;
-                                stream.release().await;
-                                return;
-                            }
+                    Err(_) => {
+                        resp.release().await;
+                        Err(RpcError::local_message(
+                            StatusCode::Unavailable,
+                            "mux writer dropped frame",
+                        ))
+                    }
+                },
+                crate::mux::conn::OpenBatch::Fallback(frames) => {
+                    let resp = stream.connection().open_stream(StreamKind::Uni).await?;
+                    let pre = frames.into_iter().next().unwrap_or_default();
+                    if !pre.is_empty() {
+                        if let Err(e) = resp.send_bytes(pre).await {
+                            resp.release().await;
+                            return Err(e);
                         }
-                        Some(resp)
                     }
-                    Err(e) => {
-                        let code = reset_code_for_rpc(&e);
-                        stream.reset(code).await;
-                        stream.release().await;
-                        return;
-                    }
+                    Ok(resp)
                 }
             }
+        };
+        let reset_wait = stream.wait_reset();
+        tokio::pin!(reset_wait);
+        let deadline_fut = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let opened = tokio::select! {
+            biased;
+            _ = deadline_fut => Err(RpcError::deadline_exceeded()),
+            r = &mut reset_wait => Err(match r {
+                Ok(code) => RpcError::from_reset_code(code),
+                Err(e) => e,
+            }),
+            r = open_fut => r,
+        };
+        match opened {
+            Ok(resp) => Some(resp),
             Err(e) => {
                 let code = reset_code_for_rpc(&e);
                 stream.reset(code).await;
@@ -550,7 +573,7 @@ async fn handle_incoming_stream(
                 let _ = call.finish_ok().await;
             }
             let (code, raw, reason) = call.terminal_status_info();
-            let success = code == StatusCode::Ok;
+            let success = code == StatusCode::Ok && call.terminal_sent_flag();
             trace::finish_span(
                 call.span(),
                 call.event_level(),
@@ -595,6 +618,9 @@ async fn handle_incoming_stream(
                 .peer_reset_code()
                 .map(RpcError::from_reset_code)
                 .unwrap_or_else(RpcError::cancelled);
+            if !call.status_done_flag() && err.code() == StatusCode::Unimplemented {
+                let _ = call.finish_error(&err).await;
+            }
             trace::finish_span(
                 call.span(),
                 call.event_level(),

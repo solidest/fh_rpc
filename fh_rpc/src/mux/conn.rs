@@ -77,6 +77,7 @@ struct CreditGuard {
     stream_credit: u32,
     conn_credit: u32,
     finish: bool,
+    mark_opened: bool,
     committed: bool,
 }
 
@@ -88,6 +89,7 @@ impl CreditGuard {
             stream_credit,
             conn_credit,
             finish: false,
+            mark_opened: false,
             committed: false,
         }
     }
@@ -97,8 +99,19 @@ impl CreditGuard {
         self
     }
 
+    fn mark_opened(mut self) -> Self {
+        self.mark_opened = true;
+        self
+    }
+
     fn commit(&mut self) {
         self.committed = true;
+        if self.mark_opened {
+            let mut st = lock(&self.conn.state);
+            if let Some(stream) = st.streams.get_mut(&self.stream_id) {
+                stream.opened = true;
+            }
+        }
     }
 }
 
@@ -120,6 +133,34 @@ impl Drop for CreditGuard {
         }
         drop(st);
         self.conn.notify.notify_waiters();
+    }
+}
+
+struct LocalFinGuard<'a> {
+    stream: &'a MuxStream,
+    armed: bool,
+}
+
+impl<'a> LocalFinGuard<'a> {
+    fn new(stream: &'a MuxStream) -> Self {
+        LocalFinGuard {
+            stream,
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LocalFinGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut st = lock(&self.stream.conn.inner.state);
+            if let Some(s) = st.streams.get_mut(&self.stream.id) {
+                s.local_fin = false;
+            }
+        }
     }
 }
 
@@ -388,6 +429,7 @@ struct StreamState {
     remote_fin: bool,
     reset: Option<u32>,
     stop_sending: Option<u32>,
+    opened: bool,
     recv_buf: ChunkQueue,
     assembler: FrameAssembler,
     recv_window: RecvWindow,
@@ -398,7 +440,19 @@ struct StreamState {
 
 impl StreamState {
     fn terminal(&self) -> bool {
-        self.reset.is_some() || (self.local_fin && self.remote_fin)
+        if self.reset.is_some() {
+            return true;
+        }
+        match self.kind {
+            StreamKind::Uni => {
+                if self.local_initiator {
+                    self.local_fin
+                } else {
+                    self.remote_fin
+                }
+            }
+            StreamKind::Bidi => self.local_fin && self.remote_fin,
+        }
     }
 }
 
@@ -1039,6 +1093,39 @@ impl MuxConn {
         Self::await_ack(rx).await
     }
 
+    async fn send_fin_frame_ack(
+        self: &Arc<Self>,
+        stream_id: u64,
+        fin: &mut LocalFinGuard<'_>,
+    ) -> Result<(), RpcError> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let frame = MuxFrame::StreamFin { stream_id };
+        if let Some(wire) = encode_refs_wire(&[&frame]) {
+            match self.fast_write_wire(wire)? {
+                FastOutcome::Done => {
+                    fin.disarm();
+                    return Ok(());
+                }
+                FastOutcome::Pending(rx) => {
+                    fin.disarm();
+                    return Self::await_ack(rx).await;
+                }
+                FastOutcome::Fallback => {}
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send_outbound(Outbound::single(frame, Some(tx)))
+            .await
+            .map_err(|_| {
+                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("mux writer closed")
+            })?;
+        fin.disarm();
+        Self::await_ack(rx).await
+    }
+
     async fn enqueue_frames_ack(
         &self,
         frames: Vec<MuxFrame>,
@@ -1255,7 +1342,7 @@ fn allocate_stream_locked(
     let active_outgoing = st
         .streams
         .values()
-        .filter(|s| s.local_initiator && !s.terminal())
+        .filter(|s| s.local_initiator && s.reset.is_none())
         .count() as u32;
     if active_outgoing >= st.peer_max_incoming_streams {
         return Err(
@@ -1315,6 +1402,7 @@ fn allocate_stream_locked(
             remote_fin: false,
             reset: None,
             stop_sending: None,
+            opened: false,
             recv_buf: ChunkQueue::default(),
             assembler: FrameAssembler::default(),
             recv_window: RecvWindow::new(stream_recv_window),
@@ -1475,6 +1563,12 @@ impl MuxConnection {
                 kind,
             })
             .await?;
+        {
+            let mut st = lock(&self.inner.state);
+            if let Some(s) = st.streams.get_mut(&id) {
+                s.opened = true;
+            }
+        }
         open_guard.disarm();
         Ok(Arc::new(MuxStream {
             conn: self.clone(),
@@ -1482,7 +1576,6 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
-            open_sent: AtomicBool::new(true),
         }))
     }
 
@@ -1503,7 +1596,6 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
-            open_sent: AtomicBool::new(false),
         });
         let total: usize = payload_frames
             .iter()
@@ -1515,7 +1607,8 @@ impl MuxConnection {
         let mut guard = match reserved {
             Ok(true) => Some(
                 CreditGuard::new(Arc::clone(&self.inner), id, total as u32, total as u32)
-                    .with_finish(finish),
+                    .with_finish(finish)
+                    .mark_opened(),
             ),
             Ok(false) => None,
             Err(err) => {
@@ -1524,6 +1617,7 @@ impl MuxConnection {
             }
         };
         let Some(guard_ref) = guard.as_mut() else {
+            let mut open_mark = CreditGuard::new(Arc::clone(&self.inner), id, 0, 0).mark_opened();
             if let Err(err) = self
                 .inner
                 .send_frame_ack(
@@ -1531,14 +1625,13 @@ impl MuxConnection {
                         stream_id: id,
                         kind,
                     },
-                    None,
+                    Some(&mut open_mark),
                 )
                 .await
             {
                 self.inner.remove_failed_stream(id);
                 return Err(err);
             }
-            stream.open_sent.store(true, Ordering::Release);
             for frame in payload_frames {
                 stream.send_bytes(frame).await?;
             }
@@ -1573,7 +1666,6 @@ impl MuxConnection {
                 self.inner.remove_failed_stream(id);
                 return Err(err);
             }
-            stream.open_sent.store(true, Ordering::Release);
             return Ok(stream);
         }
         let mut frames = Vec::with_capacity(non_empty + usize::from(finish) + 2);
@@ -1608,7 +1700,6 @@ impl MuxConnection {
             self.inner.remove_failed_stream(id);
             return Err(err);
         }
-        stream.open_sent.store(true, Ordering::Release);
         Ok(stream)
     }
 
@@ -1650,7 +1741,8 @@ impl MuxConnection {
             }
             let chunk_limit = st.max_mux_frame_payload.max(1);
             let guard = CreditGuard::new(Arc::clone(&self.inner), id, total as u32, total as u32)
-                .with_finish(finish);
+                .with_finish(finish)
+                .mark_opened();
             (id, chunk_limit, guard)
         };
         let stream = Arc::new(MuxStream {
@@ -1659,7 +1751,6 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
-            open_sent: AtomicBool::new(false),
         });
         let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
         let use_small = non_empty + 1 + usize::from(finish) <= SMALL_FRAMES
@@ -1687,12 +1778,10 @@ impl MuxConnection {
                     match self.inner.fast_write_wire(wire)? {
                         FastOutcome::Done => {
                             guard.commit();
-                            stream.open_sent.store(true, Ordering::Release);
                             return Ok(OpenBatch::Ready(stream));
                         }
                         FastOutcome::Pending(rx) => {
                             guard.commit();
-                            stream.open_sent.store(true, Ordering::Release);
                             return Ok(OpenBatch::Pending(stream, rx));
                         }
                         FastOutcome::Fallback => {}
@@ -1702,7 +1791,6 @@ impl MuxConnection {
             return match self.inner.enqueue_small_ack(small).await {
                 Ok(rx) => {
                     guard.commit();
-                    stream.open_sent.store(true, Ordering::Release);
                     Ok(OpenBatch::Pending(stream, rx))
                 }
                 Err(err) => {
@@ -1754,12 +1842,10 @@ impl MuxConnection {
             match outcome {
                 Some(FastOutcome::Done) => {
                     guard.commit();
-                    stream.open_sent.store(true, Ordering::Release);
                     return Ok(OpenBatch::Ready(stream));
                 }
                 Some(FastOutcome::Pending(rx)) => {
                     guard.commit();
-                    stream.open_sent.store(true, Ordering::Release);
                     return Ok(OpenBatch::Pending(stream, rx));
                 }
                 _ => {}
@@ -1768,7 +1854,6 @@ impl MuxConnection {
         match self.inner.enqueue_frames_ack(frames).await {
             Ok(rx) => {
                 guard.commit();
-                stream.open_sent.store(true, Ordering::Release);
                 Ok(OpenBatch::Pending(stream, rx))
             }
             Err(err) => {
@@ -1963,9 +2048,6 @@ pub struct MuxStream {
     kind: StreamKind,
     local_initiator: bool,
     released: AtomicBool,
-    /// True once the local STREAM_OPEN has been committed to the wire/queue.
-    /// Drop/cancel must not emit STREAM_RESET for a stream the peer never saw.
-    open_sent: AtomicBool,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -1996,6 +2078,16 @@ impl MuxStream {
     }
 
     /// Reset error code if this stream was reset/stopped, if any.
+    pub fn stop_sending_code(&self) -> Option<u32> {
+        let st = lock(&self.conn.inner.state);
+        st.streams.get(&self.id).and_then(|s| s.stop_sending)
+    }
+
+    pub fn was_reset(&self) -> bool {
+        let st = lock(&self.conn.inner.state);
+        st.streams.get(&self.id).is_none_or(|s| s.reset.is_some())
+    }
+
     pub fn reset_code(&self) -> Option<u32> {
         let st = lock(&self.conn.inner.state);
         st.streams
@@ -2010,6 +2102,20 @@ impl MuxStream {
             .get(&self.id)
             .map(|s| s.remote_fin)
             .unwrap_or(true)
+    }
+
+    pub(crate) fn has_pending_inbound(&self) -> bool {
+        let st = lock(&self.conn.inner.state);
+        st.streams.get(&self.id).is_some_and(|s| {
+            !s.recv_buf.is_empty() || s.assembler.queued > 0 || s.assembler.header.is_some()
+        })
+    }
+
+    fn is_opened(&self) -> bool {
+        let st = lock(&self.conn.inner.state);
+        st.streams
+            .get(&self.id)
+            .is_some_and(|s| s.opened || s.remote_fin || s.local_fin)
     }
 
     pub fn attach_cancel(&self, handle: CancelHandle) {
@@ -2530,9 +2636,10 @@ impl MuxStream {
             }
             stream.local_fin = true;
         }
+        let mut fin_guard = LocalFinGuard::new(self);
         self.conn
             .inner
-            .send_frame_ack(MuxFrame::StreamFin { stream_id: self.id }, None)
+            .send_fin_frame_ack(self.id, &mut fin_guard)
             .await
     }
 
@@ -2547,7 +2654,7 @@ impl MuxStream {
             w.wake();
         }
         self.conn.inner.notify.notify_waiters();
-        if self.open_sent.load(Ordering::Acquire) {
+        if self.is_opened() {
             self.conn.inner.enqueue_control_sync(MuxFrame::StreamReset {
                 stream_id: self.id,
                 error_code: code,
@@ -2573,7 +2680,7 @@ impl MuxStream {
             w.wake();
         }
         self.conn.inner.notify.notify_waiters();
-        if self.open_sent.load(Ordering::Acquire) {
+        if self.is_opened() {
             self.conn.inner.enqueue_control_sync(MuxFrame::StopSending {
                 stream_id: self.id,
                 error_code: code,
@@ -2683,9 +2790,14 @@ impl MuxStream {
                     return Err(err.clone());
                 }
                 if let Some(stream) = st.streams.get(&self.id) {
-                    if let Some(code) = stream.reset.or(stream.stop_sending) {
+                    if let Some(code) = stream.reset {
                         return Ok(code);
                     }
+                } else if st.completed.contains_key(&self.id)
+                    || self.conn.inner.stream_is_retired(&st, self.id)
+                {
+                    return Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                        .with_message("stream closed"));
                 }
             }
             notified.await;
@@ -2825,16 +2937,22 @@ impl MuxStream {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (buffered, waker) = {
+        let (buffered, waker, stop_peer) = {
             let mut st = lock(&self.conn.inner.state);
             let mut buffered = 0u32;
             let mut waker = None;
+            let mut stop_peer = false;
             if let Some(stream) = st.streams.remove(&self.id) {
                 buffered = stream.recv_window.buffered();
                 let mut stream = stream;
                 waker = stream.recv_waker.take();
+                stop_peer = !self.conn.inner.is_client
+                    && !self.local_initiator
+                    && !stream.remote_fin
+                    && !stream.terminal();
                 stream.recv_window.discard();
                 stream.recv_buf.clear();
+                stream.assembler = FrameAssembler::default();
                 st.conn_recv_available = st
                     .conn_recv_available
                     .saturating_add(buffered)
@@ -2842,12 +2960,18 @@ impl MuxStream {
             }
             buffered = buffered.saturating_add(take_conn_credit_locked(&mut st, true));
             MuxConn::record_completed(&mut st, self.id);
-            (buffered, waker)
+            (buffered, waker, stop_peer)
         };
         if let Some(w) = waker {
             w.wake();
         }
         self.conn.inner.notify.notify_waiters();
+        if stop_peer {
+            self.conn.inner.enqueue_control_sync(MuxFrame::StopSending {
+                stream_id: self.id,
+                error_code: proto::reset_code::CANCELLED,
+            });
+        }
         if buffered > 0 {
             self.conn
                 .inner
@@ -2862,7 +2986,7 @@ impl MuxStream {
     /// STREAM_RESET, plus STOP_SENDING for bidirectional streams).
     pub fn cancel_sync(&self, code: u32) {
         self.cancel_direction_sync(code, true);
-        if self.kind == StreamKind::Bidi && self.open_sent.load(Ordering::Acquire) {
+        if self.kind == StreamKind::Bidi && self.is_opened() {
             self.conn.inner.enqueue_control_sync(MuxFrame::StopSending {
                 stream_id: self.id,
                 error_code: code,
@@ -2882,7 +3006,7 @@ impl MuxStream {
             w.wake();
         }
         self.conn.inner.notify.notify_waiters();
-        if self.open_sent.load(Ordering::Acquire) {
+        if self.is_opened() {
             if send_reset {
                 self.conn.inner.enqueue_control_sync(MuxFrame::StreamReset {
                     stream_id: self.id,
@@ -2932,6 +3056,7 @@ impl Drop for MuxStream {
                     waker = stream.recv_waker.take();
                     stream.recv_window.discard();
                     stream.recv_buf.clear();
+                    stream.assembler = FrameAssembler::default();
                 }
                 MuxConn::record_completed(&mut st, self.id);
                 drop(st);
@@ -2944,8 +3069,7 @@ impl Drop for MuxStream {
                 buffered = stream.recv_window.buffered();
                 let mut stream = stream;
                 waker = stream.recv_waker.take();
-                send_reset =
-                    self.open_sent.load(Ordering::Acquire) && !released && !stream.terminal();
+                send_reset = stream.opened && !released && !stream.terminal();
                 if send_reset {
                     stream.reset = Some(proto::reset_code::CANCELLED);
                 }
@@ -3185,7 +3309,7 @@ async fn handle_inbound_frame(
                 let active_remote = st
                     .streams
                     .values()
-                    .filter(|s| !s.local_initiator && !s.terminal())
+                    .filter(|s| !s.local_initiator && s.reset.is_none())
                     .count() as u32;
                 if after_goaway || active_remote >= st.local_max_incoming_streams {
                     MuxConn::record_completed(&mut st, stream_id);
@@ -3206,6 +3330,7 @@ async fn handle_inbound_frame(
                             assembler: FrameAssembler::default(),
                             recv_window: RecvWindow::new(stream_recv_window),
                             send_credit_stream: send_window,
+                            opened: true,
                             cancel: None,
                             recv_waker: None,
                         },
@@ -3214,11 +3339,10 @@ async fn handle_inbound_frame(
                 }
             }
             if refused {
-                conn.enqueue_control(MuxFrame::StreamReset {
+                conn.enqueue_control_sync(MuxFrame::StreamReset {
                     stream_id,
                     error_code: proto::reset_code::REFUSED,
-                })
-                .await?;
+                });
                 return Ok(());
             }
             if insert {
@@ -3230,8 +3354,10 @@ async fn handle_inbound_frame(
                     kind,
                     local_initiator: false,
                     released: AtomicBool::new(false),
-                    open_sent: AtomicBool::new(true),
                 });
+                for w in wakers.drain(..) {
+                    w.wake();
+                }
                 match incoming {
                     IncomingSink::Channel(tx) => {
                         if tx.send(stream).await.is_err() {
@@ -3288,6 +3414,7 @@ async fn handle_inbound_frame(
                             let buffered = stream.recv_window.buffered();
                             stream.recv_window.discard();
                             stream.recv_buf.clear();
+                            stream.assembler = FrameAssembler::default();
                             stream.reset = Some(proto::reset_code::PROTOCOL_ERROR);
                             if let Some(w) = stream.recv_waker.take() {
                                 wakers.push(w);
@@ -3298,19 +3425,21 @@ async fn handle_inbound_frame(
                             .conn_recv_available
                             .saturating_add(buffered)
                             .min(st.local_conn_recv_window);
+                        let pending_credit = take_conn_credit_locked(&mut st, true);
+                        let total_credit = buffered.saturating_add(pending_credit);
                         if let Some(h) = cancel {
                             h.cancel();
+                        }
+                        if total_credit > 0 {
+                            frames.push(MuxFrame::WindowUpdate {
+                                stream_id: 0,
+                                increment: total_credit,
+                            });
                         }
                         frames.push(MuxFrame::StreamReset {
                             stream_id,
                             error_code: proto::reset_code::PROTOCOL_ERROR,
                         });
-                        if buffered > 0 {
-                            frames.push(MuxFrame::WindowUpdate {
-                                stream_id: 0,
-                                increment: buffered,
-                            });
-                        }
                         if n as u32 > st.conn_recv_available {
                             return Err(protocol_error("connection window exceeded"));
                         }
@@ -3358,7 +3487,7 @@ async fn handle_inbound_frame(
                 }
             }
             for f in frames {
-                conn.enqueue_control(f).await?;
+                conn.enqueue_control_sync(f);
             }
         }
         MuxFrame::StreamFin { stream_id } => {
@@ -3419,7 +3548,7 @@ async fn handle_inbound_frame(
                 }
             }
             for f in frames {
-                conn.enqueue_control(f).await?;
+                conn.enqueue_control_sync(f);
             }
         }
         MuxFrame::StreamReset {
@@ -3448,11 +3577,10 @@ async fn handle_inbound_frame(
                 wakers.push(w);
             }
             if buffered > 0 {
-                conn.enqueue_control(MuxFrame::WindowUpdate {
+                conn.enqueue_control_sync(MuxFrame::WindowUpdate {
                     stream_id: 0,
                     increment: buffered,
-                })
-                .await?;
+                });
             }
         }
         MuxFrame::StopSending {
@@ -3480,17 +3608,15 @@ async fn handle_inbound_frame(
             if let Some(w) = waker {
                 wakers.push(w);
             }
-            conn.enqueue_control(MuxFrame::StreamReset {
+            conn.enqueue_control_sync(MuxFrame::StreamReset {
                 stream_id,
                 error_code,
-            })
-            .await?;
+            });
             if buffered > 0 {
-                conn.enqueue_control(MuxFrame::WindowUpdate {
+                conn.enqueue_control_sync(MuxFrame::WindowUpdate {
                     stream_id: 0,
                     increment: buffered,
-                })
-                .await?;
+                });
             }
         }
         MuxFrame::WindowUpdate {
@@ -3532,7 +3658,7 @@ async fn handle_inbound_frame(
             }
         }
         MuxFrame::Ping => {
-            conn.enqueue_control(MuxFrame::Pong).await?;
+            conn.enqueue_control_sync(MuxFrame::Pong);
         }
         MuxFrame::Pong => {
             {

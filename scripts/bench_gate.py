@@ -8,6 +8,7 @@ against a saved baseline (default 15% regression tolerance).
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -285,16 +286,43 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
             continue
         b_time = base.get("median_ns")
         c_time = cur.get("median_ns")
-        if b_time is not None and not isinstance(b_time, (int, float)):
-            failures.append(f"{name} baseline median_ns is non-numeric")
+        b_thr = base.get("throughput")
+        c_thr = cur.get("throughput")
+        if b_time is None and b_thr is None:
+            failures.append(f"{name} baseline entry has neither median_ns nor throughput")
             continue
-        if c_time is not None and not isinstance(c_time, (int, float)):
-            failures.append(f"{name} current median_ns is non-numeric")
+        if b_time is not None and (
+            not isinstance(b_time, (int, float))
+            or not math.isfinite(b_time)
+            or b_time <= 0
+        ):
+            failures.append(f"{name} baseline median_ns is invalid")
+            continue
+        if c_time is not None and (
+            not isinstance(c_time, (int, float))
+            or not math.isfinite(c_time)
+            or c_time <= 0
+        ):
+            failures.append(f"{name} current median_ns is invalid")
+            continue
+        if b_thr is not None and (
+            not isinstance(b_thr, (int, float))
+            or not math.isfinite(b_thr)
+            or b_thr <= 0
+        ):
+            failures.append(f"{name} baseline throughput is invalid")
+            continue
+        if c_thr is not None and (
+            not isinstance(c_thr, (int, float))
+            or not math.isfinite(c_thr)
+            or c_thr <= 0
+        ):
+            failures.append(f"{name} current throughput is invalid")
             continue
         time_tol = time_tolerance_for(b_time)
         thr_tol = throughput_tolerance_for(b_time)
-        if b_time:
-            if not c_time:
+        if b_time is not None:
+            if c_time is None:
                 failures.append(f"{name} missing median_ns in current run")
             else:
                 ratio = c_time / b_time
@@ -307,16 +335,8 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
                     failures.append(
                         f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
                     )
-        b_thr = base.get("throughput")
-        c_thr = cur.get("throughput")
-        if b_thr is not None and not isinstance(b_thr, (int, float)):
-            failures.append(f"{name} baseline throughput is non-numeric")
-            continue
-        if c_thr is not None and not isinstance(c_thr, (int, float)):
-            failures.append(f"{name} current throughput is non-numeric")
-            continue
-        if b_thr:
-            if not c_thr:
+        if b_thr is not None:
+            if c_thr is None:
                 failures.append(f"{name} missing throughput in current run")
             elif base.get("throughput_unit") != cur.get("throughput_unit"):
                 failures.append(
@@ -462,7 +482,12 @@ def main() -> int:
             )
         else:
             try:
-                baseline = json.loads(baseline_path.read_text())
+                baseline = json.loads(
+                    baseline_path.read_text(),
+                    parse_constant=lambda value: (_ for _ in ()).throw(
+                        ValueError(f"non-finite JSON constant {value}")
+                    ),
+                )
             except Exception as exc:
                 failures.append(f"could not read baseline {baseline_path}: {exc}")
                 baseline = None

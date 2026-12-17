@@ -306,18 +306,18 @@ impl IpcClientRuntime {
         }
     }
 
-    pub(crate) fn clear_endpoint_pool(&self, port: u16) {
+    pub(crate) fn clear_endpoint_pool(&self, endpoint: (IpAddr, u16)) {
         {
             let mut pools = lock(&self.slots);
-            pools.retain(|(_, p), _| *p != port);
+            pools.remove(&endpoint);
         }
         {
             let mut pubs = lock(&self.inbox_pubs);
-            pubs.retain(|(_, p), _| *p != port);
+            pubs.remove(&endpoint);
         }
         {
             let mut cache = lock(&self.ns_cache);
-            cache.retain(|(_, p), _| *p != port);
+            cache.remove(&endpoint);
         }
     }
 
@@ -443,10 +443,15 @@ impl IpcClientResources {
             return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let pub_ = Arc::clone(&self.slot.core.c2s_pub);
+            let core = Arc::clone(&self.slot.core);
             let bytes = env.to_vec();
             handle.spawn(async move {
-                let _ = send_sample_bytes(&pub_, &bytes).await;
+                while !core.closed.load(Ordering::Acquire) {
+                    if send_sample_bytes(&core.c2s_pub, &bytes).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             });
         }
     }
@@ -483,6 +488,7 @@ impl IpcClientResources {
     ) -> Result<CreditPermit<'_>, RpcError> {
         loop {
             if let Some(code) = self.ctl_state.error() {
+                self.mark_unusable();
                 let err = RpcError::from_reset_code(code);
                 state.finish_err(&err);
                 return Err(err);
@@ -525,7 +531,7 @@ impl IpcClientResources {
     }
 
     pub(crate) fn invalidate_endpoint(&self) {
-        self.runtime.clear_endpoint_pool(self.endpoint.1);
+        self.runtime.clear_endpoint_pool(self.endpoint);
         if let Some(entry) = self.entry.upgrade() {
             entry.set_transport(None);
         }
@@ -834,6 +840,12 @@ impl IpcRequestWriter {
     }
 
     async fn send_frame_bytes(&mut self, frame_bytes: &[u8]) -> Result<(), RpcError> {
+        if self.finished_send {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "request direction already finished",
+            ));
+        }
         self.state.check_interrupt()?;
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
@@ -859,6 +871,12 @@ impl IpcRequestWriter {
     }
 
     pub(crate) async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
+        if self.finished_send {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "request direction already finished",
+            ));
+        }
         self.state.check_interrupt()?;
         if payload.len() > self.resources.max_message_size() {
             self.resources
@@ -931,6 +949,12 @@ impl IpcRequestWriter {
         &mut self,
         frame_bytes: &[u8],
     ) -> Result<(), RpcError> {
+        if self.finished_send {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "request direction already finished",
+            ));
+        }
         let payload_len = frame_bytes
             .len()
             .saturating_sub(crate::proto::STREAM_FRAME_HEADER_LEN);
@@ -1082,6 +1106,10 @@ impl IpcResponseReader {
                     return Ok(frame);
                 }
                 None => {
+                    if self.pending_credit > 0 {
+                        let credit = std::mem::take(&mut self.pending_credit);
+                        self.resources.send_credit(credit);
+                    }
                     if self.resources.ctl_state().is_remote_fin() {
                         // Control FIN and data samples travel on independent IPC
                         // channels; FIN may be observed in the window between a
@@ -1260,7 +1288,6 @@ impl IpcResponseReader {
                         self.state.finish_err(&err);
                         return Err(err);
                     }
-                    self.state.finish_ok();
                     Ok(None)
                 } else {
                     let err = call::status_to_error(status);
@@ -1449,6 +1476,7 @@ pub(crate) async fn client_unary(
             Some(m) => m,
             None => {
                 let err = RpcError::local_message(StatusCode::Internal, "response missing message");
+                resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 state.finish_err(&err);
                 return Err(err);
             }
@@ -1460,6 +1488,7 @@ pub(crate) async fn client_unary(
                     StatusCode::Internal,
                     "unexpected extra response message",
                 );
+                resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 state.finish_err(&err);
                 Err(err)
             }

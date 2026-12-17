@@ -1727,3 +1727,18 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     bidi.finish_send().await.unwrap();
     env.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_sink_finish_stops_response_and_rejects_post_finish_send() {
+    let env = Env::start(Tr::Tcp, |_, _| {}).await;
+    let bidi = env.stub.bidi().await.unwrap();
+    let mut sink: fh_rpc::RequestSink<String> = bidi.into_request_sink();
+    sink.send("x".to_string()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), sink.finish())
+        .await
+        .expect("RequestSink finish hung")
+        .unwrap();
+    let err = sink.send("late".to_string()).await.unwrap_err();
+    assert_eq!(err.code(), StatusCode::InvalidArgument);
+    env.shutdown().await;
+}

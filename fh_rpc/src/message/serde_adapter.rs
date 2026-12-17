@@ -1014,7 +1014,11 @@ where
 {
     type Error = AdapterError;
     fn unit_variant(self) -> Result<(), AdapterError> {
-        Ok(())
+        if self.value.node.is_null() {
+            Ok(())
+        } else {
+            Err(AdapterError("unit variant must not carry a value".into()))
+        }
     }
     fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
         self,
@@ -1192,5 +1196,24 @@ mod tests {
         assert!(dec::<E>(&raw).is_err());
         let good = enc(&E::A(7)).unwrap();
         assert_eq!(dec::<E>(&good).unwrap(), E::A(7));
+    }
+
+    #[test]
+    fn unit_enum_variant_rejects_non_null_payload() {
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        enum Mode {
+            Off,
+            On(i64),
+        }
+        assert_eq!(dec::<Mode>(&enc(&Mode::Off).unwrap()).unwrap(), Mode::Off);
+        let mut b = fh_data::DocBuilder::new();
+        b.begin_object().unwrap();
+        b.key(b"Off").unwrap();
+        b.int(123).unwrap();
+        b.end_object().unwrap();
+        let doc = b.finish().unwrap();
+        let mut raw = Vec::new();
+        doc.encode_fhbin_into(&mut raw).unwrap();
+        assert!(dec::<Mode>(&raw).is_err());
     }
 }

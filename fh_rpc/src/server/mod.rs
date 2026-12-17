@@ -449,6 +449,7 @@ impl Drop for Server {
 }
 
 async fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
+    let mut accept_failures = 0u32;
     loop {
         let notified = shared.shutdown_notify.notified();
         tokio::pin!(notified);
@@ -462,6 +463,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
             res = listener.accept() => {
                 match res {
                     Ok((stream, _peer)) => {
+                        accept_failures = 0;
                         let shared = Arc::clone(&shared);
                         tokio::spawn(async move {
                             conn::handle_connection(stream, shared).await;
@@ -471,7 +473,14 @@ async fn accept_loop(listener: TcpListener, shared: Arc<ServerShared>) {
                         if shared.is_shutdown() {
                             break;
                         }
-                        tokio::task::yield_now().await;
+                        accept_failures = accept_failures.saturating_add(1);
+                        let backoff = Duration::from_millis(
+                            (1u64 << accept_failures.min(9)).min(500),
+                        );
+                        tokio::select! {
+                            _ = shared.shutdown_notify.notified() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
                     }
                 }
             }

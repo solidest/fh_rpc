@@ -53,6 +53,7 @@ impl DocBuf {
         Self::from_bytes(Bytes::from(bytes))
     }
 
+    #[inline]
     pub(crate) fn from_payload(payload: OwnedPayload) -> Result<Self, DecodeError> {
         fh_data::decode(payload.as_slice()).map_err(DecodeError::FhBin)?;
         Ok(DocBuf { payload })
@@ -89,6 +90,9 @@ impl<T: Encode + ?Sized> Encode for &T {
 
 impl<'a> Encode for fh_data::Doc<'a> {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if out.is_empty() && out.capacity() == 0 {
+            out.reserve(128);
+        }
         self.encode_fhbin_into(out).map_err(EncodeError::FhBin)
     }
 }
@@ -111,10 +115,12 @@ impl Encode for DocBuf {
 }
 
 impl DecodeOwned for DocBuf {
+    #[inline]
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
         DocBuf::from_bytes(src)
     }
 
+    #[inline]
     fn decode_owned_payload(src: OwnedPayload) -> Result<Self, DecodeError> {
         DocBuf::from_payload(src)
     }

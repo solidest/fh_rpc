@@ -58,13 +58,6 @@ fn replace_lifetimes_in_sig(sig: &mut Signature, fresh: &syn::Lifetime) {
     }
 }
 
-fn last_segment_ident(ty: &Type) -> Option<&Ident> {
-    match ty {
-        Type::Path(tp) => tp.path.segments.last().map(|s| &s.ident),
-        _ => None,
-    }
-}
-
 fn generic_type_arg(ty: &Type) -> Option<Type> {
     match ty {
         Type::Path(tp) => {
@@ -83,7 +76,28 @@ fn generic_type_arg(ty: &Type) -> Option<Type> {
 }
 
 fn is_named(ty: &Type, name: &str) -> bool {
-    last_segment_ident(ty).map(|i| i == name).unwrap_or(false)
+    let Type::Path(tp) = ty else {
+        return false;
+    };
+    let Some(last) = tp.path.segments.last() else {
+        return false;
+    };
+    if last.ident != name {
+        return false;
+    }
+    if tp.path.segments.len() == 1 {
+        return true;
+    }
+    let first = tp.path.segments.first().map(|s| s.ident.to_string());
+    matches!(
+        first.as_deref(),
+        Some("fh_rpc") | Some("fh_data") | Some("std") | Some("core")
+    )
+}
+
+fn ident_base(ident: &Ident) -> String {
+    let text = ident.to_string();
+    text.strip_prefix("r#").unwrap_or(&text).to_string()
 }
 
 fn extract_result_ok(ty: &Type) -> Option<Type> {
@@ -316,7 +330,7 @@ fn owned_type(ty: &Type) -> proc_macro2::TokenStream {
     if is_named(ty, "Doc") {
         quote!(::fh_rpc::DocBuf)
     } else {
-        quote!(#ty)
+        quote!(<#ty as ::fh_rpc::ServerMessage>::Owned)
     }
 }
 
@@ -489,8 +503,9 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut client_methods = Vec::new();
     for m in &parsed_methods {
         let method_ident = m.original.sig.ident.clone();
-        let with_ident = format_ident!("{}_with", method_ident);
-        let route = format!("{service_name}/{method_ident}");
+        let method_base = ident_base(&method_ident);
+        let with_ident = format_ident!("{}_with", method_base, span = method_ident.span());
+        let route = format!("{service_name}/{method_base}");
         let route_lit = LitStr::new(&route, Span::call_site());
         let resp_owned = owned_type(&m.resp_ty);
         let req_owned = owned_type(&m.req_ty);
@@ -611,8 +626,10 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut method_descriptors = Vec::new();
     for m in &parsed_methods {
         let method_ident = m.original.sig.ident.clone();
-        let dispatch_ident = format_ident!("__dispatch_{}", method_ident);
-        let method_name_lit = LitStr::new(&method_ident.to_string(), Span::call_site());
+        let method_base = ident_base(&method_ident);
+        let dispatch_ident =
+            format_ident!("__dispatch_{}", method_base, span = method_ident.span());
+        let method_name_lit = LitStr::new(&method_base, Span::call_site());
         let mode = m.mode;
         let mut req_ty_owned = m.req_ty.clone();
         elide_lifetimes_in_type(&mut req_ty_owned);

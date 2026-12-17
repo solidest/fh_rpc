@@ -194,8 +194,19 @@ impl<R: DecodeOwned> ClientStreamCall<R> {
 
     /// Half-close the request direction and wait for the single response.
     pub async fn finish(self) -> Result<R, RpcError> {
+        let state = self.raw.state();
         let msg = self.raw.finish().await?;
-        super::decode_owned_message::<R>(msg.into_payload())
+        let dec = super::decode_owned_message::<R>(msg.into_payload());
+        match dec {
+            Ok(value) => {
+                state.finish_ok();
+                Ok(value)
+            }
+            Err(e) => {
+                state.finish_err(&e);
+                Err(e)
+            }
+        }
     }
 
     /// Cancel the underlying call.

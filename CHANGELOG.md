@@ -10,6 +10,14 @@
 
 ## [未发布]
 
+### 第三轮全量评审修复（PRD v1.20、DESIGN v1.19，2026-12-17）
+
+- **TCP 多路复用**：读任务对入站控制帧全部使用非阻塞/异步入队并在转交流前唤醒数据 waker，消除写队列满背压死锁；`release` 对服务端入站流提前结束发送 `STOP_SENDING`；`wait_reset` 仅将 reset 视为终态并在流已释放时返回错误；`finish` 通过 `LocalFinGuard` 在取消时回滚 `local_fin`；open-stream 用 `CreditGuard::mark_opened` 精确标记 OPEN 已入队；DATA-after-FIN 清空 assembler 并强制归还挂起连接信用；Uni 流终态按方向判定，活动流计数按未 reset 计数。
+- **服务端**：终态 STATUS 发送失败/超时统一触发 `abort_response` reset/STOP+FIN，Done Span 仅在 `terminal_sent` 时记录成功；`send_status_and_fin` 与早期响应前导发送有 500 ms 上界；响应前导打开有 deadline/请求 reset 竞争。
+- **客户端/流式**：`RequestSink::finish` 发送 `STOP_SENDING` 并禁止 finish 后继续发送；TCP/IPC finish 后写端拒绝 MESSAGE；`ClientStreamCall::finish` 在请求流保持 reset 可观测并先解码再判定 Span；服务端 STOP_SENDING 不中断已完成的请求方向等待；健康/传输缓存失效要求 `Origin::Transport` 并按端点键清理；pending stream 表按连接代隔离。
+- **IPC**：接收队列为空时冲刷挂起信用消除两端 `channel_queue_capacity` 不一致死锁；拒绝等待任务受有界信号量约束并响应关闭；控制同步发送在 slot 关闭前持续重试不丢信用；未知控制版本映射 `Unimplemented` 并输出终态；大帧多段写入直接写入 loaned 样本无中间堆复制。
+- **宏/编解码/门禁/测试**：宏支持 raw 方法名规范化路由、严格 `Doc` 路径与 `ServerMessage::Owned` 映射、`&self` 校验；serde 外部标签单位变体拒绝多余值；codec 基准加入实际 `encode_message` / 解码路径；门禁拒绝空/零/负/非数值/非有限基线，并发批量指标不误判单次延迟，成功后不自动覆盖基线，CI PR 缺失基线失败并优先恢复 main 缓存，TCP accept 错误退避；新增 RequestSink、raw 方法名、流控/重置/拒绝唤醒及 serde 回归测试。
+
 ### 二次全量评审修复（PRD v1.19、DESIGN v1.18，2026-12-17）
 
 - **流控与请求流生命周期**：TCP 重组器在等待下一 chunk 前强制刷出低于阈值的已消费流/连接 `WINDOW_UPDATE`，消除合法大帧死锁；请求单向流 `STREAM_RESET`/`REFUSED` 通过 `wait_reset` 唤醒流式调用并映射 `ResourceExhausted`；畸形响应 PREAMBLE 不再清空端点全部 pending（单等待者失败，多等待者按连接协议错误显式通知）；open-stream 增加 `open_sent` 提交标记与取消守卫，避免取消时对未打开流发送 RESET/泄漏流状态；重置/中止清空重组缓冲并阻止残留帧继续交付；已退休流按单调流 ID 范围判定迟到帧；GOAWAY 后新开流仅拒绝该流。
