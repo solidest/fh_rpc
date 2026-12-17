@@ -86,6 +86,14 @@ async fn send_mux(stream: &mut TcpStream, frame: &MuxFrame) {
     stream.write_all(&bytes).await.unwrap();
 }
 
+async fn send_mux_batch(stream: &mut TcpStream, frames: &[MuxFrame]) {
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend_from_slice(&frame.encode().unwrap());
+    }
+    stream.write_all(&bytes).await.unwrap();
+}
+
 async fn expect_closed(stream: &mut TcpStream) {
     let deadline = tokio::time::Instant::now()
         .checked_add(Duration::from_secs(2))
@@ -303,24 +311,24 @@ async fn mux_protocol_violations() {
         let frame = read_mux_frame(&mut s).await.expect("pong");
         assert_eq!(frame, MuxFrame::Pong);
     }
-    // DATA after FIN triggers stream protocol reset (0x03).
+    // DATA after FIN triggers stream protocol reset (0x03). Send all three
+    // frames in one write so they are processed in one reader batch, avoiding
+    // scheduling-dependent stream retirement before the DATA frame.
     {
         let mut s = raw_handshake(addr).await;
-        send_mux(
+        send_mux_batch(
             &mut s,
-            &MuxFrame::StreamOpen {
-                stream_id: 2,
-                kind: StreamKind::Bidi,
-            },
-        )
-        .await;
-        send_mux(&mut s, &MuxFrame::StreamFin { stream_id: 2 }).await;
-        send_mux(
-            &mut s,
-            &MuxFrame::StreamData {
-                stream_id: 2,
-                data: bytes::Bytes::from_static(b"late"),
-            },
+            &[
+                MuxFrame::StreamOpen {
+                    stream_id: 2,
+                    kind: StreamKind::Bidi,
+                },
+                MuxFrame::StreamFin { stream_id: 2 },
+                MuxFrame::StreamData {
+                    stream_id: 2,
+                    data: bytes::Bytes::from_static(b"late"),
+                },
+            ],
         )
         .await;
         let frame = read_mux_frame(&mut s).await.expect("reset frame");
@@ -662,5 +670,55 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
         expect_stream_fin(&mut s, 3).await;
     }
     server.shutdown().await;
+}
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goaway_last_accepted_excludes_refused_streams() {
+    let mut cfg = test_server_config();
+    cfg.mux.max_incoming_streams = 1;
+    let (server, addr) = bind_server(cfg).await;
+    let mut s = raw_handshake(addr).await;
+    send_mux_batch(
+        &mut s,
+        &[
+            MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+            MuxFrame::StreamOpen {
+                stream_id: 4,
+                kind: StreamKind::Bidi,
+            },
+        ],
+    )
+    .await;
+    // Stream 4 exceeds max_incoming_streams -> REFUSED (0x06).
+    let frame = read_mux_frame(&mut s).await.expect("refused reset");
+    assert_eq!(
+        frame,
+        MuxFrame::StreamReset {
+            stream_id: 4,
+            error_code: 0x06
+        }
+    );
+    server.shutdown().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut goaway = None;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, read_mux_frame(&mut s)).await {
+            Ok(Some(MuxFrame::GoAway {
+                last_accepted_stream_id,
+            })) => {
+                goaway = Some(last_accepted_stream_id);
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
+    }
+    assert_eq!(goaway, Some(2), "GOAWAY must not include refused stream id");
 }
 }

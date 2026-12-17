@@ -16,6 +16,9 @@ pub const MAX_STREAM_WINDOW: u32 = 1024 * 1024 * 1024;
 pub const MIN_CONN_WINDOW: u32 = 64 * 1024;
 /// Maximum mux frame payload configuration / receive hard cap (64 KiB).
 pub const MAX_MUX_PAYLOAD: u32 = 64 * 1024;
+/// Upper bound for configured durations that feed Tokio/Instant deadlines, so
+/// `Instant::checked_add` cannot overflow and silently disable timeouts.
+pub const MAX_CONFIG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Event verbosity level for framework-emitted tracing events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -371,11 +374,12 @@ fn check_mux(mux: &MuxConfig) -> Result<(), ConfigError> {
             mux.max_mux_frame_payload, MAX_MUX_PAYLOAD
         )));
     }
-    if mux.keepalive_timeout.is_zero() {
-        return Err(ConfigError::new("mux.keepalive_timeout must be > 0"));
+    check_duration("mux.keepalive_timeout", mux.keepalive_timeout)?;
+    if let Some(d) = mux.keepalive_interval {
+        check_duration("mux.keepalive_interval", d)?;
     }
-    if matches!(mux.keepalive_interval, Some(d) if d.is_zero()) {
-        return Err(ConfigError::new("mux.keepalive_interval must be > 0"));
+    if let Some(d) = mux.write_timeout {
+        check_duration("mux.write_timeout", d)?;
     }
     Ok(())
 }
@@ -420,9 +424,7 @@ fn check_limits(
             ipc.channel_queue_capacity
         )));
     }
-    if ipc.channel_idle_timeout.is_zero() {
-        return Err(ConfigError::new("ipc.channel_idle_timeout must be > 0"));
-    }
+    check_duration("ipc.channel_idle_timeout", ipc.channel_idle_timeout)?;
     let max_frame =
         max_message_size.max(STATUS_FIXED_OVERHEAD.saturating_add(max_status_detail_size));
     // The default 64 MiB sample limit remains valid when the caller lowers
@@ -444,6 +446,19 @@ fn check_limits(
     Ok(())
 }
 
+fn check_duration(name: &str, value: Duration) -> Result<(), ConfigError> {
+    if value.is_zero() {
+        return Err(ConfigError::new(format!("{name} must be > 0")));
+    }
+    if value > MAX_CONFIG_TIMEOUT {
+        return Err(ConfigError::new(format!(
+            "{name} exceeds maximum {:?}",
+            MAX_CONFIG_TIMEOUT
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_server_config(cfg: &ServerConfig) -> Result<(), ConfigError> {
     check_mux(&cfg.mux)?;
     check_limits(cfg.max_message_size, cfg.max_status_detail_size, &cfg.ipc)?;
@@ -460,12 +475,8 @@ pub fn validate_server_config(cfg: &ServerConfig) -> Result<(), ConfigError> {
             return Err(ConfigError::new("rate_limit rate and burst must be > 0"));
         }
     }
-    if cfg.graceful_timeout.is_zero() {
-        return Err(ConfigError::new("graceful_timeout must be > 0"));
-    }
-    if cfg.accept_timeout.is_zero() {
-        return Err(ConfigError::new("accept_timeout must be > 0"));
-    }
+    check_duration("graceful_timeout", cfg.graceful_timeout)?;
+    check_duration("accept_timeout", cfg.accept_timeout)?;
     Ok(())
 }
 
@@ -476,18 +487,13 @@ pub fn validate_client_config(cfg: &ClientConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::new("passive_unhealthy_threshold must be >= 1"));
     }
     if let Some(hc) = &cfg.health_check {
-        if hc.interval.is_zero() || hc.timeout.is_zero() {
-            return Err(ConfigError::new(
-                "health_check interval and timeout must be > 0",
-            ));
-        }
+        check_duration("health_check.interval", hc.interval)?;
+        check_duration("health_check.timeout", hc.timeout)?;
         if hc.unhealthy_threshold == 0 || hc.healthy_threshold == 0 {
             return Err(ConfigError::new("health_check thresholds must be >= 1"));
         }
     }
-    if cfg.connect_timeout.is_zero() {
-        return Err(ConfigError::new("connect_timeout must be > 0"));
-    }
+    check_duration("connect_timeout", cfg.connect_timeout)?;
     if cfg.backoff.base.is_zero() || cfg.backoff.max.is_zero() || cfg.backoff.base > cfg.backoff.max
     {
         return Err(ConfigError::new(

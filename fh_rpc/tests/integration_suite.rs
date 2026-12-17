@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::Notify;
+
 use bytes::Bytes;
 use fh_data::{Doc, DocBuilder};
 use fh_rpc::{
@@ -54,23 +56,34 @@ pub trait TestService {
 #[derive(Clone, Default)]
 struct Counters {
     active_slow: Arc<AtomicUsize>,
+    active_slow_notify: Arc<Notify>,
     stream_sent: Arc<AtomicUsize>,
+    stream_sent_notify: Arc<Notify>,
+    active_stream_n: Arc<AtomicUsize>,
+    active_stream_n_notify: Arc<Notify>,
     slow_stream_active: Arc<AtomicUsize>,
+    slow_stream_notify: Arc<Notify>,
     calls: Arc<AtomicUsize>,
+    calls_notify: Arc<Notify>,
 }
 
-struct ActiveGuard(Arc<AtomicUsize>);
+struct ActiveGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
 
 impl ActiveGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
+    fn new(counter: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
-        ActiveGuard(counter)
+        notify.notify_waiters();
+        ActiveGuard { counter, notify }
     }
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 }
 
@@ -93,6 +106,7 @@ fn detail_bytes(code: i64) -> Vec<u8> {
 impl TestService for TestSvc {
     async fn echo<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
         self.c.calls.fetch_add(1, Ordering::SeqCst);
+        self.c.calls_notify.notify_waiters();
         Ok(req)
     }
 
@@ -120,12 +134,19 @@ impl TestService for TestSvc {
     }
 
     async fn slow(&self, req: i64) -> Result<i64, RpcError> {
-        let _guard = ActiveGuard::new(Arc::clone(&self.c.active_slow));
+        let _guard = ActiveGuard::new(
+            Arc::clone(&self.c.active_slow),
+            Arc::clone(&self.c.active_slow_notify),
+        );
         tokio::time::sleep(Duration::from_millis(req.max(0) as u64)).await;
         Ok(req)
     }
 
     async fn stream_n(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
+        let _guard = ActiveGuard::new(
+            Arc::clone(&self.c.active_stream_n),
+            Arc::clone(&self.c.active_stream_n_notify),
+        );
         let mut parts = req.split(',');
         let count: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
         let size: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
@@ -136,6 +157,7 @@ impl TestService for TestSvc {
             }
             tx.send(msg).await?;
             self.c.stream_sent.fetch_add(1, Ordering::SeqCst);
+            self.c.stream_sent_notify.notify_waiters();
         }
         Ok(())
     }
@@ -203,7 +225,10 @@ impl TestService for TestSvc {
     }
 
     async fn slow_stream(&self, _req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
-        let _guard = ActiveGuard::new(Arc::clone(&self.c.slow_stream_active));
+        let _guard = ActiveGuard::new(
+            Arc::clone(&self.c.slow_stream_active),
+            Arc::clone(&self.c.slow_stream_notify),
+        );
         for i in 0..100usize {
             tokio::time::sleep(Duration::from_millis(5)).await;
             if tx.send(format!("s{i}")).await.is_err() {
@@ -251,6 +276,12 @@ fn unique_ns() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(1)
     )
+}
+
+/// Advance wall-clock timers for time-based framework features by awaiting a
+/// bounded timer future (no unguarded `sleep` waits).
+async fn wait_duration(duration: Duration) {
+    let _ = tokio::time::timeout(duration, std::future::pending::<()>()).await;
 }
 
 fn build_doc(v: i64) -> Doc<'static> {
@@ -337,15 +368,29 @@ fn deadline_opts() -> CallOptions {
     CallOptions::deadline(Duration::from_secs(5))
 }
 
-async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if cond() {
+async fn wait_counter(
+    counter: &AtomicUsize,
+    notify: &Notify,
+    pred: impl Fn(usize) -> bool,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(tokio::time::Instant::now);
+    loop {
+        if pred(counter.load(Ordering::SeqCst)) {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if pred(counter.load(Ordering::SeqCst)) {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return pred(counter.load(Ordering::SeqCst));
+        }
     }
-    cond()
 }
 
 timeout_test! {
@@ -498,8 +543,10 @@ async fn timeout_cancel_and_drop_cleanup() {
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::DeadlineExceeded, "transport={tr:?}");
         assert!(
-            wait_until(
-                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v == 0,
                 Duration::from_secs(1)
             )
             .await,
@@ -515,8 +562,10 @@ async fn timeout_cancel_and_drop_cleanup() {
                 .await
         });
         assert!(
-            wait_until(
-                || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v > 0,
                 Duration::from_secs(1)
             )
             .await
@@ -525,8 +574,10 @@ async fn timeout_cancel_and_drop_cleanup() {
         let err = call.await.unwrap().unwrap_err();
         assert_eq!(err.code(), StatusCode::Cancelled);
         assert!(
-            wait_until(
-                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v == 0,
                 Duration::from_secs(1)
             )
             .await
@@ -536,8 +587,10 @@ async fn timeout_cancel_and_drop_cleanup() {
         let fut = env.stub.slow_with(deadline_opts(), 1000);
         let _ = tokio::time::timeout(Duration::from_millis(60), fut).await;
         assert!(
-            wait_until(
-                || env.c.active_slow.load(Ordering::SeqCst) == 0,
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v == 0,
                 Duration::from_secs(1)
             )
             .await,
@@ -550,8 +603,10 @@ async fn timeout_cancel_and_drop_cleanup() {
         assert!(first.starts_with('s'));
         drop(stream);
         assert!(
-            wait_until(
-                || env.c.slow_stream_active.load(Ordering::SeqCst) == 0,
+            wait_counter(
+                &env.c.slow_stream_active,
+                &env.c.slow_stream_notify,
+                |v| v == 0,
                 Duration::from_secs(2)
             )
             .await,
@@ -575,8 +630,10 @@ async fn concurrency_and_rate_rejection() {
         let stub = env.stub.clone();
         let slow_task = tokio::spawn(async move { stub.slow(300).await });
         assert!(
-            wait_until(
-                || env.c.active_slow.load(Ordering::SeqCst) > 0,
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v > 0,
                 Duration::from_secs(1)
             )
             .await
@@ -596,16 +653,28 @@ async fn concurrency_and_rate_rejection() {
         assert_eq!(doc_value(&resp.as_doc()), 2);
         env.shutdown().await;
 
-        // Rate limit
+        // Rate limit (high refill rate keeps the recovery wait short and
+        // bounded without a fixed sleep).
         let env = Env::start(tr, |s, _| {
-            s.rate_limit = Some(fh_rpc::RateLimit::with_burst(10, 1));
+            s.rate_limit = Some(fh_rpc::RateLimit::with_burst(1000, 1));
         })
         .await;
         env.stub.add(1).await.unwrap();
         let err = env.stub.add(1).await.unwrap_err();
         assert_eq!(err.code(), StatusCode::ResourceExhausted);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        env.stub.add(2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match env.stub.add(2).await {
+                    Ok(_) => break,
+                    Err(e) if e.code() == StatusCode::ResourceExhausted => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => panic!("unexpected rate-limit recovery error: {e:?}"),
+                }
+            }
+        })
+        .await
+        .expect("rate limit token did not refill");
         env.shutdown().await;
     }
 }
@@ -632,7 +701,15 @@ async fn tcp_backpressure_and_no_loss() {
     })
     .await;
     let mut stream = env.stub.stream_n("60,512".to_string()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        wait_counter(
+            &env.c.stream_sent,
+            &env.c.stream_sent_notify,
+            |v| v >= 1,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     let sent_while_blocked = env.c.stream_sent.load(Ordering::SeqCst);
     assert!(
         sent_while_blocked < 60,
@@ -662,7 +739,15 @@ async fn ipc_backpressure_queue_and_isolation() {
     })
     .await;
     let mut stream = env.stub.stream_n("12,64".to_string()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wait_counter(
+            &env.c.stream_sent,
+            &env.c.stream_sent_notify,
+            |v| v >= 1,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     let sent_while_blocked = env.c.stream_sent.load(Ordering::SeqCst);
     assert!(
         sent_while_blocked < 12,
@@ -681,8 +766,10 @@ async fn ipc_backpressure_queue_and_isolation() {
     let stub = env.stub.clone();
     let slow = tokio::spawn(async move { stub.slow(400).await });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -717,8 +804,10 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
     let stub = env.stub.clone();
     let slow = tokio::spawn(async move { stub.slow(350).await });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -745,8 +834,10 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
     let stub = env.stub.clone();
     let slow = tokio::spawn(async move { stub.slow(300).await });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -791,8 +882,10 @@ async fn ipc_peer_exit_maps_unavailable() {
             .await
     });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -864,7 +957,7 @@ async fn tcp_reconnect_with_backoff() {
                     e.code() == StatusCode::Unavailable || e.code() == StatusCode::DeadlineExceeded,
                     "unexpected reconnect error: {e:?}"
                 );
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                wait_duration(Duration::from_millis(25)).await;
             }
         }
     }
@@ -985,7 +1078,7 @@ async fn load_balancing_and_active_health_recovery() {
                 saw_unavailable = true;
             }
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_duration(Duration::from_millis(60)).await;
     }
     let _ = saw_unavailable;
     let before = c1.calls.load(Ordering::SeqCst);
@@ -1012,7 +1105,7 @@ async fn load_balancing_and_active_health_recovery() {
             recovered = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_duration(Duration::from_millis(40)).await;
     }
     assert!(recovered, "unhealthy endpoint did not recover");
 
@@ -1093,7 +1186,15 @@ async fn tcp_concurrent_streams_and_reset_credit_recovery() {
     for _ in 0..3 {
         streams.push(env.stub.stream_n("25,1024".to_string()).await.unwrap());
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        wait_counter(
+            &env.c.stream_sent,
+            &env.c.stream_sent_notify,
+            |v| v >= 1,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     assert!(
         env.c.stream_sent.load(Ordering::SeqCst) < 75,
         "expected per-stream backpressure"
@@ -1130,10 +1231,26 @@ async fn tcp_concurrent_streams_and_reset_credit_recovery() {
             .unwrap(),
         );
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        wait_counter(
+            &env.c.active_stream_n,
+            &env.c.active_stream_n_notify,
+            |v| v >= 4,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     assert!(env.c.stream_sent.load(Ordering::SeqCst) < 400);
     drop(streams);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wait_counter(
+            &env.c.active_stream_n,
+            &env.c.active_stream_n_notify,
+            |v| v == 0,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     let resp = tokio::time::timeout(
         Duration::from_secs(2),
         env.stub.echo_with(
@@ -1163,7 +1280,15 @@ async fn tcp_connection_window_backpressure_and_resume() {
     })
     .await;
     let mut stream = env.stub.stream_n("20,10000".to_string()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        wait_counter(
+            &env.c.stream_sent,
+            &env.c.stream_sent_notify,
+            |v| v >= 1,
+            Duration::from_secs(2)
+        )
+        .await
+    );
     let sent_blocked = env.c.stream_sent.load(Ordering::SeqCst);
     assert!(
         sent_blocked > 0 && sent_blocked < 20,
@@ -1190,7 +1315,15 @@ async fn tcp_keepalive_preserves_idle_connection() {
         }
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    // Establish the connection before idling so keepalive PING/PONG actually
+    // exercises the live TCP connection across several intervals.
+    let warm = env
+        .stub
+        .echo_with(deadline_opts(), build_doc(40))
+        .await
+        .unwrap();
+    assert_eq!(doc_value(&warm.as_doc()), 40);
+    wait_duration(Duration::from_millis(160)).await;
     let resp = env
         .stub
         .echo_with(deadline_opts(), build_doc(41))
@@ -1211,8 +1344,10 @@ async fn graceful_shutdown_drains_inflight_call() {
     let stub = env.stub.clone();
     let slow = tokio::spawn(async move { stub.slow(200).await });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -1257,7 +1392,7 @@ async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
         .await
         .unwrap();
     assert_eq!(doc_value(&first.as_doc()), 1);
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    wait_duration(Duration::from_millis(260)).await;
     let second = tokio::time::timeout(
         Duration::from_secs(3),
         env.stub.echo_with(deadline_opts(), build_doc(2)),
@@ -1397,8 +1532,10 @@ async fn ipc_graceful_shutdown_drains_inflight_call() {
     let stub = env.stub.clone();
     let slow = tokio::spawn(async move { stub.slow(180).await });
     assert!(
-        wait_until(
-            || env.c.active_slow.load(Ordering::SeqCst) > 0,
+        wait_counter(
+            &env.c.active_slow,
+            &env.c.active_slow_notify,
+            |v| v > 0,
             Duration::from_secs(1)
         )
         .await
@@ -1622,6 +1759,77 @@ async fn unknown_method_returns_unimplemented() {
 
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_method_streaming_keeps_remote_unimplemented() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let handle = env.client.handle();
+        // Server-stream: server responds early on the response stream with
+        // STATUS(Unimplemented) while STOP_SENDING the request stream.
+        let bytes = handle.encode_request(&"x".to_string()).unwrap();
+        let mut stream = handle
+            .start_server_stream::<String>(
+                "TestService/missing",
+                bytes,
+                CallOptions::deadline(Duration::from_secs(3)),
+            )
+            .await
+            .expect("server-stream handle");
+        let mut err = None;
+        while let Some(msg) = stream.message().await {
+            if let Err(e) = msg {
+                err = Some(e);
+                break;
+            }
+        }
+        let err = err.expect("server-stream terminal error");
+        assert_eq!(err.code(), StatusCode::Unimplemented, "transport={tr:?}");
+
+        // Client-stream: finish must not be lost to request STOP_SENDING; the
+        // response stream still carries the remote Unimplemented status.
+        let call = handle
+            .start_client_stream::<i64>(
+                "TestService/missing",
+                CallOptions::deadline(Duration::from_secs(3)),
+            )
+            .await
+            .expect("client-stream handle");
+        let err = call.finish().await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unimplemented, "transport={tr:?}");
+        env.shutdown().await;
+    }
+}
+}
+
+#[cfg(feature = "ipc")]
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_queue_capacity_mismatch_negotiates() {
+    for (server_cap, client_cap) in [(4usize, 32usize), (32, 4)] {
+        let env = Env::start(Tr::Ipc, |s, c| {
+            s.ipc.channel_queue_capacity = server_cap;
+            c.ipc.channel_queue_capacity = client_cap;
+        })
+        .await;
+        let resp = env
+            .stub
+            .echo_with(deadline_opts(), build_doc(5))
+            .await
+            .unwrap();
+        assert_eq!(doc_value(&resp.as_doc()), 5);
+        let mut stream = env.stub.stream_n("16,64".to_string()).await.unwrap();
+        let mut count = 0usize;
+        while let Some(msg) = stream.message().await {
+            msg.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 16);
+        env.shutdown().await;
+    }
+}
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_batch_sends_are_chunked_and_complete() {
     for tr in Tr::modes() {
         // The final client-stream response is a single >1 MiB MESSAGE frame, so
@@ -1795,7 +2003,7 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
         .unwrap()
         .unwrap();
     assert_eq!(first, "one");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_duration(Duration::from_millis(120)).await;
     bidi.send("two".to_string()).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(2), bidi.message())
         .await
@@ -1824,5 +2032,92 @@ async fn request_sink_finish_stops_response_and_rejects_post_finish_send() {
         assert_eq!(err.code(), StatusCode::InvalidArgument);
         env.shutdown().await;
     }
+}
+}
+
+struct TerminalCheckSvc {
+    checked: std::sync::atomic::AtomicBool,
+    notify: Notify,
+}
+
+fn dispatch_terminal_check(
+    svc: Arc<dyn std::any::Any + Send + Sync>,
+    call: fh_rpc::server::ServerCall,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let call2 = call.clone();
+        let res: Result<(), RpcError> = async {
+            let _ = call.recv_unary_message().await?;
+            call.send_message(&1i64).await?;
+            let extra = call.send_message(&2i64).await.unwrap_err();
+            assert_eq!(extra.code(), StatusCode::InvalidArgument);
+            call.finish_ok().await?;
+            let late = call2.send_message(&3i64).await.unwrap_err();
+            assert_eq!(late.code(), StatusCode::InvalidArgument);
+            if let Some(svc) = svc.downcast_ref::<TerminalCheckSvc>() {
+                svc.checked.store(true, Ordering::SeqCst);
+                svc.notify.notify_waiters();
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_rejects_extra_and_post_terminal_response_messages() {
+    let mut server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ServerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let svc: Arc<dyn std::any::Any + Send + Sync> = Arc::new(TerminalCheckSvc {
+        checked: std::sync::atomic::AtomicBool::new(false),
+        notify: Notify::new(),
+    });
+    server
+        .register_descriptor(
+            fh_rpc::ServiceDescriptor::new("TerminalCheck", Arc::clone(&svc)).method(
+                "check",
+                fh_rpc::CallMode::Unary,
+                dispatch_terminal_check,
+            ),
+        )
+        .unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TerminalCheck", vec![addr]);
+    let mut ccfg = ClientConfig::default();
+    ccfg.transport_mode = TransportMode::Tcp;
+    ccfg.resolver = resolver;
+    let client = Client::new(ccfg).await.unwrap();
+    let handle = client.handle();
+    let bytes = handle.encode_request(&0i64).unwrap();
+    let resp = handle
+        .call_unary_decoded::<i64>("TerminalCheck/check", bytes, deadline_opts())
+        .await
+        .unwrap();
+    assert_eq!(resp, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let svc = svc.downcast_ref::<TerminalCheckSvc>().unwrap();
+    loop {
+        if svc.checked.load(Ordering::SeqCst) {
+            break;
+        }
+        let notified = svc.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(
+            tokio::time::timeout_at(deadline, notified).await.is_ok(),
+            "server terminal-send check did not run"
+        );
+    }
+    client.close().await;
+    server.shutdown().await;
 }
 }

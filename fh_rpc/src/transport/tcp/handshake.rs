@@ -168,7 +168,12 @@ pub async fn client_handshake(
         })?;
         Ok(peer)
     };
-    match tokio::time::timeout(timeout, result).await {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            RpcError::unavailable().with_message("connection handshake timeout overflow")
+        })?;
+    match tokio::time::timeout_at(deadline, result).await {
         Ok(r) => r,
         Err(_) => Err(RpcError::timeout_unavailable()),
     }
@@ -215,7 +220,12 @@ pub async fn server_handshake(
         })?;
         Ok(peer)
     };
-    match tokio::time::timeout(timeout, result).await {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            RpcError::unavailable().with_message("connection handshake timeout overflow")
+        })?;
+    match tokio::time::timeout_at(deadline, result).await {
         Ok(r) => r,
         Err(_) => Err(RpcError::unavailable().with_message("preface handshake timed out")),
     }

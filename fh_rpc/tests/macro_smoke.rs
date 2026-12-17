@@ -351,3 +351,68 @@ async fn macro_raw_method_identifier_uses_plain_route() {
     server.shutdown().await;
 }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BorrowedView<'a>(&'a str);
+
+impl<'a> fh_rpc::Encode for BorrowedView<'a> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), fh_rpc::EncodeError> {
+        let owned = self.0.to_string();
+        fh_rpc::Encode::encode(&owned, out)
+    }
+}
+
+impl<'a> fh_rpc::ServerMessage for BorrowedView<'a> {
+    type Owned = OwnedView;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedView(String);
+
+impl fh_rpc::DecodeOwned for OwnedView {
+    fn decode_owned(src: bytes::Bytes) -> Result<Self, fh_rpc::DecodeError> {
+        let s = <String as fh_rpc::DecodeOwned>::decode_owned(src)?;
+        Ok(OwnedView(s))
+    }
+}
+
+#[fh_rpc::service]
+pub trait LifetimeOwnedService {
+    async fn fetch<'a>(&self, req: Doc<'a>) -> Result<BorrowedView<'a>, RpcError>;
+}
+
+struct LifetimeOwnedImpl;
+
+impl LifetimeOwnedService for LifetimeOwnedImpl {
+    async fn fetch<'a>(&self, _req: Doc<'a>) -> Result<BorrowedView<'a>, RpcError> {
+        Ok(BorrowedView("fetched"))
+    }
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macro_custom_lifetime_server_message_owned_compiles_and_roundtrips() {
+    let mut server = fh_rpc::Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fh_rpc::ServerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    register_lifetime_owned_service(&mut server, LifetimeOwnedImpl).unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("LifetimeOwnedService", vec![addr]);
+    let mut cfg = fh_rpc::ClientConfig::default();
+    cfg.transport_mode = fh_rpc::TransportMode::Tcp;
+    cfg.resolver = resolver;
+    let client = fh_rpc::Client::new(cfg).await.unwrap();
+    let stub = LifetimeOwnedServiceClient::new(client.handle());
+    let out: OwnedView = tokio::time::timeout(Duration::from_secs(2), stub.fetch(build_doc(3)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, OwnedView("fetched".to_string()));
+    client.close().await;
+    server.shutdown().await;
+}
+}

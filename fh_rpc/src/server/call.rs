@@ -381,6 +381,18 @@ impl ServerCall {
         Ok(())
     }
 
+    fn check_response_open(&self) -> Result<(), RpcError> {
+        if self.inner.status_done.load(Ordering::Acquire)
+            || self.inner.terminal_sent.load(Ordering::Acquire)
+        {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "response already finished",
+            ));
+        }
+        Ok(())
+    }
+
     /// Receive the next request MESSAGE payload.
     pub async fn recv_message(&self) -> Result<Option<Message>, RpcError> {
         match &self.inner.backend {
@@ -446,10 +458,7 @@ impl ServerCall {
 
     /// Encode and send a response message.
     pub async fn send_message<M: Encode + ?Sized>(&self, msg: &M) -> Result<(), RpcError> {
-        let mut bytes = encode_message(msg, self.inner.max_message_size).map_err(|e| {
-            RpcError::new(StatusCode::Internal, Origin::Local)
-                .with_message(e.message().unwrap_or("response encoding failed"))
-        })?;
+        let mut bytes = encode_message(msg, self.inner.max_message_size)?;
         let payload = Bytes::from(std::mem::take(&mut bytes));
         self.send_encoded(payload).await
     }
@@ -459,6 +468,7 @@ impl ServerCall {
         if self.inner.is_cancelled() {
             return Err(RpcError::cancelled());
         }
+        self.check_response_open()?;
         if payload.len() > self.inner.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
                 .with_message("response message too large"));
@@ -468,27 +478,17 @@ impl ServerCall {
             CallBackend::Tcp(b) => {
                 let len = payload.len();
                 if self.inner.mode == CallMode::Unary {
-                    if let Err(payload) = self.inner.unary_response_buf.set(payload) {
-                        // Unary responses are contractually single-message; if a
-                        // handler sends more than one, flush this one directly.
-                        let _guard = b.send_lock.lock().await;
-                        let hdr_len = u32::try_from(payload.len()).map_err(|_| {
-                            RpcError::local_message(StatusCode::Internal, "encode error: overflow")
-                        })?;
-                        let header = crate::proto::FrameHeader {
-                            ty: crate::proto::FrameType::Message.as_u8(),
-                            flags: 0,
-                            len: hdr_len,
-                        }
-                        .encode();
-                        b.response
-                            .send_encoded_frame(header, payload, false)
-                            .await?;
+                    if self.inner.unary_response_buf.set(payload).is_err() {
+                        return Err(RpcError::local_message(
+                            StatusCode::InvalidArgument,
+                            "unary response permits at most one message",
+                        ));
                     }
                     trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                     return Ok(());
                 }
                 let _guard = b.send_lock.lock().await;
+                self.check_response_open()?;
                 let hdr_len = u32::try_from(len).map_err(|_| {
                     RpcError::local_message(StatusCode::Internal, "encode error: overflow")
                 })?;
@@ -515,6 +515,7 @@ impl ServerCall {
         bytes: Bytes,
         count: usize,
     ) -> Result<(), RpcError> {
+        self.check_response_open()?;
         let len = bytes.len();
         response.send_bytes_batched(bytes, false).await?;
         self.inner
@@ -540,6 +541,7 @@ impl ServerCall {
         if self.inner.is_cancelled() {
             return Err(RpcError::cancelled());
         }
+        self.check_response_open()?;
         if self.inner.mode == CallMode::Unary {
             for msg in msgs {
                 self.send_message(&msg).await?;
@@ -588,6 +590,7 @@ impl ServerCall {
         if self.inner.is_cancelled() {
             return Err(RpcError::cancelled());
         }
+        self.check_response_open()?;
         if self.inner.mode == CallMode::Unary {
             return Err(RpcError::local_message(
                 StatusCode::InvalidArgument,

@@ -1,6 +1,22 @@
 #![allow(clippy::field_reassign_with_default)]
+
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use fh_rpc::{Client, ClientConfig, ConfigError, Server, ServerConfig, TransportMode};
 
+timeout_test! {
 #[tokio::test]
 async fn invalid_server_and_client_configs_error() {
     assert_eq!(ServerConfig::default().ipc.max_borrowed_samples, 16);
@@ -58,8 +74,10 @@ async fn invalid_server_and_client_configs_error() {
         .unwrap();
     server.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test]
 async fn ipc_mode_config_checks() {
     let mut ccfg = ClientConfig::default();
@@ -78,8 +96,10 @@ async fn ipc_mode_config_checks() {
         .unwrap();
     server.shutdown().await;
 }
+}
 
 #[cfg(not(feature = "ipc"))]
+timeout_test! {
 #[tokio::test]
 async fn ipc_mode_unavailable_without_feature() {
     let mut ccfg = ClientConfig::default();
@@ -94,4 +114,30 @@ async fn ipc_mode_unavailable_without_feature() {
         .err()
         .expect("require_ipc must fail without ipc feature");
     assert!(matches!(err, fh_rpc::BindError::Ipc(_)));
+}
+}
+
+timeout_test! {
+#[tokio::test]
+async fn timeout_configs_reject_overflowing_or_unbounded_values() {
+    let mut scfg = ServerConfig::default();
+    scfg.accept_timeout = std::time::Duration::MAX;
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
+
+    let mut scfg = ServerConfig::default();
+    scfg.graceful_timeout = std::time::Duration::from_secs(25 * 60 * 60);
+    assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .is_err());
+
+    let mut ccfg = ClientConfig::default();
+    ccfg.connect_timeout = std::time::Duration::MAX;
+    assert!(Client::new(ccfg).await.is_err());
+
+    let mut ccfg = ClientConfig::default();
+    ccfg.mux.write_timeout = Some(std::time::Duration::MAX);
+    assert!(Client::new(ccfg).await.is_err());
+}
 }

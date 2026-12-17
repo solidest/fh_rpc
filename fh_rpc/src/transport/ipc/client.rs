@@ -23,11 +23,12 @@ use crate::transport::TransportKind;
 
 use super::{
     channel_id_for, channel_names, create_node, create_publisher, create_service,
-    create_subscriber, decode_stream_frame_from_raw, encode_control_envelope_stack, inbox_name,
-    open_service, parse_control_from_raw, parse_raw_sample, poll_idle, send_sample_bytes,
+    create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
+    encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
+    parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes,
     send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind, ControlMessage,
-    CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState, IpcNode, IpcPublisher,
-    IpcServiceFactory, IpcSubscriber, PollWaiter,
+    ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState,
+    IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, OrderedControlQueue, PollWaiter,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -353,6 +354,8 @@ struct ClientSlotCore {
     borrow_count: Arc<AtomicUsize>,
     last_used_ms: AtomicU64,
     closed: AtomicBool,
+    control_queue: OrderedControlQueue,
+    status_terminated: AtomicBool,
     notify: tokio::sync::Notify,
 }
 
@@ -428,31 +431,40 @@ impl IpcClientResources {
 
     pub(crate) fn send_control_sync(&self, msg: ControlMessage) {
         let env = encode_control_envelope_stack(self.channel_id, &msg);
-        let sent = self
-            .slot
-            .core
-            .c2s_pub
-            .loan_slice_uninit(env.len())
-            .ok()
-            .map(|sample| {
+        let core = &self.slot.core;
+        if !self.server_accepts_control() {
+            // Rejected channels never open the control service; best effort.
+            if let Ok(sample) = core.c2s_pub.loan_slice_uninit(env.len()) {
                 let sample = sample.write_from_fn(|i| env[i]);
-                matches!(sample.send(), Ok(n) if n > 0)
-            })
-            .unwrap_or(false);
-        if sent {
+                let _ = sample.send();
+            }
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let core = Arc::clone(&self.slot.core);
-            let bytes = env.to_vec();
-            handle.spawn(async move {
-                while !core.closed.load(Ordering::Acquire) {
-                    if send_sample_bytes(&core.c2s_pub, &bytes).await.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+        let outcome = core.control_queue.send_or_queue(env.to_vec(), |bytes| {
+            match core.c2s_pub.loan_slice_uninit(bytes.len()) {
+                Ok(sample) => {
+                    let sample = sample.write_from_slice(bytes);
+                    matches!(sample.send(), Ok(n) if n > 0)
                 }
-            });
+                Err(_) => false,
+            }
+        });
+        match outcome {
+            ControlQueueOutcome::SentDirect | ControlQueueOutcome::Queued => {}
+            ControlQueueOutcome::SpawnFlusher => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let core = Arc::clone(core);
+                    handle.spawn(async move {
+                        flush_client_control_queue(core).await;
+                    });
+                } else {
+                    flush_client_control_queue_blocking(core);
+                }
+            }
+            ControlQueueOutcome::Full => {
+                core.closed.store(true, Ordering::Release);
+                core.notify.notify_waiters();
+            }
         }
     }
 
@@ -477,9 +489,9 @@ impl IpcClientResources {
             }
             return Ok(());
         }
-        send_sample_bytes(&self.slot.core.c2s_pub, &env)
+        send_control_bytes_retry(&self.slot.core.c2s_pub, &env, &self.slot.core.closed)
             .await
-            .map_err(|e| e.to_rpc())
+            .map_err(|m| RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(m))
     }
 
     async fn acquire_req_credit(
@@ -527,7 +539,6 @@ impl IpcClientResources {
     pub(crate) fn fail_and_cancel(&self, code: u32) {
         self.mark_unusable();
         self.send_control_sync(ControlMessage::cancel(code));
-        self.invalidate_endpoint();
     }
 
     pub(crate) fn invalidate_endpoint(&self) {
@@ -545,6 +556,33 @@ impl Drop for IpcClientResources {
         if self.reusable.load(Ordering::Acquire) {
             self.runtime
                 .return_slot(self.endpoint, Arc::clone(&self.slot));
+        }
+    }
+}
+
+async fn flush_client_control_queue(core: Arc<ClientSlotCore>) {
+    loop {
+        let next = core.control_queue.pop_next();
+        let Some(bytes) = next else {
+            break;
+        };
+        if core.closed.load(Ordering::Acquire) {
+            core.control_queue.clear();
+            break;
+        }
+        let _ = send_control_bytes_retry(&core.c2s_pub, &bytes, &core.closed).await;
+    }
+}
+
+fn flush_client_control_queue_blocking(core: &ClientSlotCore) {
+    while let Some(bytes) = core.control_queue.pop_next() {
+        if core.closed.load(Ordering::Acquire) {
+            core.control_queue.clear();
+            break;
+        }
+        if let Ok(sample) = core.c2s_pub.loan_slice_uninit(bytes.len()) {
+            let sample = sample.write_from_slice(&bytes);
+            let _ = sample.send();
         }
     }
 }
@@ -591,12 +629,16 @@ async fn create_slot(
         .await
         .map_err(|e| e.to_rpc())?;
 
-    let deadline = tokio::time::Instant::now().checked_add(cfg.connect_timeout);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(cfg.connect_timeout)
+        .ok_or_else(|| {
+            RpcError::local_message(StatusCode::InvalidArgument, "connect_timeout overflow")
+        })?;
     let resp_factory = loop {
         match open_service(&runtime.node, &names.resp) {
             Ok(f) => break f,
             Err(_) => {
-                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC response channel not established"));
                 }
@@ -604,12 +646,13 @@ async fn create_slot(
             }
         }
     };
+    let queue_capacity = effective_queue_capacity(&resp_factory, queue_capacity);
     let resp_sub = create_subscriber(&resp_factory, data_buffer).map_err(ipc_unavailable)?;
     let s2c_factory = loop {
         match open_service(&runtime.node, &names.s2c) {
             Ok(f) => break f,
             Err(_) => {
-                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                if tokio::time::Instant::now() >= deadline {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC control channel not established"));
                 }
@@ -637,6 +680,8 @@ async fn create_slot(
         borrow_count: Arc::new(AtomicUsize::new(0)),
         last_used_ms: AtomicU64::new(0),
         closed: AtomicBool::new(false),
+        control_queue: OrderedControlQueue::new(),
+        status_terminated: AtomicBool::new(false),
         notify: tokio::sync::Notify::new(),
     });
     let control_task = {
@@ -675,8 +720,21 @@ pub(crate) async fn setup_channel(
         Some(slot) => slot,
         None => create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
     };
-    // Drop stale data samples left from a previous call on this slot.
-    while let Ok(Some(_)) = slot.core.resp_sub.receive() {}
+    // Drop stale data samples left from a previous call on this slot. A
+    // sample arriving after the previous call's terminal STATUS is a protocol
+    // violation, even when it was delivered after the slot returned to the
+    // pool.
+    let mut had_stale = false;
+    while let Ok(Some(_)) = slot.core.resp_sub.receive() {
+        had_stale = true;
+    }
+    let previous_terminated = slot.core.status_terminated.swap(false, Ordering::AcqRel);
+    if had_stale && previous_terminated {
+        slot.core.closed.store(true, Ordering::Release);
+        return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+            .with_message("trailing response frame after STATUS"));
+    }
+    slot.core.status_terminated.store(false, Ordering::Release);
     let channel_id = channel_id_for(runtime.client_id, call_id);
     let queue_capacity = slot.core.queue_capacity;
     let resources = Arc::new(IpcClientResources {
@@ -863,6 +921,7 @@ impl IpcRequestWriter {
             }
             Err(e) => {
                 self.resources.fail_and_cancel(reset_code::INTERNAL);
+                self.resources.invalidate_endpoint();
                 let err = e.to_rpc();
                 self.state.finish_err(&err);
                 Err(err)
@@ -914,6 +973,7 @@ impl IpcRequestWriter {
             Ok(()) => permit.forget(),
             Err(e) => {
                 self.resources.fail_and_cancel(reset_code::INTERNAL);
+                self.resources.invalidate_endpoint();
                 let err = e.to_rpc();
                 self.state.finish_err(&err);
                 return Err(err);
@@ -990,7 +1050,15 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.resources.fail_and_cancel(reset_code::CANCELLED);
+                let code = match e.code() {
+                    StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
+                    StatusCode::Cancelled => reset_code::CANCELLED,
+                    _ => reset_code::INTERNAL,
+                };
+                self.resources.fail_and_cancel(code);
+                if e.origin() == Origin::Transport {
+                    self.resources.invalidate_endpoint();
+                }
                 self.state.finish_err(&e);
                 Err(e)
             }
@@ -1040,6 +1108,7 @@ impl IpcResponseReader {
                 Ok(r) => r,
                 Err(e) => {
                     self.resources.fail_and_cancel(reset_code::INTERNAL);
+                    self.resources.invalidate_endpoint();
                     self.terminal = true;
                     self.state.finish_err(&e);
                     return Err(e);
@@ -1196,10 +1265,15 @@ impl IpcResponseReader {
                         return Err(err);
                     }
                 };
-                if pre.proto_version != PROTOCOL_VERSION
-                    || pre.call_mode() != Some(expected_mode)
-                    || pre.call_id != expected_call_id
-                {
+                if pre.proto_version != PROTOCOL_VERSION || pre.call_mode().is_none() {
+                    let err = RpcError::new(StatusCode::Unimplemented, Origin::Transport)
+                        .with_message("invalid IPC response preamble version/mode");
+                    self.resources.fail_and_cancel(reset_code::UNIMPLEMENTED);
+                    self.terminal = true;
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
+                if pre.call_mode() != Some(expected_mode) || pre.call_id != expected_call_id {
                     let err = RpcError::local_message(
                         StatusCode::Internal,
                         "invalid IPC response preamble",
@@ -1283,20 +1357,25 @@ impl IpcResponseReader {
                         return Err(err);
                     }
                 };
+                self.resources
+                    .slot
+                    .core
+                    .status_terminated
+                    .store(true, Ordering::Release);
+                // Any queued frame after the terminal STATUS is a protocol
+                // violation; never silently report success or a remote error
+                // while trailing data is waiting.
+                let trailing = matches!(super::try_receive(self.resources.resp_sub()), Ok(Some(_)));
+                if trailing {
+                    let err = RpcError::local_message(
+                        StatusCode::Internal,
+                        "trailing response frame after STATUS",
+                    );
+                    self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
                 if status.code == StatusCode::Ok {
-                    // Any queued frame after the terminal STATUS is a protocol
-                    // violation; never silently report success with trailing data.
-                    let trailing =
-                        matches!(super::try_receive(self.resources.resp_sub()), Ok(Some(_)));
-                    if trailing {
-                        let err = RpcError::local_message(
-                            StatusCode::Internal,
-                            "trailing response frame after STATUS",
-                        );
-                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
-                        self.state.finish_err(&err);
-                        return Err(err);
-                    }
                     Ok(None)
                 } else {
                     let err = call::status_to_error(status);

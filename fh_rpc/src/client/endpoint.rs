@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use crate::error::RpcError;
 use crate::mux::{MuxConnection, MuxStream};
+use crate::proto::CallMode;
 use crate::transport::TransportKind;
 
 /// Cached connection state for a TCP endpoint.
@@ -21,8 +22,12 @@ pub(crate) enum EndpointConnState {
     },
 }
 
-pub(crate) type PendingStreamMap =
-    Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Arc<MuxStream>, RpcError>>>>>;
+pub(crate) struct PendingResponse {
+    pub mode: CallMode,
+    pub tx: oneshot::Sender<Result<Arc<MuxStream>, RpcError>>,
+}
+
+pub(crate) type PendingStreamMap = Arc<Mutex<HashMap<u64, PendingResponse>>>;
 
 /// Health status of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

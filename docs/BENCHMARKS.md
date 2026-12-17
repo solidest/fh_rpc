@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.10（2026-12-17，第三轮全量评审修复后复测） |
-| 对应需求 | PRD v1.20 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.19（4.5、6.10、12.1、12.4） |
+| 报告版本 | 6.11（2026-12-17，第四轮全量评审修复后复测） |
+| 对应需求 | PRD v1.21 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.20（4.5、6.10、12.1、12.4） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -122,6 +122,12 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 - 延迟/吞吐：IPC 一元 ~13.87 µs（~72.1k 次/秒，32 并发 ~169k 次/秒）；回环 TCP ~30.50 µs（~32.8k 次/秒，32 并发 ~111k 次/秒）。TCP 服务端流 32×1 KiB 逐消息 ~333 MB/s、`send_batch` ~584 MB/s、预编码 ~604 MB/s；TCP 客户端流 8×4 KiB 逐消息 ~566 MB/s、`send_batch` ~665 MB/s、预编码 ~674 MB/s；IPC 流式 ~1.37–7.72 GB/s。
 - 编解码：`codec/rpc_encode` 为 `codec/fhbin_encode` 的 ~100.4%，`codec/rpc_decode` 为 `codec/fhbin_decode` 的 ~108.8%，满足 ≥80% 要求。
 - 门禁判定：PRD 6.1 绝对目标除 `BENCHMARKS.md` §4.1 已记录的两项显式 waiver（TCP 单连接顺序吞吐、TCP 服务端流逐消息）外全部达标；相对基线、缺失/损坏基线、缺失指标与编解码比例校验通过。`alloc_probe` 活跃 slot 采样不再依赖固定 25 ms sleep。
+
+### 3.4 6.11 第四轮评审修复后复测（2026-12-17）
+
+- 预算：TCP 每调用总堆分配 14.63 次（≤15，小 STREAM_DATA 静默复制到 512 B 共享 slab 的摊薄增量）、IPC 12.04 次（≤20）；TCP 空闲端点 13.91 KB、IPC 231.88 KB（均 <256 KB）；IPC 活跃 slot ~4.15 MB（≤4 MiB）；空闲 CPU 0.66–1.33%（≤2%）。
+- 门禁：`scripts/bench_gate.py --runs 3` 全量通过；基线键集合改为强制一致后，因 `codec/rpc_encode`、`codec/rpc_decode` 为后续新增基准项，按严格门禁要求显式刷新 `target/bench_baseline.json`（原基线仅含 `codec/fhbin_*` 时间项）；其余既有指标相对旧基线均在容差内（IPC 客户端流 8×4 KiB 1.31× / 0.76×，服务端流 `send_batch` 1.14× / 0.88×，均在 40%/36% 时间与 25% 吞吐容差内）。编解码框架包装相对 fh_data 为 encode ~101.6–102.7%、decode ~97.2–97.4%（≥80%）。
+
 
 ## 4. 偏差与原因说明
 

@@ -83,7 +83,10 @@ impl TokenBucket {
     }
 
     pub fn try_acquire(&self) -> bool {
-        let now = Instant::now();
+        self.try_acquire_at(Instant::now())
+    }
+
+    fn try_acquire_at(&self, now: Instant) -> bool {
         let mut st = match self.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -380,7 +383,7 @@ impl Server {
             guard.clone()
         };
         for (_, conn) in &conns {
-            conn.send_goaway(conn.last_inbound_stream_id());
+            conn.send_goaway_current().await;
         }
 
         #[cfg(feature = "ipc")]
@@ -500,11 +503,14 @@ mod tests {
 
     #[test]
     fn token_bucket_refills() {
+        let base = Instant::now();
         let bucket = TokenBucket::new(10, 2);
-        assert!(bucket.try_acquire());
-        assert!(bucket.try_acquire());
-        assert!(!bucket.try_acquire());
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(bucket.try_acquire());
+        assert!(bucket.try_acquire_at(base));
+        assert!(bucket.try_acquire_at(base));
+        assert!(!bucket.try_acquire_at(base));
+        // 0.1 s at 10 tokens/s refills exactly one token; no wall-clock sleep.
+        assert!(bucket.try_acquire_at(base + Duration::from_millis(100)));
+        assert!(!bucket.try_acquire_at(base + Duration::from_millis(100)));
+        assert!(bucket.try_acquire_at(base + Duration::from_millis(200)));
     }
 }

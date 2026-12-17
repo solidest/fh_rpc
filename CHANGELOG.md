@@ -10,6 +10,14 @@
 
 ## [未发布]
 
+### 第四轮全量评审修复（PRD v1.21、DESIGN v1.20，2026-12-17）
+
+- **TCP 流生命周期与取消**：服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，避免销毁 Unary/双向流已发送 STATUS；客户端在 `start_server_stream_tcp`、`ClientStreamCall::finish` 与 `await_pending_response` 中容忍请求流 `STOP_SENDING` 并继续读取远端 STATUS；`wait_reset` 对 STOP_SENDING/本地 reset 完成并按首个 reset 码返回，重复 `STREAM_RESET` 不再覆盖；DATA-after-FIN 在归还信用前按原连接窗口校验；并发 `finish` 增加提交标记 + 通知避免取消时丢失 FIN；`open_stream_with_frames` 仅持有 open 锁到 OPEN 入队，信用等待不再阻塞同连接其他流。
+- **TCP 健壮性与内存**：GOAWAY `last_accepted_stream_id` 仅统计已接受入站流、二次 GOAWAY 取最小值、服务端原子快照并在立即关闭前有界刷新；控制帧溢出改为有界 FIFO + 单冲刷任务保序；reader/writer/keepalive 关键任务增加 panic 兜底关闭；reader 不再 await 满的入站 stream channel；小 `STREAM_DATA` 复制到连接紧凑 slab（512 B 分块）消除 64 KiB 读缓冲共享切片放大；连接/握手/健康检查/IPC 超时配置限制 ≤24h 并对 `checked_add` 溢出显式报错。
+- **客户端与编解码**：TCP 响应解码失败不再先记录成功 Span（`finish_ok` 延迟到解码完成后）；响应流在 PREAMBLE 前结束/失败时唤醒或按连接协议错误关闭；校验响应 PREAMBLE 的期望调用模式与 call_id；单等待者不再误归属畸形前导；服务端终态后拒绝继续发送 MESSAGE/额外 unary 消息，编码超限保留 `ResourceExhausted`。
+- **IPC**：`channel_queue_capacity` 两端按服务静态上限 clamp 并协商 `min(local, peer)` 有效容量；未知控制版本映射 `Unimplemented` 并确保终态 STATUS 不被 FIN 超时/控制错误吞掉；终态 STATUS 超时仅覆盖 STATUS 发送；控制发送改有界有序队列与 500 ms 可取消重试，避免 FIN 超越 STOP_SENDING 与 slot 关闭后任务滞留；拒绝等待使用 `acquire_owned` + 关闭通知；响应 PREAMBLE 版本/模式映射对齐 TCP；非 OK STATUS 与延迟尾部样本检查；本地错误不失效端点缓存；deadline 取消码不再被 CANCELLED 覆盖。
+- **宏/门禁/测试**：宏 `ServerMessage::Owned` 对自定义生命周期类型省略生命周期参数；`bench_gate.py` 强制当前指标与基线键集合一致、每条目字段完整合法（codec 仅允许时间项，非 codec 必须有合法 throughput/unit，拒绝 null/布尔/非有限值）；测试改用通知/条件等待移除固定 sleep 与轮询等待，config_errors 统一外层超时，keepalive 先建连，DATA-after-FIN 单批写入，补充 `()` 旧空载荷、早期流式响应 STATUS、IPC 容量协商、终态发送拒绝、TCP 解码失败 Span、宏生命周期与超时越界回归测试。由于新增 `codec/rpc_*` 指标使旧基线键集合不完整，按严格门禁要求显式刷新基线。
+
 ### 第三轮全量评审修复（PRD v1.20、DESIGN v1.19，2026-12-17）
 
 - **TCP 多路复用**：读任务对入站控制帧全部使用非阻塞/异步入队并在转交流前唤醒数据 waker，消除写队列满背压死锁；`release` 对服务端入站流提前结束发送 `STOP_SENDING`；`wait_reset` 仅将 reset 视为终态并在流已释放时返回错误；`finish` 通过 `LocalFinGuard` 在取消时回滚 `local_fin`；open-stream 用 `CreditGuard::mark_opened` 精确标记 OPEN 已入队；DATA-after-FIN 清空 assembler 并强制归还挂起连接信用；Uni 流终态按方向判定，活动流计数按未 reset 计数。

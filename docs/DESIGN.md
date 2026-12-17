@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.20 |
-| 文档版本 | v1.19 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.21 |
+| 文档版本 | v1.20 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -33,6 +33,7 @@
 | v1.17 | 2026-12-17 | 全量评审修复实现同步：TCP 接收窗/重组缓冲以声明窗口为硬上限（流内帧总长超窗返回 `ResourceExhausted`），发送信用改由 `CreditGuard` 原子预留/提交/退款，写任务在关闭通知/写超时下取消并唤醒 PONG 等待，协议错误先刷新 GOAWAY 再关闭连接，移除错误流的 GOAWAY 校验；客户端 `CallState`/挂起流 RAII 清理、`Client::close`/刷新/Drop 唤醒挂起流、连接关闭竞态检查；服务端校验调用模式匹配、截止时间优先于就绪 handler、unary 错误状态丢弃缓冲响应；IPC 信用上限钳制、控制同步发送重试、发布者活性检测、首样本未知信封版本 `Unimplemented` 与响应 PREAMBLE 错误发送 `CANCEL`、拒绝并发限流；隐藏 `Preamble`/`TraceContext` 导出；内置整数与 serde 数值范围/单字符校验拒绝截断；宏支持显式方法生命周期、生成分发生命周期省略并严格校验属性与 `register_fn`；`RequestSink` 可由 `BidiCall::into_request_sink` 获取并支持 `cancel`；未知 reset 码映射 `Unknown` 保留原码；`CancelToken` 改每令牌 `Notify`；ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片；门禁增加绝对目标/编解码相对比/缺失损坏基线失败/PR 运行；对应 PRD v1.18。 |
 | v1.18 | 2026-12-17 | 二次评审修复实现同步：TCP 重组等待时强制刷出半窗口信用消除大帧死锁；`wait_reset` 监听请求流 reset/REFUSED 唤醒流式调用；open-stream 记录 `open_sent` 避免取消时对未打开流发送 RESET 并守卫 OPEN 取消泄漏；终态 STATUS 发送按截止时间/500 ms 有界，`fail_with_goaway` 100 ms 有界；部分写任务重新检查关闭状态；重组缓冲合并小 chunk 防元数据放大，重置清空 assembler；已退休流按单调流 ID 范围判定迟到帧；GOAWAY 后新 `STREAM_OPEN` 仅拒绝该流；`local_fin` 预留在取消时回滚；IPC 预编码/STATUS 受 `sample_payload_limit` 约束（配置下限 522），错误路径标记不可复用并发送 CANCEL，peer-death 启动宽限，命名空间/slot 键包含端点地址（通配绑定回落 `any`），拒绝路径有界排队/排空，活动中流不受 slot 空闲超时影响；健康探测不产生 `call.error`；`RequestSink` 无 `ServerMessage` 约束且 `finish` 正常终结；serde map key/unit/enum 与 `()` 旧空载荷兼容；宏 `&self` 校验与 raw 标识符支持；门禁不自动覆盖基线；对应 PRD v1.19。 |
 | v1.19 | 2026-12-17 | 第三轮评审修复同步：TCP 读任务在所有入站控制响应使用非阻塞/异步入队并在可能 await 前唤醒数据 waker；服务端终态发送失败由 `finish_status` 统一 abort/reset，Done Span 需 `terminal_sent`；释放服务端入站流发送 `STOP_SENDING`；客户端流式请求流 `finish` 保留 reset 可观测性；流式响应先解码再标记调用完成；IPC 信用在接收队列为空时冲刷、拒绝等待有界、控制发送重试至 slot 关闭、按端点键清理缓存、未知控制版本映射 UNIMPLEMENTED；客户端 pending 表按连接代隔离；宏 raw 方法名与 `ServerMessage::Owned`、类型路径校验；门禁损坏基线严格拒绝且不自动覆盖、CI PR 基线策略；codec 基准增加实际消息路径；宏生成 unary 响应改为 `call_unary_decoded` 在解码成功后标记调用完成；测试增加统一外层超时。对应 PRD v1.20。 |
+| v1.20 | 2026-12-17 | 第四轮评审实现同步：服务端 `MuxStream::release` 仅对入站 `StreamKind::Uni` 且未收到远端 FIN 的流发送 `STOP_SENDING`；客户端 `finish`/`await_pending_response` 容忍请求流 `STOP_SENDING` 并继续读取响应流；`wait_reset` 对 `STREAM_RESET`/STOP_SENDING/本地 reset 完成并返回首个错误码，重复 `STREAM_RESET` 保留首个；TCP 响应解码在 `DecodeOwned` 成功后结束调用状态/Span；响应前导缺失/失败唤醒挂起等待者并关闭协议违规连接；客户端校验响应 PREAMBLE 的版本/模式/期望模式；GOAWAY 使用最后一次已接受入站流 ID、同锁快照且单调不增，关闭前有界等待写出；DATA-after-FIN 在归还缓冲信用前校验连接窗口；并发 `finish` 增加提交标记与通知；`open_stream_with_frames` 仅在入队 OPEN 期间持有 open 锁；小 STREAM_DATA 复制到每连接紧凑 slab（≤1 KiB 分块）限制读缓冲共享放大；控制帧溢出改有界 FIFO + 单冲刷任务；reader/writer/keepalive 任务增加 panic 兜底 close；reader 入站 channel 用 try_send；握手/连接/IPC 超时配置范围 >0 且 ≤24h 并对 `checked_add` 溢出显式报错；IPC 按对端服务静态上限 clamp 订阅并协商 `min(local, peer)` 队列容量，控制发送使用有界有序队列与可取消重试，未知控制版本最终发送 `Unimplemented` STATUS，终态 STATUS 超时仅覆盖 STATUS 发送；拒绝等待使用 `acquire_owned` + 关闭通知；服务端终态后拒绝继续发送响应消息，保留编码 `ResourceExhausted`；宏 `ServerMessage::Owned` 对自定义生命周期类型省略生命周期；门禁要求基线与当前指标键集合一致且字段完整合法；测试使用通知/条件等待替代固定 sleep 与轮询。对应 PRD v1.21。 |
 
 ---
 
@@ -816,14 +817,14 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
 ```
 
 - `STREAM_OPEN` 首帧必须为合法的 `STREAM_OPEN`；未打开即收到数据/控制操作按 6.2.2 处理。
-- 流状态回收由 RAII 守卫触发；重置流时丢弃该流所有未消费缓冲并向等待中的读写方广播错误。
+- 流状态回收由 RAII 守卫触发；重置流时丢弃该流所有未消费缓冲并向等待中的读写方广播错误。服务端 `release` 仅对入站单向请求流（`StreamKind::Uni`）且对端尚未 FIN 时发送 `STOP_SENDING`；客户端流式 `finish` 与响应前导等待容忍该 `STOP_SENDING` 并继续读取响应流 STATUS；`wait_reset` 在收到 `STREAM_RESET`、`STOP_SENDING` 或本地协议 reset 时以首个错误码完成；重复 `STREAM_RESET` 保留首个错误码。
 
 #### 6.9.2 窗口信用流控
 
 - 两级窗口：**每逻辑流每方向接收窗口**（默认 `stream_recv_window = 256 KiB`）与**连接级接收窗口**（默认 `conn_recv_window = 4 MiB`），通过连接前导声明初始值。
 - 发送侧维护每条流与连接的两个发送信用余额（初始取自对端前导声明）：发送 n 字节 `STREAM_DATA` 必须同时具备两侧 ≥ n 的信用，随后同时扣减；任一不足时发送 future 异步挂起，等待 `WINDOW_UPDATE` 唤醒。
 - 接收侧在应用层真正消费（读出）流数据时才释放额度，并在累计消费达到窗口一半（阈值）时发送 `WINDOW_UPDATE`（分别针对流与连接，`stream_id=0` 表示连接级），增量为自上次更新以来消费的字节数。
-- 接收缓冲（包括流重组器与尚未解析完成的流内帧字节）计入该流与连接的窗口硬上限；流内帧总长（6 字节帧头 + 载荷）不得大于当前流/连接接收窗口，超限时接收侧返回 `ResourceExhausted` 并关闭流。需要发送大于默认窗口的单条消息时应增大 `stream_recv_window`/`conn_recv_window`，或拆分为流式多条消息。当重组器需要等待下一 `STREAM_DATA` 时，接收侧先强制刷出所有低于半窗口阈值的已消费流/连接信用（`WINDOW_UPDATE`），避免发送方因剩余信用不足以补完合法大帧而永久阻塞；小 chunk 合并入 16 KiB 尾部缓冲以限制队列元数据放大。
+- 接收缓冲（包括流重组器与尚未解析完成的流内帧字节）计入该流与连接的窗口硬上限；流内帧总长（6 字节帧头 + 载荷）不得大于当前流/连接接收窗口，超限时接收侧返回 `ResourceExhausted` 并关闭流。小 `STREAM_DATA`（≤1 KiB）复制到连接内紧凑 slab（512 B 分块）后再入流队列，避免保留 64 KiB socket 读缓冲的共享切片放大。需要发送大于默认窗口的单条消息时应增大 `stream_recv_window`/`conn_recv_window`，或拆分为流式多条消息。当重组器需要等待下一 `STREAM_DATA` 时，接收侧先强制刷出所有低于半窗口阈值的已消费流/连接信用（`WINDOW_UPDATE`），避免发送方因剩余信用不足以补完合法大帧而永久阻塞；小 chunk 合并入 16 KiB 尾部缓冲以限制队列元数据放大。
 - **重置/丢弃时的信用回收**：当逻辑流被重置（本端发送或收到 `STREAM_RESET`）、被 `STOP_SENDING` 中止、因错误拒绝而关闭，或调用完成/取消导致接收缓冲中仍有未消费字节被丢弃时：对每条被丢弃字节数 `D`，本端**立即**发送 `WINDOW_UPDATE(0)`（连接级）归还 `D`；该流已终止，不再发送流级 `WINDOW_UPDATE`。对已重置流的迟到 `STREAM_DATA` 同样按到达字节数 `D` 立即归还连接级信用（`checked_add`，饱和于 `u32::MAX`）。发送侧在流重置/错误终止时同步清空该流发送信用记录，不再占用连接级信用计数。此规则保证连接级接收窗口不会因取消/重置/丢弃而永久泄漏（对应测试见 14.2）。
 - 协议违规：对端发送超过接收窗口的数据 → 连接协议错误，关闭连接（错误码 `0x03`）；缓冲区分配以窗口为硬上限，绝不因对端声明而无限增长。
 - 并发流上限：`STREAM_OPEN` 超过本端前导声明的 `max_incoming_streams` 时，回复 `STREAM_RESET(0x06 REFUSED)` 并回收该流状态；发送端将其映射为 `ResourceExhausted`。
@@ -840,6 +841,7 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
   - 请求方向（client→server）：客户端在物理 slot 的 `req` 端点发布该调用样本，服务端按 PREAMBLE 接入；
   - 响应方向（server→client）：服务端在物理 slot 的 `resp` 端点发布响应样本，客户端按 `channel_id` 匹配当前调用；
   - 逻辑通道与物理 slot 分离：物理 slot 维护四个 iceoryx2 发布-订阅服务，调用结束后 slot 回到有界池复用于后续调用；每次调用的流控信用、控制状态与信封 `channel_id` 独立初始化，保证调用语义隔离。
+- 通道容量协商：目录服务创建方声明的 `subscriber_max_buffer_size` 作为上限，对端创建订阅者时按 `min(请求值, 服务上限)` clamp；两端据对向服务静态配置协商有效队列容量 `min(local, peer)` 并用于信用限流与半窗口阈值，允许服务端与客户端配置不同 `ipc.channel_queue_capacity`。控制消息发送使用有界（256）FIFO 队列与单一冲刷任务保序并在 slot 关闭后快速退出（重试上限 500 ms）。
 - 通道复用：实现维护一个有界通道 slot 池（`ipc.max_concurrent_channels`，默认 256），对已结束调用及时回收/复用 slot 资源；超过上限时拒绝新调用并返回 `ResourceExhausted`（与 TCP 并发流上限语义一致）。客户端与服务端均按 slot 持久化端口与订阅者，slot 空闲超过 `ipc.channel_idle_timeout`（默认 30s）或对端发布者消失时回收；客户端在等待响应期间持有共享内存样本（`DocBuf`）时通过借用计数阻止该 slot 被复用，并在检出时校验发布者存活。
 - 数据面与控制面分离：数据面为共享内存样本（`PREAMBLE`/`MESSAGE`/`STATUS` 流内帧）；控制面为小型固定结构控制消息（调用打开/取消/停止发送/通道关闭），使用同一 slot 的独立控制端点样本，保证取消可及时送达。
 - 实现说明（v1.8）：每个物理 slot 建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、请求 `FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、响应 `FIN`、取消）；slot 服务名为 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/s<slot_id>/{req|resp|c2s|s2c}`。客户端在 `fh_rpc/<namespace>/<port>/inbox` 发送 28 字节发现消息 `Discovery { magic, client_instance_id: u64, call_id: u64, slot_id: u64 }`，服务端按 `(client_instance_id, slot_id)` 去重接入并创建/打开 slot；达到 `max_concurrent_channels` 时以 `ResourceExhausted` 状态拒绝（不建立持久 slot）。数据面与控制面通过每调用原子 `CreditLimiter` 实现异步等待背压（初始令牌数 = `channel_queue_capacity`，接收端按半窗口批量归还 `CREDIT`（队列容量为 1/2 时逐样本归还），发送端在无可用 token 时异步挂起）；跨控制/数据通道的 `FIN` 与数据样本采用到达竞态重查，服务端对 slot 切换窗口内提前到达的控制消息做有界暂存并在下一调用匹配后应用，避免丢失 `FIN`/`CREDIT`；控制任务持续排空控制通道，不因调用间切换而积压。所有 IPC 流内帧（含 PREAMBLE/STATUS）均保持共享内存样本零拷贝视图；信封与流内帧头直接写入 loaned 样本，避免中间缓冲复制。iceoryx2 节点配置 `subscriber_expired_connection_buffer=4`，inbox 服务 `subscriber_max_borrowed_samples=4` 且 `max_publishers = ipc.max_inbox_publishers`（默认 48），数据服务（`req`/`resp`）借用样本上限绑定 `ipc.max_borrowed_samples`（默认 16，1..=4096；控制服务 `c2s`/`s2c` 固定 4），使空闲 IPC 服务端框架+iceoryx2 元数据堆占用约 232 KB（< 256 KB），活跃 slot（客户端+服务端）约 3.44 MB（<4 MiB 预算）。每调用 `ServerCallControl` 的 `Arc` 在无其他引用时回收到 slot 池复用；取消/超时/丢弃的调用标记 slot 不可复用，避免旧服务端管线与新调用跨调用前言竞态。控制发送端与接收端均使用原子信用限流器（`CreditLimiter`，无竞争零分配）与全局控制通知（无每调用 `Notify` 分配）；服务端取消经 `IpcControlState` 状态传播（不再为 IPC 每调用分配 `CancelToken`），关闭时通过通道控制表向在途调用置 `CANCELLED`。控制/接受循环采用短活跃轮询窗口（1 ms 内 `yield_now`）后指数退避空闲睡眠（控制循环上限 8 ms、接受循环上限 2 ms），在保持连续调用低延迟的同时将空闲 CPU 降至 ~0.66–1.33%；客户端 slot 池在检出时惰性移除关闭/超时/发布者失效 slot（仅对候选空闲 slot 做发布者存活检查），池满时再清理过期项，避免每次归还全表扫描带来的并发开销。
@@ -1086,7 +1088,8 @@ pub struct HealthCheckConfig {
 | `ipc.max_borrowed_samples` | 16 | 1 ..= 4096 |
 | `ipc.channel_queue_capacity` | 64 | 1 ..= 4096 |
 | `ipc.sample_payload_limit` | 64 MiB | 1 ..= `max_message_size` 对应的帧上限（超界配置错误）；默认值 64 MiB 在仅调小 `max_message_size` 时仍视为有效，框架按帧载荷上限校验 |
-| `ipc.channel_idle_timeout` | 30s | > 0 |
+| `ipc.channel_idle_timeout` | 30s | > 0 且 ≤ 24h |
+| `connect_timeout` / `accept_timeout` / `graceful_timeout` / `mux.write_timeout` / `health_check.*` | 5s / 5s / 5s / None | > 0 且 ≤ 24h（防止 `Instant::checked_add` 溢出使超时失效） |
 
 - 服务端/客户端均提供 `with_tcp`、`with_mux`、`with_ipc` 便捷构造闭包，可直接调整字段。
 - `TransportMode::Ipc` 在未启用 `ipc` feature 或不支持的平台上于 `Client::new` 返回配置错误；`ServerConfig.ipc.enabled == false` 时服务端不创建 IPC 入口。

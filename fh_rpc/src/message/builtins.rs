@@ -766,4 +766,18 @@ mod tests {
             assert!(u64::decode(&out).is_err());
         }
     }
+
+    #[test]
+    fn unit_decodes_legacy_empty_payload_and_canonical_empty_object() {
+        // Canonical encoding (FhBin empty object) and legacy protocol v1
+        // zero-length payload must both decode to ().
+        assert!(<() as Decode>::decode(&[]).is_ok());
+        assert!(<() as Decode>::decode(EMPTY_DOC).is_ok());
+        let owned = <() as DecodeOwned>::decode_owned(bytes::Bytes::new());
+        assert!(owned.is_ok());
+        let mut canonical = Vec::new();
+        ().encode(&mut canonical).unwrap();
+        assert_eq!(canonical, EMPTY_DOC);
+        assert!(<() as Decode>::decode(&canonical).is_ok());
+    }
 }

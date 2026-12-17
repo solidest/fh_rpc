@@ -330,7 +330,9 @@ fn owned_type(ty: &Type) -> proc_macro2::TokenStream {
     if is_named(ty, "Doc") {
         quote!(::fh_rpc::DocBuf)
     } else {
-        quote!(<#ty as ::fh_rpc::ServerMessage>::Owned)
+        let mut elided = ty.clone();
+        elide_lifetimes_in_type(&mut elided);
+        quote!(<#elided as ::fh_rpc::ServerMessage>::Owned)
     }
 }
 

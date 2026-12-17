@@ -272,87 +272,95 @@ def merge_run_metrics(runs: list[dict]) -> dict:
     return merged
 
 
+def _valid_positive_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _validate_metric_entry(name: str, entry, label: str) -> list[str]:
+    failures = []
+    if not isinstance(entry, dict):
+        failures.append(f"{label} entry for {name} is malformed")
+        return failures
+    is_codec = name.startswith("codec/")
+    if "median_ns" not in entry:
+        failures.append(f"{name} {label} missing median_ns")
+    elif not _valid_positive_number(entry["median_ns"]):
+        failures.append(f"{name} {label} median_ns is invalid")
+    if is_codec:
+        if "throughput" in entry and entry["throughput"] is not None:
+            if not _valid_positive_number(entry["throughput"]):
+                failures.append(f"{name} {label} throughput is invalid")
+            unit = entry.get("throughput_unit")
+            if not isinstance(unit, str) or not unit:
+                failures.append(f"{name} {label} throughput_unit is invalid")
+    else:
+        if "throughput" not in entry:
+            failures.append(f"{name} {label} missing throughput")
+        elif not _valid_positive_number(entry["throughput"]):
+            failures.append(f"{name} {label} throughput is invalid")
+        unit = entry.get("throughput_unit")
+        if not isinstance(unit, str) or not unit:
+            failures.append(f"{name} {label} throughput_unit is invalid")
+    return failures
+
+
 def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
     failures = []
-    if not baseline:
+    if not isinstance(baseline, dict) or not baseline:
         return ["baseline is empty or unreadable"]
+    base_keys = set(baseline.keys())
+    current_keys = set(metrics.keys())
+    for missing in sorted(base_keys - current_keys):
+        failures.append(f"{missing} missing from current benchmark run")
+    for extra in sorted(current_keys - base_keys):
+        failures.append(f"{extra} missing from baseline (refresh baseline explicitly)")
     for name, base in sorted(baseline.items()):
-        if not isinstance(base, dict):
-            failures.append(f"baseline entry for {name} is malformed")
+        base_errors = _validate_metric_entry(name, base, "baseline")
+        failures.extend(base_errors)
+        if name not in metrics:
             continue
-        cur = metrics.get(name)
-        if cur is None:
-            failures.append(f"{name} missing from current benchmark run")
+        cur = metrics[name]
+        cur_errors = _validate_metric_entry(name, cur, "current")
+        failures.extend(cur_errors)
+        if base_errors or cur_errors:
             continue
-        b_time = base.get("median_ns")
-        c_time = cur.get("median_ns")
-        b_thr = base.get("throughput")
-        c_thr = cur.get("throughput")
-        if b_time is None and b_thr is None:
-            failures.append(f"{name} baseline entry has neither median_ns nor throughput")
-            continue
-        if b_time is not None and (
-            not isinstance(b_time, (int, float))
-            or not math.isfinite(b_time)
-            or b_time <= 0
-        ):
-            failures.append(f"{name} baseline median_ns is invalid")
-            continue
-        if c_time is not None and (
-            not isinstance(c_time, (int, float))
-            or not math.isfinite(c_time)
-            or c_time <= 0
-        ):
-            failures.append(f"{name} current median_ns is invalid")
-            continue
-        if b_thr is not None and (
-            not isinstance(b_thr, (int, float))
-            or not math.isfinite(b_thr)
-            or b_thr <= 0
-        ):
-            failures.append(f"{name} baseline throughput is invalid")
-            continue
-        if c_thr is not None and (
-            not isinstance(c_thr, (int, float))
-            or not math.isfinite(c_thr)
-            or c_thr <= 0
-        ):
-            failures.append(f"{name} current throughput is invalid")
-            continue
+        b_time = base["median_ns"]
+        c_time = cur["median_ns"]
         time_tol = time_tolerance_for(b_time)
-        thr_tol = throughput_tolerance_for(b_time)
-        if b_time is not None:
-            if c_time is None:
-                failures.append(f"{name} missing median_ns in current run")
-            else:
-                ratio = c_time / b_time
-                status = "ok" if ratio <= 1.0 + time_tol else "REGRESSED"
-                print(
-                    f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
-                    f"({ratio:.2f}x, tol {time_tol * 100:.0f}%) {status}"
-                )
-                if ratio > 1.0 + time_tol:
-                    failures.append(
-                        f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
-                    )
-        if b_thr is not None:
-            if c_thr is None:
-                failures.append(f"{name} missing throughput in current run")
-            elif base.get("throughput_unit") != cur.get("throughput_unit"):
+        ratio = c_time / b_time
+        status = "ok" if ratio <= 1.0 + time_tol else "REGRESSED"
+        print(
+            f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
+            f"({ratio:.2f}x, tol {time_tol * 100:.0f}%) {status}"
+        )
+        if ratio > 1.0 + time_tol:
+            failures.append(
+                f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
+            )
+        if "throughput" in base:
+            b_thr = base["throughput"]
+            c_thr = cur["throughput"]
+            if base.get("throughput_unit") != cur.get("throughput_unit"):
                 failures.append(
                     f"{name} throughput unit changed "
                     f"({base.get('throughput_unit')} -> {cur.get('throughput_unit')})"
                 )
             else:
-                ratio = c_thr / b_thr
-                status = "ok" if ratio >= 1.0 - thr_tol else "REGRESSED"
+                thr_tol = throughput_tolerance_for(b_time)
+                thr_ratio = c_thr / b_thr
+                thr_status = "ok" if thr_ratio >= 1.0 - thr_tol else "REGRESSED"
                 print(
-                    f"[bench] {name}: throughput {ratio:.2f}x baseline "
-                    f"(tol {thr_tol * 100:.0f}%) {status}"
+                    f"[bench] {name}: throughput {thr_ratio:.2f}x baseline "
+                    f"(tol {thr_tol * 100:.0f}%) {thr_status}"
                 )
-                if ratio < 1.0 - thr_tol:
+                if thr_ratio < 1.0 - thr_tol:
                     failures.append(
-                        f"{name} throughput regressed {ratio:.2f}x vs baseline "
+                        f"{name} throughput regressed {thr_ratio:.2f}x vs baseline "
                         f"(tol {thr_tol:.2f})"
                     )
     return failures

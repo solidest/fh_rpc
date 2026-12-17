@@ -327,7 +327,7 @@ async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear
         let drained: Vec<_> = {
             let current = entry.pending();
             let mut pending = lock(&current);
-            pending.drain().map(|(_, tx)| tx).collect()
+            pending.drain().map(|(_, item)| item.tx).collect()
         };
         for tx in drained {
             let _ = tx.send(Err(RpcError::new(

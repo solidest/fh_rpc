@@ -63,7 +63,7 @@ pub(crate) async fn handle_connection(stream: TcpStream, shared: Arc<ServerShare
     );
     let conn_id = shared.register_connection(conn.clone());
     if shared.is_shutdown() {
-        conn.send_goaway(conn.last_inbound_stream_id());
+        conn.send_goaway_current().await;
         conn.close(RpcError::unavailable());
         shared.remove_connection(conn_id);
         return;

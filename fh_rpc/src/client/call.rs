@@ -23,7 +23,7 @@ use crate::trace;
 use crate::transport::tcp::handshake::{apply_socket_options, client_handshake};
 use crate::transport::TransportKind;
 
-use super::endpoint::{EndpointConnState, PendingStreamMap};
+use super::endpoint::{EndpointConnState, PendingResponse, PendingStreamMap};
 use super::{ClientInner, EndpointEntry};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -529,10 +529,16 @@ pub(crate) async fn get_tcp_client(
         let peer = client_handshake(&mut stream, cfg, addr).await?;
         Ok::<(TcpStream, ConnectionPreface), RpcError>((stream, peer))
     };
-    let connect_res = match tokio::time::timeout(connect_timeout, connect_fut).await {
-        Ok(r) => r,
-        Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-            .with_message("connect timeout")),
+    let connect_res = match tokio::time::Instant::now().checked_add(connect_timeout) {
+        Some(deadline) => match tokio::time::timeout_at(deadline, connect_fut).await {
+            Ok(r) => r,
+            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("connect timeout")),
+        },
+        None => Err(RpcError::local_message(
+            StatusCode::InvalidArgument,
+            "connect_timeout overflow",
+        )),
     };
     let (stream, peer) = match connect_res {
         Ok(v) => v,
@@ -569,28 +575,20 @@ pub(crate) async fn get_tcp_client(
     Ok(conn)
 }
 
-fn fail_unidentified_pending(pending: &PendingStreamMap, conn: &MuxConnection) {
-    let mut map = lock(pending);
-    let len = map.len();
-    if len == 1 {
-        let item = map.drain().next();
-        drop(map);
-        if let Some((_, tx)) = item {
-            let _ = tx.send(Err(RpcError::local_message(
-                StatusCode::Internal,
-                "invalid response preamble",
-            )));
-        }
-    } else if len > 1 {
-        drop(map);
-        // The offending caller cannot be identified without a valid PREAMBLE;
-        // close the connection as a protocol error so every waiter receives an
-        // explicit Unavailable rather than being silently left in the shared map.
-        conn.close(
-            RpcError::new(StatusCode::Internal, Origin::Transport)
-                .with_message("invalid response preamble"),
-        );
+fn fail_unidentified_pending(
+    pending: &PendingStreamMap,
+    conn: &MuxConnection,
+    message: &'static str,
+) {
+    let err = RpcError::new(StatusCode::Internal, Origin::Transport).with_message(message);
+    let drained: Vec<_> = {
+        let mut map = lock(pending);
+        map.drain().map(|(_, item)| item.tx).collect()
+    };
+    for tx in drained {
+        let _ = tx.send(Err(err.clone()));
     }
+    conn.close(err);
 }
 
 async fn tcp_incoming_loop(
@@ -618,6 +616,11 @@ async fn tcp_incoming_loop(
                                 Ok(Some(f)) => f,
                                 Ok(None) => {
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "response stream ended before preamble",
+                                    );
                                     return;
                                 }
                                 Err(e) => {
@@ -626,33 +629,59 @@ async fn tcp_incoming_loop(
                                     } else if e.code() == StatusCode::Internal {
                                         let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                     }
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "response stream failed before preamble",
+                                    );
                                     return;
                                 }
                             };
                             if frame.ty != FrameType::Preamble.as_u8() {
                                 let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                fail_unidentified_pending(&pending, &stream_conn);
+                                fail_unidentified_pending(
+                                    &pending,
+                                    &stream_conn,
+                                    "invalid response preamble",
+                                );
                                 return;
                             }
                             let pre = match Preamble::decode(&frame.payload) {
                                 Ok(p) => p,
                                 Err(_) => {
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                    fail_unidentified_pending(&pending, &stream_conn);
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "invalid response preamble",
+                                    );
                                     return;
                                 }
                             };
-                            if pre.proto_version != PROTOCOL_VERSION
-                                || pre.call_mode().is_none()
-                            {
+                            let expected_mode = match pre.call_mode() {
+                                Some(mode) => mode,
+                                None => {
+                                    let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
+                                    let sender = { lock(&pending).remove(&pre.call_id) };
+                                    if let Some(item) = sender {
+                                        let _ = item.tx.send(Err(RpcError::new(
+                                            StatusCode::Unimplemented,
+                                            Origin::Remote,
+                                        )
+                                        .with_message("unsupported response preamble mode")));
+                                    }
+                                    return;
+                                }
+                            };
+                            if pre.proto_version != PROTOCOL_VERSION {
                                 let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
                                 let sender = { lock(&pending).remove(&pre.call_id) };
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(Err(RpcError::new(
+                                if let Some(item) = sender {
+                                    let _ = item.tx.send(Err(RpcError::new(
                                         StatusCode::Unimplemented,
                                         Origin::Remote,
                                     )
-                                    .with_message("invalid response preamble version/mode")));
+                                    .with_message("unsupported response preamble version")));
                                 }
                                 return;
                             }
@@ -662,8 +691,16 @@ async fn tcp_incoming_loop(
                                 map.remove(&pre.call_id)
                             };
                             match sender {
-                                Some(tx) => {
-                                    let _ = tx.send(Ok(stream));
+                                Some(item) if item.mode == expected_mode => {
+                                    let _ = item.tx.send(Ok(stream));
+                                }
+                                Some(item) => {
+                                    let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                    let _ = item.tx.send(Err(RpcError::new(
+                                        StatusCode::Internal,
+                                        Origin::Remote,
+                                    )
+                                    .with_message("response preamble call mode mismatch")));
                                 }
                                 None => {
                                     let _ = stream.reset(reset_code::CANCELLED).await;
@@ -712,7 +749,7 @@ impl Drop for PendingStreamGuard {
 fn wake_pending_unavailable(pending: &PendingStreamMap) {
     let drained: Vec<_> = {
         let mut map = lock(pending);
-        map.drain().map(|(_, tx)| tx).collect()
+        map.drain().map(|(_, item)| item.tx).collect()
     };
     for tx in drained {
         let _ = tx.send(Err(RpcError::new(
@@ -753,7 +790,11 @@ impl TcpResponseReader {
         if self.terminal {
             return Ok(None);
         }
-        self.state.check_interrupt()?;
+        if let Err(e) = self.state.check_interrupt() {
+            self.terminal = true;
+            self.stream.release().await;
+            return Err(e);
+        }
         let frame_res = match self.stream.try_read_frame(&self.limits) {
             Ok(Some(frame)) => Ok(frame),
             Err(e) => Err(e),
@@ -840,7 +881,6 @@ impl TcpResponseReader {
                     return Err(err);
                 }
                 if status.code == StatusCode::Ok {
-                    self.state.finish_ok();
                     self.stream.release().await;
                     Ok(None)
                 } else {
@@ -915,7 +955,7 @@ impl TcpRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.state.finish_err(&e);
+                self.finish_send_error(&e);
                 Err(e)
             }
         }
@@ -946,9 +986,15 @@ impl TcpRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.state.finish_err(&e);
+                self.finish_send_error(&e);
                 Err(e)
             }
+        }
+    }
+
+    fn finish_send_error(&self, err: &RpcError) {
+        if self.stream.stop_sending_code().is_none() {
+            self.state.finish_err(err);
         }
     }
 
@@ -970,7 +1016,7 @@ impl TcpRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.state.finish_err(&e);
+                self.finish_send_error(&e);
                 Err(e)
             }
         }
@@ -1204,7 +1250,15 @@ impl RawClientStreamCall {
     pub(crate) async fn finish(mut self) -> Result<Message, RpcError> {
         let result = match &mut self.backend {
             ClientStreamBackend::Tcp(c) => {
-                c.writer.finish_send().await?;
+                if let Err(e) = c.writer.finish_send().await {
+                    // A server that responds early (unknown method, rate limit,
+                    // handler error) may STOP_SENDING the request stream while
+                    // its response STATUS is still pending on the response
+                    // stream. Continue to read that terminal STATUS.
+                    if c.writer.stream.stop_sending_code().is_none() {
+                        return Err(e);
+                    }
+                }
                 if c.reader.is_none() {
                     let Some(rx) = c.pending_response.take() else {
                         let err = RpcError::local_message(
@@ -1727,30 +1781,61 @@ pub(crate) async fn unary_tcp(
 
 async fn await_pending_response(
     state: &Arc<CallState>,
-    rx: oneshot::Receiver<Result<Arc<MuxStream>, RpcError>>,
+    mut rx: oneshot::Receiver<Result<Arc<MuxStream>, RpcError>>,
     request_stream: &Arc<MuxStream>,
 ) -> Result<Arc<MuxStream>, RpcError> {
     state.check_interrupt()?;
-    let reset = request_stream.wait_reset();
-    tokio::pin!(reset);
-    tokio::select! {
-        biased;
-        res = rx => match res {
-            Ok(Ok(r)) => {
-                // Preserve interrupt priority if a deadline/cancel became ready
-                // in the same poll as the response stream.
-                state.check_interrupt()?;
-                Ok(r)
+    let mut stop_only =
+        request_stream.stop_sending_code().is_some() && request_stream.peer_reset_code().is_none();
+    loop {
+        if stop_only {
+            tokio::select! {
+                biased;
+                res = &mut rx => {
+                    return match res {
+                        Ok(Ok(r)) => {
+                            state.check_interrupt()?;
+                            Ok(r)
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                            .with_message("response channel closed")),
+                    };
+                }
+                err = state.wait_interrupt() => return Err(err),
             }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("response channel closed")),
-        },
-        err = state.wait_interrupt() => Err(err),
-        res = &mut reset => match res {
-            Ok(code) => Err(RpcError::from_reset_code(code)),
-            Err(e) => Err(e),
-        },
+        }
+        let reset = request_stream.wait_reset();
+        tokio::pin!(reset);
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                return match res {
+                    Ok(Ok(r)) => {
+                        // Preserve interrupt priority if a deadline/cancel became ready
+                        // in the same poll as the response stream.
+                        state.check_interrupt()?;
+                        Ok(r)
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("response channel closed")),
+                };
+            }
+            err = state.wait_interrupt() => return Err(err),
+            res = &mut reset => match res {
+                Ok(code) => {
+                    if request_stream.stop_sending_code().is_some()
+                        && request_stream.peer_reset_code().is_none()
+                    {
+                        stop_only = true;
+                    } else {
+                        return Err(RpcError::from_reset_code(code));
+                    }
+                }
+                Err(e) => return Err(e),
+            },
+        }
     }
 }
 
@@ -1810,7 +1895,13 @@ pub(crate) async fn start_server_stream_tcp(
     let (tx, rx) = oneshot::channel();
     {
         let mut map = lock(&pending_map);
-        map.insert(call_id, tx);
+        map.insert(
+            call_id,
+            PendingResponse {
+                mode: CallMode::ServerStream,
+                tx,
+            },
+        );
     }
     let mut pending_guard = PendingStreamGuard::new(Arc::clone(&pending_map), call_id);
     state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
@@ -1845,7 +1936,7 @@ pub(crate) async fn start_server_stream_tcp(
         // A server that finishes early may STOP_SENDING the request direction
         // while still opening the response stream with a terminal STATUS.
         // Only a reset (REFUSED/UNIMPLEMENTED) or local failure aborts here.
-        let peer_stopped = !stream.was_reset() && stream.stop_sending_code().is_some();
+        let peer_stopped = stream.stop_sending_code().is_some();
         if !peer_stopped {
             state.finish_err(&e);
             let _ = stream.release().await;
@@ -1911,7 +2002,7 @@ async fn open_streaming_tcp_request(
     let (tx, rx) = oneshot::channel();
     {
         let mut map = lock(&pending_map);
-        map.insert(call_id, tx);
+        map.insert(call_id, PendingResponse { mode, tx });
     }
     let mut pending_guard = PendingStreamGuard::new(Arc::clone(&pending_map), call_id);
     let opened = interruptible(

@@ -11,9 +11,10 @@ pub use envelope::{
 };
 pub(crate) use server::{IpcServerBackend, IpcServerRuntime};
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -240,11 +241,27 @@ pub(crate) fn create_subscriber(
     factory: &IpcServiceFactory,
     buffer_capacity: usize,
 ) -> Result<IpcSubscriber, String> {
+    use iceoryx2::prelude::PortFactory as _;
+    let service_max = factory.static_config().subscriber_max_buffer_size().max(1);
     factory
         .subscriber_builder()
-        .buffer_size(buffer_capacity.max(1))
+        .buffer_size(buffer_capacity.max(1).min(service_max))
         .create()
         .map_err(|e| format!("create subscriber failed: {e:?}"))
+}
+
+/// Effective per-direction queue capacity when the two peers configured
+/// different `channel_queue_capacity` values. Each side learns the peer's
+/// advertised service buffer size from the factory opened for the opposite
+/// direction and both converge on `min(local, peer)`.
+pub(crate) fn effective_queue_capacity(factory: &IpcServiceFactory, offered: usize) -> usize {
+    use iceoryx2::prelude::PortFactory as _;
+    let peer = factory
+        .static_config()
+        .subscriber_max_buffer_size()
+        .saturating_sub(2)
+        .max(1);
+    offered.min(peer).max(1)
 }
 
 /// Owned iceoryx2 shared-memory sample backing a message payload.
@@ -645,6 +662,108 @@ pub(crate) async fn send_sample_bytes(
     }
 }
 
+pub(crate) const CONTROL_QUEUE_CAPACITY: usize = 256;
+
+pub(crate) enum ControlQueueOutcome {
+    SentDirect,
+    Queued,
+    SpawnFlusher,
+    Full,
+}
+
+/// Bounded FIFO queue for synchronous control frames. A single flusher task
+/// drains it in order, eliminating per-frame spawned senders that could race
+/// (e.g. FIN overtaking STOP_SENDING) or accumulate without bound.
+pub(crate) struct OrderedControlQueue {
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    draining: AtomicBool,
+}
+
+impl OrderedControlQueue {
+    pub(crate) fn new() -> Self {
+        OrderedControlQueue {
+            queue: Mutex::new(VecDeque::new()),
+            draining: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn send_or_queue(
+        &self,
+        bytes: Vec<u8>,
+        try_now: impl FnOnce(&[u8]) -> bool,
+    ) -> ControlQueueOutcome {
+        let mut queue = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if queue.is_empty() && !self.draining.load(Ordering::Acquire) && try_now(&bytes) {
+            return ControlQueueOutcome::SentDirect;
+        }
+        if queue.len() >= CONTROL_QUEUE_CAPACITY {
+            return ControlQueueOutcome::Full;
+        }
+        queue.push_back(bytes);
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            ControlQueueOutcome::SpawnFlusher
+        } else {
+            ControlQueueOutcome::Queued
+        }
+    }
+
+    pub(crate) fn pop_next(&self) -> Option<Vec<u8>> {
+        let mut queue = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(bytes) = queue.pop_front() {
+            Some(bytes)
+        } else {
+            self.draining.store(false, Ordering::Release);
+            None
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut queue = match self.queue.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        queue.clear();
+        self.draining.store(false, Ordering::Release);
+    }
+}
+
+/// Best-effort control retry bounded in time and cancelled promptly when the
+/// owning slot closes.
+pub(crate) async fn send_control_bytes_retry(
+    publisher: &IpcPublisher,
+    bytes: &[u8],
+    closed: &AtomicBool,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(500));
+    loop {
+        if closed.load(Ordering::Acquire) {
+            return Err("IPC slot closed".into());
+        }
+        if let Ok(sample) = publisher.loan_slice_uninit(bytes.len()) {
+            let sample = sample.write_from_slice(bytes);
+            match sample.send() {
+                Ok(n) if n > 0 => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    if deadline.is_none_or(|d| tokio::time::Instant::now() >= d) {
+                        return Err(format!("control send failed: {e:?}"));
+                    }
+                }
+            }
+        }
+        if deadline.is_none_or(|d| tokio::time::Instant::now() >= d) {
+            return Err("control send timed out".into());
+        }
+        tokio::time::sleep(Duration::from_micros(500)).await;
+    }
+}
+
 /// Try to receive immediately one sample.
 pub(crate) fn try_receive(subscriber: &IpcSubscriber) -> Result<Option<IpcRawSample>, RpcError> {
     match subscriber.receive() {
@@ -846,7 +965,9 @@ impl IpcControlState {
     }
 
     pub(crate) fn set_error(&self, code: u32) {
-        self.error_code.store(code, Ordering::Release);
+        let _ =
+            self.error_code
+                .compare_exchange(u32::MAX, code, Ordering::AcqRel, Ordering::Acquire);
         self.notify_waiters();
     }
 
@@ -894,5 +1015,47 @@ impl ChannelSlot {
 impl Drop for ChannelSlot {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordered_control_queue_preserves_fifo_and_bounds() {
+        let queue = OrderedControlQueue::new();
+        assert!(matches!(
+            queue.send_or_queue(vec![1], |_| true),
+            ControlQueueOutcome::SentDirect
+        ));
+        assert!(matches!(
+            queue.send_or_queue(vec![2], |_| false),
+            ControlQueueOutcome::SpawnFlusher
+        ));
+        // While the flusher is active, later frames must enqueue even if a
+        // direct send would currently succeed, preserving FIFO order.
+        assert!(matches!(
+            queue.send_or_queue(vec![3], |_| true),
+            ControlQueueOutcome::Queued
+        ));
+        assert_eq!(queue.pop_next(), Some(vec![2]));
+        assert_eq!(queue.pop_next(), Some(vec![3]));
+        assert_eq!(queue.pop_next(), None);
+        // Now fill the bounded queue without draining.
+        for i in 0..CONTROL_QUEUE_CAPACITY {
+            let outcome = queue.send_or_queue(vec![i as u8], |_| false);
+            if i == 0 {
+                assert!(matches!(outcome, ControlQueueOutcome::SpawnFlusher));
+            } else {
+                assert!(matches!(outcome, ControlQueueOutcome::Queued));
+            }
+        }
+        assert!(matches!(
+            queue.send_or_queue(vec![0xff], |_| false),
+            ControlQueueOutcome::Full
+        ));
+        queue.clear();
+        assert_eq!(queue.pop_next(), None);
     }
 }

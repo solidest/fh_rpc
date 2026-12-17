@@ -87,9 +87,31 @@ struct Collector {
     spans: Arc<Mutex<Vec<SpanRec>>>,
     events: Arc<Mutex<Vec<EventRec>>>,
     next: Arc<AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Collector {
+    async fn wait_for(&self, timeout: Duration, pred: impl Fn(&Collector) -> bool) {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
+        loop {
+            if pred(self) {
+                return;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if pred(self) {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                assert!(pred(self), "timed out waiting for tracing records");
+                return;
+            }
+        }
+    }
+
     fn events(&self) -> Vec<EventRec> {
         self.events.lock().unwrap().clone()
     }
@@ -120,6 +142,7 @@ impl Subscriber for Collector {
             name: attrs.metadata().name().to_string(),
             fields: fields.0,
         });
+        self.notify.notify_waiters();
         Id::from_u64(id)
     }
     fn record(&self, span: &Id, values: &Record<'_>) {
@@ -131,6 +154,7 @@ impl Subscriber for Collector {
                 rec.fields.insert(k, v);
             }
         }
+        self.notify.notify_waiters();
     }
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
     fn event(&self, event: &Event<'_>) {
@@ -141,6 +165,7 @@ impl Subscriber for Collector {
             .lock()
             .unwrap()
             .push(EventRec { fields: fields.0 });
+        self.notify.notify_waiters();
     }
     fn enter(&self, _span: &Id) {}
     fn exit(&self, _span: &Id) {}
@@ -204,7 +229,22 @@ async fn spans_are_linked_and_levels_gated() {
     )
     .await;
     stub.echo(empty_doc()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            let spans = c.spans();
+            let has_client = spans.iter().any(|s| {
+                s.name == "fh_rpc.client"
+                    && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("echo")
+                    && s.fields.contains_key("rpc.status_code")
+            });
+            let has_server = spans.iter().any(|s| {
+                s.name == "fh_rpc.server"
+                    && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("echo")
+                    && s.fields.contains_key("rpc.success")
+            });
+            has_client && has_server
+        })
+        .await;
 
     let spans = collector.spans();
     let client_span = spans
@@ -283,7 +323,16 @@ async fn debug_event_level_and_disabled_propagation() {
     )
     .await;
     stub.echo(empty_doc()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            let msgs = c.event_messages();
+            let spans = c.spans();
+            msgs.iter().any(|m| m.contains("request.encoded"))
+                && msgs.iter().any(|m| m.contains("response.decoded"))
+                && spans.iter().any(|s| s.name == "fh_rpc.server")
+                && spans.iter().any(|s| s.name == "fh_rpc.client")
+        })
+        .await;
 
     let msgs = collector.event_messages();
     assert!(
@@ -340,7 +389,9 @@ async fn event_level_off_silences_events() {
     )
     .await;
     stub.echo(empty_doc()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert!(
         collector.events().is_empty(),
         "events: {:?}",
@@ -371,11 +422,29 @@ async fn health_probes_emit_no_call_spans() {
     )
     .await;
     stub.echo(empty_doc()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            c.event_messages()
+                .iter()
+                .filter(|m| m.contains("health.probe_result"))
+                .count()
+                >= 2
+        })
+        .await;
     let span_count = collector.spans().len();
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            c.event_messages()
+                .iter()
+                .filter(|m| m.contains("health.probe_result"))
+                .count()
+                >= 4
+        })
+        .await;
     client.close().await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         collector.spans().len(),
         span_count,
@@ -427,7 +496,15 @@ async fn auto_transport_selects_ipc_and_traces_it() {
         .await
         .expect("timeout")
         .expect("auto ipc call");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            let spans = c.spans();
+            spans.iter().any(|s| s.name == "fh_rpc.client"
+                && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("echo"))
+                && spans.iter().any(|s| s.name == "fh_rpc.server"
+                    && s.fields.get("rpc.transport").map(|v| v.as_str()) == Some("ipc"))
+        })
+        .await;
     let spans = collector.spans();
     let client_span = spans
         .iter()
@@ -450,6 +527,7 @@ async fn auto_transport_selects_ipc_and_traces_it() {
 #[derive(Clone, Default)]
 struct ErrorOnlyCollector {
     events: Arc<Mutex<Vec<EventRec>>>,
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl Subscriber for ErrorOnlyCollector {
@@ -471,6 +549,7 @@ impl Subscriber for ErrorOnlyCollector {
             .lock()
             .unwrap()
             .push(EventRec { fields: fields.0 });
+        self.notify.notify_waiters();
     }
     fn enter(&self, _span: &Id) {}
     fn exit(&self, _span: &Id) {}
@@ -500,9 +579,11 @@ async fn error_events_survive_disabled_info_spans() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), fh_rpc::StatusCode::Unimplemented);
-    // Wait briefly for the server task's terminal error event.
-    for _ in 0..50 {
-        if collector
+    // Wait for the server task's terminal error event via the collector's
+    // notification instead of polling.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = collector
             .events
             .lock()
             .unwrap()
@@ -513,12 +594,16 @@ async fn error_events_survive_disabled_info_spans() {
                     .map(|m| m.contains("call.error"))
                     .unwrap_or(false)
             })
-            .count()
-            >= 2
-        {
+            .count();
+        if count >= 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let notified = collector.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            break;
+        }
     }
     let events = collector.events.lock().unwrap().clone();
     let error_events = events
@@ -533,6 +618,63 @@ async fn error_events_survive_disabled_info_spans() {
     assert!(
         error_events >= 1,
         "expected call.error events even with INFO spans disabled, got {events:?}"
+    );
+    client.close().await;
+    server.shutdown().await;
+}
+}
+
+#[derive(Debug)]
+struct FailingDecode;
+
+impl fh_rpc::DecodeOwned for FailingDecode {
+    fn decode_owned(_src: bytes::Bytes) -> Result<Self, fh_rpc::DecodeError> {
+        Err(fh_rpc::DecodeError::Other("forced decode failure".into()))
+    }
+}
+
+timeout_test! {
+#[tokio::test(flavor = "current_thread")]
+async fn tcp_unary_decode_failure_marks_span_error() {
+    let collector = Collector::default();
+    let _guard = tracing::subscriber::set_default(collector.clone());
+    let (server, client, stub) = start_tcp_pair(|_, _| {}, true).await;
+    let bytes = stub.inner.encode_request(&empty_doc()).unwrap();
+    let err = stub
+        .inner
+        .call_unary_decoded::<FailingDecode>(
+            "TraceService/echo",
+            bytes,
+            fh_rpc::CallOptions::deadline(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), fh_rpc::StatusCode::Internal);
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            let spans = c.spans();
+            spans.iter().any(|s| {
+                s.name == "fh_rpc.client"
+                    && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("echo")
+                    && s.fields.get("rpc.success").map(|v| v.as_str()) == Some("false")
+            }) && c.event_messages().iter().any(|m| m.contains("call.error"))
+        })
+        .await;
+    let spans = collector.spans();
+    let span = spans
+        .iter()
+        .find(|s| {
+            s.name == "fh_rpc.client"
+                && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("echo")
+        })
+        .expect("client span");
+    assert_eq!(
+        span.fields.get("rpc.success").map(|v| v.as_str()),
+        Some("false")
+    );
+    assert_ne!(
+        span.fields.get("rpc.status_code").map(|v| v.as_str()),
+        Some("0")
     );
     client.close().await;
     server.shutdown().await;

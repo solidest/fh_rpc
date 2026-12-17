@@ -23,12 +23,13 @@ use crate::trace;
 
 use super::{
     channel_id_for, channel_names, create_node, create_or_open_service, create_publisher,
-    create_service, create_subscriber, decode_stream_frame_from_raw, encode_control_envelope_stack,
-    inbox_name, open_service, parse_control_from_raw, parse_raw_sample, poll_idle,
-    send_sample_bytes, send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind,
-    ControlMessage, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState, IpcNode,
-    IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter, ReceivedFrame, ENVELOPE_MAGIC,
-    ENVELOPE_VERSION,
+    create_service, create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
+    encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
+    parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes,
+    send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind, ControlMessage,
+    ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState,
+    IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, OrderedControlQueue, PollWaiter,
+    ReceivedFrame, ENVELOPE_MAGIC, ENVELOPE_VERSION,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -258,16 +259,24 @@ async fn accept_loop(
                         let node = Arc::clone(&node);
                         let cfg = config.clone();
                         let shutdown = Arc::clone(&shutdown);
+                        let shutdown_notify = Arc::clone(&shutdown_notify);
                         tokio::spawn(async move {
                             let _waiter = waiter;
-                            let permit = loop {
-                                if shutdown.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                match Arc::clone(&sem).try_acquire_owned() {
-                                    Ok(p) => break p,
-                                    Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
-                                }
+                            let notified = shutdown_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let acquire = Arc::clone(&sem).acquire_owned();
+                            tokio::pin!(acquire);
+                            let permit = tokio::select! {
+                                biased;
+                                _ = &mut notified => return,
+                                p = &mut acquire => match p {
+                                    Ok(p) => p,
+                                    Err(_) => return,
+                                },
                             };
                             let _permit = permit;
                             reject_channel(node, cfg, bind_ip, port, discovery, shutdown).await;
@@ -324,6 +333,7 @@ async fn reject_channel(
         Ok(f) => f,
         Err(_) => return,
     };
+    let queue_capacity = effective_queue_capacity(&req_factory, queue_capacity);
     let req_sub = match create_subscriber(&req_factory, data_buffer) {
         Ok(s) => s,
         Err(_) => return,
@@ -441,6 +451,7 @@ struct ServerSlotCore {
     control_pool: Mutex<Vec<Arc<ServerCallControl>>>,
     closed: AtomicBool,
     grace_on_exit: AtomicBool,
+    control_queue: OrderedControlQueue,
     notify: tokio::sync::Notify,
 }
 
@@ -481,6 +492,7 @@ async fn accept_channel(
         Ok(f) => f,
         Err(_) => return,
     };
+    let queue_capacity = effective_queue_capacity(&req_factory, queue_capacity);
     let req_sub = match create_subscriber(&req_factory, data_buffer) {
         Ok(s) => s,
         Err(_) => return,
@@ -529,6 +541,7 @@ async fn accept_channel(
         control_pool: Mutex::new(Vec::new()),
         closed: AtomicBool::new(false),
         grace_on_exit: AtomicBool::new(false),
+        control_queue: OrderedControlQueue::new(),
         notify: tokio::sync::Notify::new(),
     });
     let control_task = {
@@ -823,6 +836,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                             call.ctl_state
                                 .set_error(crate::proto::reset_code::UNIMPLEMENTED);
                         }
+                        core.grace_on_exit.store(true, Ordering::Release);
                         core.closed.store(true, Ordering::Release);
                         return;
                     }
@@ -956,6 +970,33 @@ impl IpcServerBackend {
     }
 }
 
+async fn flush_server_control_queue(core: Arc<ServerSlotCore>) {
+    loop {
+        let next = core.control_queue.pop_next();
+        let Some(bytes) = next else {
+            break;
+        };
+        if core.closed.load(Ordering::Acquire) {
+            core.control_queue.clear();
+            break;
+        }
+        let _ = send_control_bytes_retry(&core.s2c_pub, &bytes, &core.closed).await;
+    }
+}
+
+fn flush_server_control_queue_blocking(core: &ServerSlotCore) {
+    while let Some(bytes) = core.control_queue.pop_next() {
+        if core.closed.load(Ordering::Acquire) {
+            core.control_queue.clear();
+            break;
+        }
+        if let Ok(sample) = core.s2c_pub.loan_slice_uninit(bytes.len()) {
+            let sample = sample.write_from_slice(&bytes);
+            let _ = sample.send();
+        }
+    }
+}
+
 fn spawn_resp_publisher_grace(factory: IpcServiceFactory, publisher: Arc<IpcPublisher>) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -987,35 +1028,38 @@ impl IpcServerBackend {
 
     async fn send_control(&self, msg: ControlMessage) -> Result<(), RpcError> {
         let env = encode_control_envelope_stack(self.channel_id, &msg);
-        send_sample_bytes(&self.core.s2c_pub, &env)
+        send_control_bytes_retry(&self.core.s2c_pub, &env, &self.core.closed)
             .await
-            .map_err(|e| e.to_rpc())
+            .map_err(|m| RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(m))
     }
 
     fn send_control_sync(&self, msg: ControlMessage) {
         let env = encode_control_envelope_stack(self.channel_id, &msg);
-        let sent = self
-            .core
-            .s2c_pub
-            .loan_slice_uninit(env.len())
-            .ok()
-            .map(|sample| {
-                let sample = sample.write_from_fn(|i| env[i]);
-                matches!(sample.send(), Ok(n) if n > 0)
-            })
-            .unwrap_or(false);
-        if !sent {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let core = Arc::clone(&self.core);
-                let bytes = env.to_vec();
-                handle.spawn(async move {
-                    while !core.closed.load(Ordering::Acquire) {
-                        if send_sample_bytes(&core.s2c_pub, &bytes).await.is_ok() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                });
+        let core = &self.core;
+        let outcome = core.control_queue.send_or_queue(env.to_vec(), |bytes| {
+            match core.s2c_pub.loan_slice_uninit(bytes.len()) {
+                Ok(sample) => {
+                    let sample = sample.write_from_slice(bytes);
+                    matches!(sample.send(), Ok(n) if n > 0)
+                }
+                Err(_) => false,
+            }
+        });
+        match outcome {
+            ControlQueueOutcome::SentDirect | ControlQueueOutcome::Queued => {}
+            ControlQueueOutcome::SpawnFlusher => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let core = Arc::clone(core);
+                    handle.spawn(async move {
+                        flush_server_control_queue(core).await;
+                    });
+                } else {
+                    flush_server_control_queue_blocking(core);
+                }
+            }
+            ControlQueueOutcome::Full => {
+                core.closed.store(true, Ordering::Release);
+                core.notify.notify_waiters();
             }
         }
     }
@@ -1227,7 +1271,23 @@ impl IpcServerBackend {
                 "response message exceeds ipc.sample_payload_limit",
             ));
         }
+        if shared.status_done.load(Ordering::Acquire)
+            || shared.terminal_sent.load(Ordering::Acquire)
+        {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "response already finished",
+            ));
+        }
         let _send_guard = self.send_lock.lock().await;
+        if shared.status_done.load(Ordering::Acquire)
+            || shared.terminal_sent.load(Ordering::Acquire)
+        {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "response already finished",
+            ));
+        }
         let permit = self.acquire_resp_credit_shared(shared).await?;
         let send = send_stream_frame_parts(
             &self.core.resp_pub,
@@ -1274,7 +1334,23 @@ impl IpcServerBackend {
                 "response message exceeds ipc.sample_payload_limit",
             ));
         }
+        if shared.status_done.load(Ordering::Acquire)
+            || shared.terminal_sent.load(Ordering::Acquire)
+        {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "response already finished",
+            ));
+        }
         let _send_guard = self.send_lock.lock().await;
+        if shared.status_done.load(Ordering::Acquire)
+            || shared.terminal_sent.load(Ordering::Acquire)
+        {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "response already finished",
+            ));
+        }
         let permit = self.acquire_resp_credit_shared(shared).await?;
         let send = send_stream_frame_bytes(&self.core.resp_pub, self.channel_id, frame_bytes);
         tokio::pin!(send);
@@ -1314,7 +1390,10 @@ impl IpcServerBackend {
                 .deadline
                 .map(|d| tokio::time::Instant::now() >= d)
                 .unwrap_or(false);
-            let permit = if deadline_expired {
+            // Terminal STATUS must still be attempted after a peer/control
+            // cancellation (e.g. unknown control envelope version maps to
+            // Unimplemented); only credit/transport failures abort it.
+            let permit = if deadline_expired || self.call.ctl_state.error().is_some() {
                 self.acquire_resp_credit_timeout(Duration::from_millis(500))
                     .await?
             } else {
@@ -1343,7 +1422,9 @@ impl IpcServerBackend {
             self.send_control_sync(ControlMessage::fin());
             return send_result;
         }
-        let _ = self.send_control(ControlMessage::fin()).await;
+        // FIN is best-effort and must not turn an already-sent STATUS into a
+        // timeout failure. The ordered control sender preserves STOP/FIN order.
+        self.send_control_sync(ControlMessage::fin());
         send_result
     }
 
