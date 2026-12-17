@@ -1058,4 +1058,95 @@ mod tests {
         queue.clear();
         assert_eq!(queue.pop_next(), None);
     }
+    #[test]
+    fn randomized_slot_pool_and_credit_interleavings() {
+        // Deterministic seeded model test for slot counters and credit permits.
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _case in 0..32 {
+            let max = 1 + (next() % 8) as usize;
+            let counter = Arc::new(AtomicUsize::new(0));
+            let mut held: Vec<Option<ChannelSlot>> = Vec::new();
+            let mut active = 0usize;
+            for _step in 0..128 {
+                if next() % 2 == 0 {
+                    match ChannelSlot::try_acquire(Arc::clone(&counter), max) {
+                        Some(slot) => {
+                            assert!(active < max);
+                            active += 1;
+                            held.push(Some(slot));
+                        }
+                        None => assert_eq!(active, max),
+                    }
+                } else if !held.is_empty() {
+                    let idx = (next() as usize) % held.len();
+                    if held[idx].take().is_some() {
+                        active -= 1;
+                    }
+                }
+                assert_eq!(counter.load(Ordering::Acquire), active);
+                assert!(active <= max);
+            }
+            held.clear();
+            assert_eq!(counter.load(Ordering::Acquire), 0);
+
+            // CreditLimiter: available + outstanding permits never exceeds max;
+            // dropped permits refund, committed permits stay consumed.
+            let initial = 1 + (next() % 8) as usize;
+            let limiter = CreditLimiter::new(initial);
+            let mut permits: Vec<Option<CreditPermit<'_>>> = Vec::new();
+            let mut outstanding = 0usize;
+            let mut consumed = 0usize;
+            for _step in 0..128 {
+                match next() % 4 {
+                    0 | 1 => {
+                        if let Some(p) = limiter.try_take() {
+                            outstanding += 1;
+                            permits.push(Some(p));
+                        } else {
+                            assert_eq!(
+                                limiter.available.load(Ordering::Acquire) + outstanding + consumed,
+                                initial
+                            );
+                        }
+                    }
+                    2 => {
+                        if !permits.is_empty() {
+                            let idx = (next() as usize) % permits.len();
+                            if let Some(p) = permits[idx].take() {
+                                outstanding -= 1;
+                                drop(p); // refund
+                            }
+                        }
+                    }
+                    _ => {
+                        if !permits.is_empty() {
+                            let idx = (next() as usize) % permits.len();
+                            if let Some(p) = permits[idx].take() {
+                                outstanding -= 1;
+                                consumed += 1;
+                                p.forget();
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    limiter.available.load(Ordering::Acquire) + outstanding + consumed <= initial
+                );
+            }
+            for p in permits.into_iter().flatten() {
+                drop(p);
+            }
+            // All unconsumed permits refunded; committed credits remain consumed.
+            assert_eq!(
+                limiter.available.load(Ordering::Acquire) + consumed,
+                initial
+            );
+        }
+    }
 }

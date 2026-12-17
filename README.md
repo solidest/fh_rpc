@@ -9,7 +9,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 > 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.24、DESIGN v1.23）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.25、DESIGN v1.24）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
 ---
 
@@ -72,8 +72,8 @@ fh_rpc 只面向“同一技术栈内部、以 Rust 为主、服务边界清晰�
 
 ```toml
 [dependencies]
-fh_rpc = "0.1"
-fh_data = "*"          # 版本以 fh_rpc 实际锁定为准
+fh_rpc = "1.0.0-rc.1"
+fh_data = "0.2.0"      # 版本以 fh_rpc 实际锁定为准
 tracing = "0.1"        # 框架必需依赖；用户侧还需自行配置 subscriber（如 tracing-subscriber）
 ```
 
@@ -158,7 +158,7 @@ let resp: DocBuf = stub.ping(req_doc).await?;
 let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req_doc).await?;
 ```
 
-> 服务端 `RequestStream<Req>::next()` 返回 `Req`；其中流式请求的 `Doc<'_>` 由拥有缓冲解码以满足安全 Rust 生命周期约束，非流式请求与客户端响应侧仍保持零拷贝（`DocBuf::as_doc()` / 借用请求缓冲）。详见 DESIGN 4.1/5.1 与 `examples/basic.rs`。
+> 服务端 `RequestStream<Req>::next()` 返回 `Req`；其中流式请求的 `Doc<'_>` 由拥有缓冲解码以满足安全 Rust 生命周期约束，非流式请求与客户端响应侧仍保持零拷贝（`DocBuf::as_doc()` / 借用请求缓冲）。详见 DESIGN 4.1/5.1 与 `examples/basic.rs`；完整可编译的快速开始见 [`examples/quickstart.rs`](fh_rpc/examples/quickstart.rs)（CI 编译并运行 `tests/readme_quickstart.rs` 校验）。
 
 每次调用都可设置截止时间（deadline），超时后本地立即返回 `DeadlineExceeded`，并尽力向对端传播取消。流式方法返回 `ResponseStream` / `ClientStreamCall` / `BidiCall` 句柄，详见 [`docs/DESIGN.md`](docs/DESIGN.md) 4.5 节。
 
@@ -270,13 +270,13 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 其他传输 | 不提供 | 仅支持 iceoryx2 IPC（同主机）与 TCP（跨主机/回退）；不提供 QUIC/UDP、HTTP/2 等替代传输 |
 | 跨主机 IPC | 不提供 | iceoryx2 共享内存仅限同主机/同 IPC 命名空间；跨主机始终使用 TCP |
 
-**部署建议**：若调用跨越不可信网络，请在 fh_rpc 外围通过隧道、VPN、服务网格或应用层加密方案保障传输安全，并自行实现鉴权与访问控制。
+**部署建议**：若调用跨越不可信网络，请在 fh_rpc 外围通过隧道、VPN、服务网格或应用层加密方案保障传输安全，并自行实现鉴权与访问控制。同主机 IPC 共享内存权限隔离、容器 `/dev/shm` 与命名空间部署细节见 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)。
 
 ---
 
 ## 性能目标
 
-以下为 PRD v1.24（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.25（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -307,10 +307,14 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.24） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.23） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.25） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.24） |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 基准环境、复现命令、实测结果与偏差说明 |
-| [`docs/COOKBOOK.md`](docs/COOKBOOK.md) | 阶段 D 生态扩展：OTel/Prometheus 指标、韧性客户端、只读内省、横切包装、typed 消息与宏属性 |
+| [`docs/COOKBOOK.md`](docs/COOKBOOK.md) | 生态扩展：OTel/Prometheus 指标、韧性客户端、只读内省、横切包装、typed 消息与宏属性 |
+| [`docs/RELEASE.md`](docs/RELEASE.md) | 1.0 版本策略（SemVer）、弃用策略、API 快照锁与发布检查清单 |
+| [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | 部署与安全边界：IPC 共享内存权限隔离、明文 TCP 外围防护（不含内置 TLS） |
+| [`docs/COVERAGE.md`](docs/COVERAGE.md) | 覆盖率采集命令、CI 作业与基线记录 |
+| [`docs/release/RELEASE_NOTES_1.0.0-rc.1.md`](docs/release/RELEASE_NOTES_1.0.0-rc.1.md) | 1.0.0-rc.1 发布说明与迁移指引 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
 ---
@@ -319,7 +323,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.23](docs/DESIGN.md)） |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.24](docs/DESIGN.md)） |
 | M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 已完成 |
 | M2 | 三种流式调用（背压、提前结束与取消语义） | 已完成 |
 | M3 | 错误、超时与连接管理 | 已完成 |

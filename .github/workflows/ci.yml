@@ -28,6 +28,8 @@ jobs:
           components: rustfmt, clippy
       - name: Documentation version cross-reference check
         run: python3 scripts/check_docs.py
+      - name: Public API snapshot lock check
+        run: python3 scripts/api_snapshot.py
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy (all targets, all features, deny warnings)
@@ -62,6 +64,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Documentation version cross-reference check
         run: python3 scripts/check_docs.py
+      - name: Public API snapshot lock check
+        run: python3 scripts/api_snapshot.py
       - name: Rustdoc warnings denied
         run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
       - name: Install cargo-deny
@@ -83,6 +87,32 @@ jobs:
           toolchain: "1.89.0"
       - name: MSRV 1.89 workspace check
         run: cargo +1.89.0 check --workspace --all-features --all-targets
+
+  coverage:
+    name: coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Generate coverage (LCOV + summary)
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov --workspace --all-features --lcov --output-path target/coverage/lcov.info
+          cargo llvm-cov --workspace --all-features --summary-only | tee target/coverage/summary.txt
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: target/coverage/
+          retention-days: 30
 
   fuzz-smoke:
     name: fuzz smoke (nightly, bounded time)

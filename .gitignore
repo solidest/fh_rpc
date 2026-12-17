@@ -8,3 +8,5 @@
 __pycache__
 /fh_rpc_ext/target
 /fh_rpc_typed/target
+/dist
+*.profraw

@@ -8,7 +8,19 @@
 
 ---
 
-## [未发布]
+## [1.0.0-rc.1] - 2026-12-17
+
+### 1.0.0-rc.1 稳定化与发布（PRD v1.25、DESIGN v1.24，2026-12-17）
+
+- **E1 长稳与故障注入**：新增 `tests/stage_e.rs`（TCP 连接反复建立/关闭资源回收、慢消费者流控背压与恢复无丢失、半开连接保活/部分前导超时、取消/超时并发交错、IPC 槽位池交错、`max_inbox_publishers=1` 边界返回 `Unavailable(ExceedsMaxSupportedPublishers)` 及释放后恢复）与 `tests/fault_injection.rs`（子进程 `SIGKILL` 服务端流中断与客户端崩溃，断言 `Unavailable`/资源清理/后续调用恢复）；`mux/flow.rs` 与 `transport/ipc/mod.rs` 新增确定性种子随机交错信用窗口/slot 池属性测试；新增 `examples/soak.rs` 长稳探测。
+- **E2 API 稳定与发布准备**：新增 `scripts/api_snapshot.py` 与 `api/fh_rpc.api`、`api/fh_rpc_macros.api` 公共 API 快照锁（rustdoc JSON）；`docs/RELEASE.md` 记录 SemVer、弃用策略、发布检查清单与 0.1→1.0.0-rc.1 迁移；新增 `examples/quickstart.rs`、`examples/retry_and_transport.rs` 与 `tests/readme_quickstart.rs` 校验 README 快速开始；示例覆盖四种模式/取消/负载均衡/双传输/重试/typed/观测；`scripts/package_rc.sh` 在 `fh_data` 本地路径依赖约束下生成 1.0.0-rc.1 源码发布包，`fh_rpc_macros` 支持独立打包/`cargo publish --dry-run`。
+- **E3 工程与文档自动化**：CI 增加 API 快照检查与 `coverage` 作业（cargo-llvm-cov，基线行 76.92% / 函数 76.12% / 区域 76.78% 记录于 `docs/COVERAGE.md`），保持 Linux/macOS、feature 矩阵、可选扩展 crate、`cargo-deny`/`audit`、rustdoc、MSRV 1.89、fuzz smoke 与 bench gate；新增 `docs/DEPLOYMENT.md` 补充 IPC `/dev/shm` 用户/组与命名空间隔离、容器部署及明文 TCP 外围防护（不内置 TLS）；记录 Windows 平台评估。
+- **E4 1.0 发布候选**：workspace 版本升至 `1.0.0-rc.1`；新增 `docs/release/RELEASE_NOTES_1.0.0-rc.1.md`、`docs/release/ANNOUNCEMENT_1.0.0-rc.1.md`；CHANGELOG 归档折叠开发期逐轮记录（性能汇总见下）；打 tag `v1.0.0-rc.1`。
+- **性能汇总（沿用阶段 C 实测，阶段 E 未改核心热路径）**：TCP 一元顺序 ~31.7 µs / 32 并发 ~104k 次/秒（tonic 对照 ~65.5 µs / ~83k）；IPC 一元顺序 ~14.7 µs / 32 并发 ~171k；空闲 IPC CPU 0.00%，空闲 IPC 端点 ~170.9 KB；每调用总分配 TCP ~14.63 / IPC ~12.04；活跃 slot ~4.06–4.15 MB、TCP 顺序吞吐/流式逐消息与分配结构性目标保留显式 waiver（详见 `docs/BENCHMARKS.md §3.6/§4.7`）。
+- **兼容性/安全边界**：未新增元数据、拦截器、TLS/鉴权/加密公共接口；协议帧与核心依赖清单不变；`fh_data` 保持本地路径+版本 `0.2.0` 依赖（crates.io 发布需先发布 `fh_data 0.2.0`）。
+
+<details>
+<summary>开发期逐轮记录（0.1.0 开发态，已归档折叠）</summary>
 
 ### 阶段 D：生态与体验（PRD v1.24、DESIGN v1.23，2026-12-17）
 
@@ -184,3 +196,5 @@
 - 测试套件：单元、集成、模糊、基准（D3）
 - 示例工程（D4）
 - 实现完成后按里程碑 M0～M6 逐步交付（见 `docs/PRD.md` 第 9 章与 `docs/DESIGN.md` 第 17 章）
+
+</details>

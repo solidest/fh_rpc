@@ -306,7 +306,7 @@ version = "0.2.0"
 
 [[package]]
 name = "fh_rpc"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "fh_rpc_macros"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",

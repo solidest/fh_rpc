@@ -1,0 +1,2 @@
+crate fh_rpc_macros
+proc_macro fh_rpc_macros::service :: {"proc_macro":{"helpers":[],"kind":"attr"}}

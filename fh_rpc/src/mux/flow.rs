@@ -267,4 +267,79 @@ mod tests {
         assert_eq!(late_data_credit(1234), 1234);
         assert_eq!(late_data_credit(usize::MAX), u32::MAX);
     }
+    #[test]
+    fn randomized_credit_interleavings_preserve_window_invariants() {
+        // Deterministic LCG seeded property test: sender/receiver credit state
+        // must never exceed advertised windows or leak buffered bytes.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _case in 0..64 {
+            let limit = 64 + (next() % 4096);
+            let mut sender = SendCredit::new(limit, limit.saturating_mul(4));
+            let mut recv = RecvWindow::new(limit);
+            let mut total_sent = 0u32;
+            let mut total_consumed = 0u32;
+            for _step in 0..256 {
+                match next() % 5 {
+                    0 | 1 => {
+                        let want = (next() % 512).max(1) as usize;
+                        // Sender must only send within both its credit and the
+                        // receiver's advertised available window.
+                        let n = sender.chunk_size(want, 256).min(recv.available() as usize);
+                        if n > 0 {
+                            assert!(sender.try_consume(n as u32));
+                            assert!(recv.on_data(n as u32).is_ok());
+                            total_sent += n as u32;
+                        } else {
+                            assert!(!sender.try_consume(1));
+                        }
+                    }
+                    2 => {
+                        let n = (next() % 300).min(recv.buffered());
+                        recv.on_consumed(n);
+                        total_consumed += n;
+                    }
+                    3 => {
+                        let force = next() % 2 == 0;
+                        if let Some(inc) = recv.take_update(force) {
+                            if force || inc >= recv.threshold {
+                                assert!(inc > 0);
+                            }
+                            sender.grant_stream(inc);
+                            sender.grant_conn(inc);
+                            assert!(recv.available() <= recv.limit());
+                        }
+                    }
+                    _ => {
+                        // Invariant check step.
+                        assert!(recv.available() <= recv.limit());
+                        assert!(recv.buffered() <= recv.limit());
+                        assert!(
+                            recv.available() + recv.buffered() + recv.consumed_pending()
+                                <= recv.limit()
+                        );
+                        assert_eq!(sender.stream_available(), recv.available());
+                    }
+                }
+            }
+            // Final forced update restores receiver availability up to limit.
+            let rest = recv.buffered();
+            recv.on_consumed(rest);
+            total_consumed += rest;
+            if let Some(inc) = recv.take_update(true) {
+                sender.grant_stream(inc);
+                assert!(recv.available() <= recv.limit());
+            }
+            assert_eq!(total_sent, total_consumed);
+            assert_eq!(recv.buffered(), 0);
+            assert_eq!(recv.consumed_pending(), 0);
+            assert_eq!(sender.stream_available(), recv.available());
+            assert_eq!(recv.available(), recv.limit());
+        }
+    }
 }

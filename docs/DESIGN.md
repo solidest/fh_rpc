@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.24 |
-| 文档版本 | v1.23 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.25 |
+| 文档版本 | v1.24 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -37,6 +37,7 @@
 | v1.21 | 2026-12-17 | 阶段 B 实现同步：`StatusCode` 补齐 gRPC 1–16 全部标准码；新增 `RetryPolicy`/`CallOptions::{idempotent,wait_for_ready}` 与一元幂等调用重试（总预算、指数退避+抖动、Span `rpc.attempts`），流式不重试，对冲仅设计评估不默认启用；新增 `PickFirst`、`ConsistentHash`（rendezvous HRW）、`LocalityAware`、`OutlierEjection`，`dns-resolver` feature 提供 `DnsResolver`；健康检查 `__fh_rpc/health/<service>` 返回 `ServingStatus::{Serving,NotServing,Unknown}`（保留 `__fh_rpc/health`），优雅关闭先置 NotServing 再排空并允许 drain 期间健康查询、LB 过滤非 Serving；可选 TCP 压缩 feature `compression-gzip`/`compression-zstd`（默认关闭，连接前导 capacity flags 协商，流内帧 COMPRESSED 标记仅用于 MESSAGE/STATUS，阈值、解压上限与畸形输入受检，IPC 默认不压缩）。对应 PRD v1.22。 |
 | v1.22 | 2026-12-17 | 阶段 C 实现同步：`interruptible`/`run_dispatch`/TCP 终态发送改为就绪 future 优先的惰性 deadline timer；IPC 空闲轮询分层退避上限提升（控制 256 ms、槽位接受 128 ms、接受 32/100 ms），空闲 CPU 0.00%；`max_inbox_publishers` 默认 32（空闲 IPC ~170.9 KB，<200 KB 阶段目标）；`scripts/bench_gate.py` 支持平台标签基线解析与 `--soft` PR 相对告警，CI 按 runner 平台缓存种子基线（`benchmarks/baselines/darwin-arm64.json`、`linux-x86_64.json`）；新增 `benchmarks/tonic_compare` 独立 harness 与 `BENCHMARKS.md §4.7` 对照结论；PRD 6.1 流式验收口径经评审采用批量 API（逐消息偏差保留）。对应 PRD v1.23。 |
 | v1.23 | 2026-12-17 | 阶段 D 实现同步：新增只读内省模块 `introspect`（`MethodInfo`/`ServiceInfo`/`ServerDiagnostics`/`EndpointDiagnostics` 与 `Server::{services,diagnostics}`、`Client::diagnostics`），不暴露连接内部/Preamble/TraceContext；方法级宏属性 `#[fh_rpc(idempotent | default_deadline_ms = N | compression = "gzip"\|"zstd"\|"none")]` 展开为生成客户端默认选项（`CallOptions.compression` 偏好校验连接协商 MuxConfig）；可选独立 crate `fh_rpc_ext`（断路器/并发/速率/重试预算/ResilientClient）与 `fh_rpc_typed`（`Typed<T>` 基于 serde-adapter 与 FhBin v2，支持 `DocBuf` 互转）；新增 `metrics`/`inspect`/`cookbook_wrappers` 示例与 `docs/COOKBOOK.md`。核心依赖、协议帧与公共边界不变。对应 PRD v1.24。 |
+| v1.24 | 2026-12-17 | 阶段 E 稳定化同步：版本 1.0.0-rc.1；新增故障注入（SIGKILL 服务端/客户端崩溃/半开连接/慢消费者/IPC 槽位取消超时交错/`max_inbox_publishers` 边界）、长稳 `examples/soak.rs`、随机交错信用窗口与 slot 池属性测试；新增 API 快照锁与 SemVer/弃用策略、发布检查清单、覆盖率 CI、IPC 权限隔离部署说明、Windows 评估；新增 `readme_quickstart` 校验与 `quickstart`/`retry_and_transport` 示例。核心协议、公共 API 边界与依赖集不变。对应 PRD v1.25。 |
 
 ---
 
@@ -1564,3 +1565,12 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 - **方法级宏属性**：`#[fh_rpc(idempotent)]`（仅一元方法）、`#[fh_rpc(default_deadline_ms = N)]`（N≥1）、`#[fh_rpc(compression = "gzip"|"zstd"|"none")]`。宏解析并剥离这些属性，在生成客户端 `_with` 方法中：未设置 deadline 时填入默认截止时间；设置 `CallOptions::with_idempotent(true)`；压缩策略设置 `CallOptions.compression` 偏好，`ClientInner::check_compression_preference` 要求连接配置 `MuxConfig::compression` 已启用、算法一致且对应 feature 已编译，否则返回 `Unimplemented`。非法属性/取值/流式幂等为编译错误；trybuild 正反例与 doctest 覆盖。
 - **可选扩展 crate**：`fh_rpc_ext`（独立 workspace）实现断路器（失败率窗口/连续失败阈值、Open→HalfOpen 受限探测、RAII 结果记录）、`ConcurrencyLimiter`、`RateLimiter`、`RetryBudget` 与 `ResilientClient`（清除内部重试标记后统一执行重试循环，要求幂等标记与 `RetryPolicy`，联动预算/截止时间/取消）；`fh_rpc_typed`（独立 workspace）提供 `Typed<T>`（与 `Serde<T>` 编码逐字节一致，`to_docbuf`/`from_docbuf` 透明互转），核心不增加依赖。
 - **可观测性范例**：`examples/metrics.rs` 通过 tracing Layer 统计 `call.end`/`call.error`/`transport.selected` 与 Span `rpc.transport` 并输出 Prometheus 文本；OTel 通过应用侧 `tracing-opentelemetry` 桥接（不进入核心依赖）；不新增核心指标 API。
+
+---
+
+## 19. 阶段 E 稳定化与发布（1.0.0-rc.1）
+
+- **长稳与故障注入（WP-E1）**：`tests/stage_e.rs` 覆盖 TCP 连接反复建立/关闭资源回收、慢消费者流控背压与恢复无丢失、半开连接保活超时与部分前导超时关闭、随机交错取消/超时请求、IPC 通道槽位池取消/超时交错、`max_inbox_publishers=1` 边界返回 `Unavailable(ExceedsMaxSupportedPublishers)` 并在释放后恢复；`tests/fault_injection.rs` 通过子进程 `SIGKILL` 覆盖服务端流中断（客户端流收到 `Unavailable`、后续调用不挂起）与客户端崩溃（服务端取消调用、释放连接许可、继续服务）；`mux/flow.rs` 与 `transport/ipc/mod.rs` 增加确定性种子随机交错属性测试；`examples/soak.rs` 提供可配置长稳探测。
+- **API 稳定与发布（WP-E2）**：`scripts/api_snapshot.py` 通过 rustdoc JSON 生成/校验 `api/fh_rpc.api` 与 `api/fh_rpc_macros.api`；`docs/RELEASE.md` 定义 SemVer、弃用策略、发布检查清单与迁移指南；`tests/readme_quickstart.rs` + `examples/quickstart.rs` 校验 README 快速开始；示例覆盖四种模式/取消、负载均衡、双传输自动选择、重试、typed、观测与横切包装；`scripts/package_rc.sh` 在 `fh_data` 本地路径依赖约束下生成 1.0.0-rc.1 源码发布包；`fh_rpc_macros` 可独立 `cargo publish --dry-run`。
+- **工程与文档自动化（WP-E3）**：CI 矩阵含 Ubuntu/macOS、feature 组合、可选扩展 crate、API 快照、docs 版本、`cargo-deny`/`audit`、rustdoc、MSRV 1.89、fuzz smoke、bench gate 与新增 `coverage` 作业（cargo-llvm-cov，基线行 76.92%/函数 76.12%/区域 76.78%，见 `docs/COVERAGE.md`）；Windows 平台评估记录；`docs/DEPLOYMENT.md` 补充 IPC `/dev/shm`/用户与命名空间隔离、容器部署与明文 TCP 外围防护（不内置 TLS）。
+- **1.0 发布候选（WP-E4）**：workspace 版本升至 `1.0.0-rc.1`，CHANGELOG 归档折叠开发期逐轮记录，新增 `docs/release/RELEASE_NOTES_1.0.0-rc.1.md` 与发布公告草稿，打 tag `v1.0.0-rc.1`。

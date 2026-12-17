@@ -1,0 +1,21 @@
+# 覆盖率基线与报告（WP-E3）
+
+覆盖率通过 `cargo-llvm-cov` 在 CI 的 `coverage` 作业中采集（Ubuntu + stable 1.95.0，`--all-features`）。本地等价命令：
+
+```bash
+scripts/coverage.sh
+# 或直接：
+cargo llvm-cov --workspace --all-features --lcov --output-path target/coverage/lcov.info
+cargo llvm-cov --workspace --all-features --summary-only
+```
+
+- 报告产物：`target/coverage/lcov.info`、`target/coverage/summary.txt`；CI 通过 `actions/upload-artifact` 上传 `coverage-lcov` 与摘要。
+- 采集范围：核心 workspace（`fh_rpc`、`fh_rpc_macros`）的单元测试、集成测试（`tests/`）、doctest 与示例编译路径；`fuzz/`、`benchmarks/` 与独立扩展 crate（`fh_rpc_ext`、`fh_rpc_typed`）不纳入核心覆盖率分母（可单独运行）。
+- 基线策略：`1.0.0-rc.1` 起以 CI `coverage` 作业的文本摘要作为基线记录（见下方记录表）；不设置阻塞合入的行覆盖率阈值（避免测试环境/平台差异造成假失败），但 PR 若导致关键模块（协议编解码、mux 流控/取消、IPC 通道/槽位、错误映射、宏展开）覆盖显著下降，需在评审中说明并补充测试。
+- 已知无法覆盖项：`#[cfg(not(feature = "ipc"))]`/平台条件分支在单一特性组合下不执行（CI feature 矩阵覆盖多组合）；`unsafe` 相关无（核心 `#![forbid(unsafe_code)]`）；真实 SIGKILL 故障注入在 `tests/fault_injection.rs` 中以子进程运行，llvm-cov 子进程覆盖率可能不计入，核心清理路径另有 `tests/stage_e.rs` 单元/集成覆盖。
+
+## 基线记录
+
+| 版本 | 日期 | 命令 | Lines | Functions | Regions | 备注 |
+|---|---|---|---|---|---|---|
+| 1.0.0-rc.1 | 2026-12-17 | `cargo llvm-cov --workspace --all-features --summary-only`（cargo-llvm-cov 0.9.4，macOS arm64） | 76.92%（6414/27795 行） | 76.12%（427/1788） | 76.78%（4342/18701） | 本地实测基线；CI `coverage` 作业将按平台复测并上传 lcov 与摘要 |
