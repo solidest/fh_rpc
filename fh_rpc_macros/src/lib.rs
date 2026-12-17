@@ -2,11 +2,25 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::{format_ident, quote};
+use syn::visit::{self, Visit};
 use syn::visit_mut::VisitMut;
 use syn::{
     parse_macro_input, Attribute, FnArg, GenericArgument, Ident, ItemTrait, LitStr, PatType,
     PathArguments, ReturnType, Signature, TraitItem, TraitItemFn, Type,
 };
+
+struct ElidedLifetimeDetector {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for ElidedLifetimeDetector {
+    fn visit_lifetime(&mut self, l: &'ast syn::Lifetime) {
+        if l.ident == "_" {
+            self.found = true;
+        }
+        visit::visit_lifetime(self, l);
+    }
+}
 
 struct ReplaceLifetime {
     fresh: Ident,
@@ -45,11 +59,10 @@ fn replace_lifetimes_in_type(ty: &mut Type, fresh: &Ident) {
 fn replace_lifetimes_in_sig(sig: &mut Signature, fresh: &syn::Lifetime) {
     for arg in &mut sig.inputs {
         match arg {
-            FnArg::Receiver(recv) => {
-                if let Some((_amp, lt)) = &mut recv.reference {
-                    *lt = Some(fresh.clone());
-                }
-            }
+            // The receiver lifetime stays elided: binding `&self` to a
+            // method/request lifetime would prevent wrapper/delegating impls
+            // from calling the inner service with a different borrow.
+            FnArg::Receiver(_) => {}
             FnArg::Typed(pat) => replace_lifetimes_in_type(&mut pat.ty, &fresh.ident),
         }
     }
@@ -322,12 +335,23 @@ fn parse_method(
         ReturnType::Type(_, ty) => *ty,
         ReturnType::Default => syn::parse_quote!(()),
     };
-    let (fresh, fresh_ident) = if let Some(existing) = method_lifetimes.first() {
-        // Preserve the user's explicit lifetime parameters (and therefore the
-        // exact generic arity/bounds of the normalized trait method).
-        (existing.clone(), existing.ident.clone())
-    } else {
-        let used: Vec<Ident> = trait_lifetimes.to_vec();
+    // Detect elided (`'_`) lifetimes in request/response types. Explicit
+    // method lifetimes (including `<'a, 'b>`) are left untouched; every `_`
+    // gets its own fresh lifetime parameter so unrelated explicit lifetimes
+    // are never conflated.
+    let mut detector = ElidedLifetimeDetector { found: false };
+    for arg in &sig.inputs {
+        if let FnArg::Typed(pat) = arg {
+            detector.visit_type(&pat.ty);
+        }
+    }
+    if let ReturnType::Type(_, ty) = &sig.output {
+        detector.visit_type(ty);
+    }
+    let mut orig_ret_for_bound = orig_ret;
+    if detector.found {
+        let mut used: Vec<Ident> = trait_lifetimes.to_vec();
+        used.extend(method_lifetimes.iter().map(|l| l.ident.clone()));
         let mut fresh_ident = Ident::new("__fh_rpc_a", Span::call_site());
         let mut suffix = 0u32;
         while used.contains(&fresh_ident) {
@@ -340,15 +364,14 @@ fn parse_method(
             .generics
             .params
             .insert(0, syn::GenericParam::Lifetime(lifetime));
-        (fresh, fresh_ident)
-    };
-    replace_lifetimes_in_sig(&mut norm.sig, &fresh);
-    let mut orig_ret_for_bound = orig_ret;
-    replace_lifetimes_in_type(&mut orig_ret_for_bound, &fresh_ident);
-    let fresh_ret = fresh.clone();
-    // Ensure the future is Send and tied to the borrow lifetime.
+        replace_lifetimes_in_sig(&mut norm.sig, &fresh);
+        replace_lifetimes_in_type(&mut orig_ret_for_bound, &fresh_ident);
+    }
+    // Ensure the future is Send. RPITIT captures the method's lifetime
+    // parameters; adding an artificial `+ 'a` bound here would incorrectly
+    // tie the future to the first explicit lifetime and break delegation.
     norm.sig.output = syn::parse_quote!(
-        -> impl ::core::future::Future<Output = #orig_ret_for_bound> + ::core::marker::Send + #fresh_ret
+        -> impl ::core::future::Future<Output = #orig_ret_for_bound> + ::core::marker::Send
     );
 
     Ok(ParsedMethod {

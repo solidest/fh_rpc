@@ -2,7 +2,7 @@
 //! credit flow control and reset handling (DESIGN 6.2, 6.9).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -593,6 +593,7 @@ struct MuxConn {
     compression: Option<CompressionAlgorithm>,
     compression_threshold: usize,
     is_client: bool,
+    handle_refs: AtomicUsize,
 }
 
 impl MuxConn {
@@ -664,6 +665,7 @@ impl MuxConn {
         &self,
         frame: Frame,
         limits: &FrameLimits,
+        max_window_payload: usize,
     ) -> Result<Frame, RpcError> {
         if frame.ty != FrameType::Message.as_u8() && frame.ty != FrameType::Status.as_u8() {
             return Ok(frame);
@@ -682,7 +684,8 @@ impl MuxConn {
                 return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
                     .with_message("compressed non-payload stream frame"))
             }
-        };
+        }
+        .min(max_window_payload);
         let payload = proto::compression::decompress(algorithm, &frame.payload, max_output)
             .map_err(|e| match e {
                 proto::compression::CompressionError::TooLarge { .. } => {
@@ -839,10 +842,13 @@ impl MuxConn {
             return true;
         }
         let local_parity = if self.is_client { 0 } else { 1 };
+        let (local_base, peer_base) = if self.is_client { (2, 3) } else { (3, 2) };
         if id % 2 == local_parity {
-            id < st.local_next_stream_id
+            // IDs below the initiator's base (e.g. server-owned id 1) are
+            // illegal, not retired streams.
+            id >= local_base && id < st.local_next_stream_id
         } else {
-            id <= st.last_inbound_stream_id
+            id >= peer_base && id <= st.last_inbound_stream_id
         }
     }
 
@@ -1675,12 +1681,36 @@ enum IncomingSink {
 }
 
 /// Clonable handle to a multiplexed TCP connection.
-#[derive(Clone)]
 pub struct MuxConnection {
     inner: Arc<MuxConn>,
 }
 
+impl Clone for MuxConnection {
+    fn clone(&self) -> Self {
+        self.inner.handle_refs.fetch_add(1, Ordering::AcqRel);
+        MuxConnection {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for MuxConnection {
+    fn drop(&mut self) {
+        if self.inner.handle_refs.fetch_sub(1, Ordering::AcqRel) == 1 && !self.inner.is_closed() {
+            self.inner.close_with(
+                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("connection handle dropped"),
+            );
+        }
+    }
+}
+
 impl MuxConnection {
+    fn from_inner(inner: Arc<MuxConn>) -> Self {
+        inner.handle_refs.fetch_add(1, Ordering::AcqRel);
+        MuxConnection { inner }
+    }
+
     /// Start a multiplexed connection after the preface handshake completed.
     pub(crate) fn start(
         stream: TcpStream,
@@ -1770,6 +1800,7 @@ impl MuxConnection {
             compression,
             compression_threshold,
             is_client,
+            handle_refs: AtomicUsize::new(1),
         });
         let write_timeout = local.write_timeout;
         let reader_conn = Arc::clone(&inner);
@@ -1815,6 +1846,14 @@ impl MuxConnection {
 
     /// Open a new locally initiated logical stream.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Arc<MuxStream>, RpcError> {
+        self.open_stream_with_drop_code(kind, None).await
+    }
+
+    pub(crate) async fn open_stream_with_drop_code(
+        &self,
+        kind: StreamKind,
+        drop_code: Option<Arc<AtomicU32>>,
+    ) -> Result<Arc<MuxStream>, RpcError> {
         let _open_guard = self.inner.open_lock.lock().await;
         let id = allocate_stream(&self.inner, kind)?;
         let mut open_guard = OpenStreamGuard::new(Arc::clone(&self.inner), id);
@@ -1837,6 +1876,7 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
+            drop_code,
         }))
     }
 
@@ -1863,6 +1903,7 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
+            drop_code: None,
         });
         let total: usize = payload_frames
             .iter()
@@ -2012,8 +2053,19 @@ impl MuxConnection {
     pub(crate) async fn open_stream_batch_split<const N: usize>(
         &self,
         kind: StreamKind,
+        payload_frames: [Bytes; N],
+        finish: bool,
+    ) -> Result<OpenBatch<N>, RpcError> {
+        self.open_stream_batch_split_with_drop_code(kind, payload_frames, finish, None)
+            .await
+    }
+
+    pub(crate) async fn open_stream_batch_split_with_drop_code<const N: usize>(
+        &self,
+        kind: StreamKind,
         mut payload_frames: [Bytes; N],
         finish: bool,
+        drop_code: Option<Arc<AtomicU32>>,
     ) -> Result<OpenBatch<N>, RpcError> {
         if self.inner.compression.is_some() {
             for frame in payload_frames.iter_mut() {
@@ -2059,6 +2111,7 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
+            drop_code,
         });
         let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
         let use_small = non_empty + 1 + usize::from(finish) <= SMALL_FRAMES
@@ -2363,6 +2416,7 @@ pub struct MuxStream {
     kind: StreamKind,
     local_initiator: bool,
     released: AtomicBool,
+    drop_code: Option<Arc<AtomicU32>>,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -2459,9 +2513,20 @@ impl MuxStream {
         }
     }
 
+    fn check_send_direction(&self) -> Result<(), RpcError> {
+        if self.kind == StreamKind::Uni && !self.local_initiator {
+            return Err(RpcError::local_message(
+                StatusCode::Internal,
+                "cannot send on a peer-initiated unidirectional stream",
+            ));
+        }
+        Ok(())
+    }
+
     /// Send bytes on this logical stream, honoring stream and connection
     /// window credit and waiting for the socket write to complete per frame.
     pub async fn send_bytes(&self, data: Bytes) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         if data.is_empty() {
             return Ok(());
         }
@@ -2551,6 +2616,7 @@ impl MuxStream {
         mut payload_frames: Vec<Bytes>,
         finish: bool,
     ) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         if self.conn.inner.compression.is_some() {
             for frame in payload_frames.iter_mut() {
                 let old = std::mem::take(frame);
@@ -2647,6 +2713,7 @@ impl MuxStream {
         payload: Bytes,
         finish: bool,
     ) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         if self.conn.inner.compression.is_some() {
             let mut framed =
                 Vec::with_capacity(crate::proto::STREAM_FRAME_HEADER_LEN + payload.len());
@@ -2708,6 +2775,7 @@ impl MuxStream {
         parts: &[Bytes],
         finish: bool,
     ) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         if self.conn.inner.compression.is_some() {
             let total = parts
                 .iter()
@@ -2850,6 +2918,7 @@ impl MuxStream {
         data: Bytes,
         finish: bool,
     ) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         if data.is_empty() {
             return if finish { self.finish().await } else { Ok(()) };
         }
@@ -2921,6 +2990,7 @@ impl MuxStream {
         second: Option<Bytes>,
         finish: bool,
     ) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         let first = match first {
             Some(b) => Some(self.conn.inner.compress_stream_frames(b)?),
             None => None,
@@ -2989,6 +3059,7 @@ impl MuxStream {
 
     /// Send a `STREAM_FIN` frame (half-close send direction).
     pub async fn finish(&self) -> Result<(), RpcError> {
+        self.check_send_direction()?;
         loop {
             let notified = self.conn.inner.notify.notified();
             tokio::pin!(notified);
@@ -3092,6 +3163,7 @@ impl MuxStream {
     /// awaiting. Returns `Ok(Some(Some(frame)))`, `Ok(Some(None))` for EOF,
     /// or `Ok(None)` when more socket data is needed.
     pub fn try_read_frame(&self, limits: &FrameLimits) -> Result<Option<Option<Frame>>, RpcError> {
+        let mut to_decompress: Option<(Frame, usize)> = None;
         let (result, stream_update, conn_update) = {
             let mut st = lock(&self.conn.inner.state);
             let stream_limit = st
@@ -3100,7 +3172,11 @@ impl MuxStream {
                 .map(|s| (s.recv_window.limit() as usize).min(st.local_conn_recv_window as usize))
                 .unwrap_or(0);
             if let Some(stream) = st.streams.get_mut(&self.id) {
-                if let Some(code) = stream.reset.or(stream.stop_sending) {
+                // STOP_SENDING only stops our send direction; the receive
+                // direction (e.g. a unary Bidi response STATUS sent after an
+                // early STOP_SENDING) must still be readable. Only RESET
+                // aborts reception.
+                if let Some(code) = stream.reset {
                     stream.assembler = FrameAssembler::default();
                     stream.recv_buf.clear();
                     (Err(RpcError::from_reset_code(code)), None, 0)
@@ -3108,13 +3184,19 @@ impl MuxStream {
                     match parse_assembler(&mut stream.assembler, limits, stream_limit)? {
                         ParseStep::Frame(frame) => {
                             let frame_bytes = FrameHeader::LEN.saturating_add(frame.payload.len());
-                            let frame = self.conn.inner.decompress_stream_frame(frame, limits)?;
                             stream.recv_window.on_consumed(frame_bytes as u32);
                             let stream_update = stream.recv_window.take_update(false);
                             st.conn_pending_credit =
                                 st.conn_pending_credit.saturating_add(frame_bytes as u32);
                             let conn_update = take_conn_credit_locked(&mut st, false);
-                            (Ok(Some(Some(frame))), stream_update, conn_update)
+                            // Decompress only after releasing the connection
+                            // state lock. The decompressed payload is bounded
+                            // by the stream's advertised receive window so a
+                            // tiny compressed frame cannot expand beyond the
+                            // receiver's memory budget.
+                            let cap = stream_limit.saturating_sub(FrameHeader::LEN);
+                            to_decompress = Some((frame, cap));
+                            (Ok(None), stream_update, conn_update)
                         }
                         ParseStep::Eof => (Ok(Some(None)), None, 0),
                         ParseStep::NeedMore => {
@@ -3163,6 +3245,13 @@ impl MuxStream {
                     stream_id: self.id,
                     increment: inc,
                 });
+        }
+        if let Some((frame, cap)) = to_decompress {
+            let frame = self
+                .conn
+                .inner
+                .decompress_stream_frame(frame, limits, cap)?;
+            return Ok(Some(Some(frame)));
         }
         result
     }
@@ -3342,9 +3431,13 @@ impl MuxStream {
                 buffered = stream.recv_window.buffered();
                 let mut stream = stream;
                 waker = stream.recv_waker.take();
+                // Inbound Uni request streams and unary Bidi streams can be
+                // released before the peer finishes sending (early response /
+                // error). Tell the peer to stop sending so its credit-blocked
+                // writer wakes instead of deadlocking.
                 stop_peer = !self.conn.inner.is_client
                     && !self.local_initiator
-                    && stream.kind == StreamKind::Uni
+                    && matches!(stream.kind, StreamKind::Uni | StreamKind::Bidi)
                     && !stream.remote_fin
                     && !stream.terminal();
                 stream.recv_window.discard();
@@ -3443,6 +3536,7 @@ impl Drop for MuxStream {
         }
         let released = self.released.swap(true, Ordering::AcqRel);
         let mut send_reset = false;
+        let mut drop_code_value = proto::reset_code::CANCELLED;
         let mut buffered = 0u32;
         let mut waker = None;
         {
@@ -3468,7 +3562,13 @@ impl Drop for MuxStream {
                 waker = stream.recv_waker.take();
                 send_reset = stream.opened && !released && !stream.terminal();
                 if send_reset {
-                    stream.reset = Some(proto::reset_code::CANCELLED);
+                    let code = stream
+                        .reset
+                        .or(stream.stop_sending)
+                        .or_else(|| self.drop_code.as_ref().map(|c| c.load(Ordering::Acquire)))
+                        .unwrap_or(proto::reset_code::CANCELLED);
+                    drop_code_value = code;
+                    stream.reset = Some(code);
                 }
                 stream.recv_window.discard();
                 stream.recv_buf.clear();
@@ -3490,12 +3590,12 @@ impl Drop for MuxStream {
         if send_reset {
             self.conn.inner.enqueue_control_sync(MuxFrame::StreamReset {
                 stream_id: self.id,
-                error_code: proto::reset_code::CANCELLED,
+                error_code: drop_code_value,
             });
             if self.kind == StreamKind::Bidi {
                 self.conn.inner.enqueue_control_sync(MuxFrame::StopSending {
                     stream_id: self.id,
-                    error_code: proto::reset_code::CANCELLED,
+                    error_code: drop_code_value,
                 });
             }
         }
@@ -3788,13 +3888,12 @@ async fn handle_inbound_frame(
             }
             if insert {
                 let stream = Arc::new(MuxStream {
-                    conn: MuxConnection {
-                        inner: Arc::clone(conn),
-                    },
+                    conn: MuxConnection::from_inner(Arc::clone(conn)),
                     id: stream_id,
                     kind,
                     local_initiator: false,
                     released: AtomicBool::new(false),
+                    drop_code: None,
                 });
                 for w in wakers.drain(..) {
                     w.wake();
@@ -4046,16 +4145,19 @@ async fn handle_inbound_frame(
             stream_id,
             error_code,
         } => {
-            let (buffered, waker);
-            {
+            let (cancel, waker) = {
                 let mut st = lock(&conn.state);
                 if st.closed.is_some() {
                     return Ok(());
                 }
-                if st.streams.contains_key(&stream_id) {
-                    let (b, _, w) = abort_stream_locked(&mut st, stream_id, error_code, true);
-                    buffered = b;
-                    waker = w;
+                if let Some(stream) = st.streams.get_mut(&stream_id) {
+                    // STOP_SENDING only stops this side's send direction. It
+                    // must not reset or discard the receive direction: a unary
+                    // Bidi stream may still have a response STATUS queued.
+                    if stream.stop_sending.is_none() {
+                        stream.stop_sending = Some(error_code);
+                    }
+                    (stream.cancel.take(), stream.recv_waker.take())
                 } else if conn.stream_is_retired(&st, stream_id) {
                     return Ok(());
                 } else {
@@ -4063,20 +4165,15 @@ async fn handle_inbound_frame(
                         "STOP_SENDING on unopened stream {stream_id}"
                     )));
                 }
+            };
+            if let Some(h) = cancel {
+                h.cancel();
             }
             if let Some(w) = waker {
                 wakers.push(w);
             }
-            conn.enqueue_control_sync(MuxFrame::StreamReset {
-                stream_id,
-                error_code,
-            });
-            if buffered > 0 {
-                conn.enqueue_control_sync(MuxFrame::WindowUpdate {
-                    stream_id: 0,
-                    increment: buffered,
-                });
-            }
+            // Do not echo STREAM_RESET here; the receiver of STOP_SENDING only
+            // needs to stop sending.
         }
         MuxFrame::WindowUpdate {
             stream_id,
@@ -4511,4 +4608,64 @@ pub fn incoming_stream_channel(
 ) -> (mpsc::Sender<Arc<MuxStream>>, mpsc::Receiver<Arc<MuxStream>>) {
     let cap = (max_streams as usize).saturating_add(16).max(16);
     mpsc::channel(cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{FrameLimits, PROTOCOL_VERSION};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn peer_initiated_unidirectional_stream_rejects_local_sends() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let server_sock = accept.await.unwrap();
+        let peer = ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256);
+        let cfg = crate::config::MuxConfig::default();
+        let (client_tx, _client_rx) = incoming_stream_channel(256);
+        let (server_tx, mut server_rx) = incoming_stream_channel(256);
+        let client_conn = MuxConnection::start(client_sock, &cfg, &peer, true, client_tx, false);
+        let server_conn = MuxConnection::start(server_sock, &cfg, &peer, false, server_tx, false);
+
+        let outbound = client_conn.open_stream(StreamKind::Uni).await.unwrap();
+        let inbound = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .expect("inbound stream open timed out")
+            .expect("inbound stream missing");
+        assert!(!inbound.is_local_initiator());
+        let err = inbound
+            .send_bytes(Bytes::from_static(b"reverse"))
+            .await
+            .expect_err("peer-initiated Uni stream must reject send");
+        assert_eq!(err.code(), StatusCode::Internal);
+        let err = inbound.finish().await.expect_err("finish must be rejected");
+        assert_eq!(err.code(), StatusCode::Internal);
+
+        let mut wire = FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len: 7,
+        }
+        .encode()
+        .to_vec();
+        wire.extend_from_slice(b"forward");
+        outbound.send_bytes(Bytes::from(wire)).await.unwrap();
+        outbound.finish().await.unwrap();
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            inbound.read_frame(&FrameLimits::default()),
+        )
+        .await
+        .expect("read timed out")
+        .unwrap()
+        .expect("frame missing");
+        assert_eq!(frame.payload.as_ref(), b"forward");
+        inbound.release().await;
+        outbound.release().await;
+        drop(client_conn);
+        drop(server_conn);
+    }
 }

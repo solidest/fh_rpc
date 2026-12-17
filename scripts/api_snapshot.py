@@ -51,8 +51,13 @@ def run_rustdoc(crate: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def canon(value):
-    """Normalize rustdoc JSON, dropping unstable/source-only data."""
+def canon(value, index=None):
+    """Normalize rustdoc JSON, dropping unstable/source-only data.
+
+    DefId lists for fields/variants/items are replaced with stable names so
+    unrelated item insertions do not produce pseudo-diffs; the field/variant
+    payloads themselves are emitted as separate entries.
+    """
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
@@ -61,16 +66,68 @@ def canon(value):
             if k == "attrs":
                 kept = [a for a in (v or []) if "doc" not in str(a).lower()]
                 if kept:
-                    out[k] = canon(kept)
+                    out[k] = canon(kept, index)
                 continue
             if k in ("impls", "implementations"):
-                # Implementations are enumerated separately as method entries.
                 continue
-            out[k] = canon(v)
+            if (
+                k in ("fields", "variants", "items", "tuple")
+                and isinstance(v, list)
+                and all(item is None or isinstance(item, int) for item in v)
+            ):
+                names = []
+                for item_id in v:
+                    if item_id is None:
+                        names.append("_")
+                    elif isinstance(item_id, int):
+                        item = (index or {}).get(item_id)
+                        names.append(item.get("name") if item and item.get("name") else "_")
+                out[k] = names
+                continue
+            out[k] = canon(v, index)
         return out
     if isinstance(value, list):
-        return [canon(v) for v in value]
+        return [canon(v, index) for v in value]
     return value
+
+
+def canonical_inner(item: dict, index: dict) -> str:
+    inner = item.get("inner", {})
+    if not inner:
+        return ""
+    return " :: " + json.dumps(canon(inner, index), sort_keys=True, separators=(",", ":"))
+
+
+def _field_entries(type_path: str, kind_value, index: dict, out: list[str], prefix: str = "field") -> None:
+    """Emit field entries for a plain/tuple struct or variant kind."""
+    if not isinstance(kind_value, dict):
+        return
+    if "kind" in kind_value and isinstance(kind_value.get("kind"), dict):
+        kind_value = kind_value["kind"]
+
+    def emit_fields(field_ids) -> None:
+        if not isinstance(field_ids, list):
+            return
+        for idx, fid in enumerate(field_ids):
+            if fid is None:
+                out.append(f"{prefix} {type_path}::#{idx} :: null")
+                continue
+            fitem = index.get(fid)
+            if not fitem:
+                out.append(f"{prefix} {type_path}::#{idx} :: <missing>")
+                continue
+            fname = fitem.get("name") or f"#{idx}"
+            out.append(f"{prefix} {type_path}::{fname}{canonical_inner(fitem, index)}")
+
+    for key, val in kind_value.items():
+        if isinstance(val, dict) and "fields" in val:
+            emit_fields(val.get("fields"))
+        elif isinstance(val, list) and key in ("plain", "tuple"):
+            emit_fields(val)
+        elif key == "fields":
+            emit_fields(val)
+        elif isinstance(val, dict):
+            _field_entries(type_path, val, index, out, prefix)
 
 
 def collect_crate(crate: str) -> list[str]:
@@ -92,7 +149,7 @@ def collect_crate(crate: str) -> list[str]:
         inner = item.get("inner", {})
         payload = ""
         if inner:
-            payload = " :: " + json.dumps(canon(inner), sort_keys=True, separators=(",", ":"))
+            payload = " :: " + json.dumps(canon(inner, index), sort_keys=True, separators=(",", ":"))
         lines.append(f"{kind} {path}{payload}")
 
     def emit_impl_methods(type_path: str, item: dict, inner_key: str) -> None:
@@ -210,8 +267,24 @@ def collect_crate(crate: str) -> list[str]:
         if kind is None:
             return
         emit(kind, public_path, item)
-        if kind in ("struct", "enum", "union"):
-            emit_impl_methods(public_path, item, kind)
+        if kind in ("struct", "union"):
+            for k in ("struct", "union"):
+                if k in inner:
+                    _field_entries(public_path, inner[k].get("kind", {}), index, lines)
+                    emit_impl_methods(public_path, item, k)
+        elif kind == "enum":
+            en = inner.get("enum", {})
+            for vid in en.get("variants", []) or []:
+                vitem = index.get(vid)
+                if not vitem:
+                    continue
+                vname = vitem.get("name") or "?"
+                vpath = f"{public_path}::{vname}"
+                emit("variant", vpath, vitem)
+                vkind = vitem.get("inner", {}).get("variant", {}).get("kind")
+                if isinstance(vkind, dict):
+                    _field_entries(vpath, vkind, index, lines, prefix="variant_field")
+            emit_impl_methods(public_path, item, "enum")
         elif kind == "trait":
             tr = inner.get("trait", {})
             for iid in tr.get("items", []) or []:

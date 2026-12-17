@@ -213,6 +213,12 @@ async fn accept_loop(
                     tracing::error!(target: "fh_rpc", "invalid IPC discovery message dropped");
                     continue;
                 };
+                if shared.is_shutdown() {
+                    // During graceful drain existing channels keep serving
+                    // health checks, but no new channels are admitted.
+                    tracing::debug!(target: "fh_rpc", "IPC discovery rejected during shutdown");
+                    continue;
+                }
                 let key = (discovery.client_instance_id, discovery.slot_id);
                 {
                     let registry = lock(&slot_registry);
@@ -447,6 +453,7 @@ struct ServerSlotCore {
     limits: FrameLimits,
     max_message_size: usize,
     sample_payload_limit: usize,
+    max_borrowed_samples: usize,
     current: Mutex<Option<Arc<ServerCallControl>>>,
     control_pool: Mutex<Vec<Arc<ServerCallControl>>>,
     closed: AtomicBool,
@@ -537,6 +544,7 @@ async fn accept_channel(
         limits,
         max_message_size: shared.config.max_message_size,
         sample_payload_limit,
+        max_borrowed_samples: config.max_borrowed_samples,
         current: Mutex::new(None),
         control_pool: Mutex::new(Vec::new()),
         closed: AtomicBool::new(false),
@@ -953,6 +961,10 @@ pub(crate) struct IpcServerBackend {
 }
 
 impl IpcServerBackend {
+    pub(crate) fn max_borrowed_samples(&self) -> usize {
+        self.core.max_borrowed_samples
+    }
+
     fn new(core: Arc<ServerSlotCore>, call: Arc<ServerCallControl>, channel_id: u64) -> Self {
         IpcServerBackend {
             core,
@@ -1558,6 +1570,7 @@ async fn run_ipc_pipeline(
     let preamble = match Preamble::decode_ref(first.payload.as_slice()) {
         Ok(p) => p,
         Err(_) => {
+            drop(first);
             if let Ok(f) = encode_status_frame(
                 StatusCode::Internal,
                 "invalid PREAMBLE",
@@ -1571,17 +1584,24 @@ async fn run_ipc_pipeline(
             return;
         }
     };
+    // Copy all decoded fields out of the borrowed preamble view, then release
+    // the shared-memory sample so low max_borrowed_samples budgets remain
+    // usable for subsequent request frames.
+    let proto_version = preamble.proto_version;
+    let raw_mode = preamble.mode;
     let call_id = preamble.call_id;
     let deadline = deadline_from_remaining(preamble.deadline_remaining_ms);
     let trace_context = preamble.trace_context;
-
     let mode_opt = preamble.call_mode();
-    if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() {
+    let method_name = preamble.method_name.unwrap_or("").to_owned();
+    drop(first);
+
+    if proto_version != PROTOCOL_VERSION || mode_opt.is_none() {
         // Unknown version/mode: always send Unimplemented and close the channel.
         // Only send a response preamble when a legal non-unary mode is known;
         // unknown/illegal modes get STATUS only so the client maps Unimplemented.
         if matches!(mode_opt, Some(m) if m != CallMode::Unary) {
-            if let Ok(frame) = encode_response_preamble(preamble.mode, call_id, deadline) {
+            if let Ok(frame) = encode_response_preamble(raw_mode, call_id, deadline) {
                 let _ = backend
                     .send_frame_bytes_best_effort(&frame, Duration::from_millis(500))
                     .await;
@@ -1603,7 +1623,7 @@ async fn run_ipc_pipeline(
         Some(m) => m,
         None => return,
     };
-    let route = RouteString::from_str(preamble.method_name.unwrap_or(""));
+    let route = RouteString::from_str(&method_name);
     let health_route = crate::server::health_route_service(route.as_str());
     let is_health_route = health_route.is_some();
 
@@ -1644,33 +1664,36 @@ async fn run_ipc_pipeline(
     let started = Instant::now();
     trace::emit_call_start(&span, event_level, call_id, route.as_str());
 
-    if shared.is_shutdown() && !is_health_route {
-        send_error_response(
-            &backend,
-            mode,
-            call_id,
-            deadline,
-            StatusCode::Unavailable,
-            "server shutting down",
-            &limits,
-        )
-        .await;
-        trace::finish_span(
-            &span,
-            event_level,
-            trace::FinishInfo {
-                code: StatusCode::Unavailable,
-                raw_code: StatusCode::Unavailable.as_u32(),
-                success: false,
-                duration_ms: trace::elapsed_ms(started),
-                messages_sent: 0,
-                messages_received: 0,
-                reason: Some("server shutting down".into()),
-                cancelled: false,
-            },
-        );
-        return;
-    }
+    let active_call = match shared.try_enter_call(is_health_route) {
+        Some(g) => g,
+        None => {
+            send_error_response(
+                &backend,
+                mode,
+                call_id,
+                deadline,
+                StatusCode::Unavailable,
+                "server shutting down",
+                &limits,
+            )
+            .await;
+            trace::finish_span(
+                &span,
+                event_level,
+                trace::FinishInfo {
+                    code: StatusCode::Unavailable,
+                    raw_code: StatusCode::Unavailable.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("server shutting down".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    };
 
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -1846,7 +1869,7 @@ async fn run_ipc_pipeline(
         span.clone(),
         event_level,
     );
-    let _call_guard = CallGuard::new_ipc(Arc::clone(&shared), endpoint_permit);
+    let _call_guard = CallGuard::new_ipc(active_call, endpoint_permit);
 
     let created: Result<Pin<Box<dyn Future<Output = ()> + Send + 'static>>, ()> = if is_health {
         Ok(Box::pin(run_health(call.clone(), Arc::clone(&shared))))

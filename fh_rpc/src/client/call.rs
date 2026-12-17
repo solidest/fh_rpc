@@ -194,8 +194,9 @@ pub(crate) struct CallState {
     pub(crate) messages_received: AtomicU64,
     finished: AtomicBool,
     cancel: std::sync::OnceLock<CancelAction>,
-    cancel_code: AtomicU32,
+    cancel_code: Arc<AtomicU32>,
     max_message_size: AtomicUsize,
+    stream_outcome: std::sync::OnceLock<(Arc<ClientInner>, Arc<EndpointEntry>, TransportKind)>,
 }
 
 impl CallState {
@@ -215,13 +216,29 @@ impl CallState {
             messages_received: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             cancel: std::sync::OnceLock::new(),
-            cancel_code: AtomicU32::new(reset_code::CANCELLED),
+            cancel_code: Arc::new(AtomicU32::new(reset_code::CANCELLED)),
             max_message_size: AtomicUsize::new(64 * 1024 * 1024),
+            stream_outcome: std::sync::OnceLock::new(),
         }
     }
 
     pub(crate) fn set_max_message_size(&self, size: usize) {
         self.max_message_size.store(size, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_stream_outcome(
+        &self,
+        inner: Arc<ClientInner>,
+        entry: Arc<EndpointEntry>,
+        kind: TransportKind,
+    ) {
+        let _ = self.stream_outcome.set((inner, entry, kind));
+    }
+
+    fn report_stream_outcome(&self, result: &Result<(), RpcError>) {
+        if let Some((inner, entry, kind)) = self.stream_outcome.get() {
+            inner.record_call_outcome(entry, *kind, result);
+        }
     }
 
     pub(crate) fn max_message_size(&self) -> usize {
@@ -230,6 +247,10 @@ impl CallState {
 
     pub(crate) fn set_cancel(&self, action: CancelAction) {
         let _ = self.cancel.set(action);
+    }
+
+    pub(crate) fn cancel_code_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.cancel_code)
     }
 
     pub(crate) fn cancel_now(&self, code: u32) {
@@ -289,6 +310,7 @@ impl CallState {
                 cancelled: false,
             },
         );
+        self.report_stream_outcome(&Ok(()));
     }
 
     pub(crate) fn finish_err(&self, err: &RpcError) {
@@ -310,6 +332,7 @@ impl CallState {
                 cancelled: err.code() == StatusCode::Cancelled,
             },
         );
+        self.report_stream_outcome(&Err(err.clone()));
     }
 
     pub(crate) fn check_interrupt(&self) -> Result<(), RpcError> {
@@ -493,6 +516,11 @@ pub(crate) async fn get_tcp_client(
     if inner.closed.load(Ordering::Acquire) {
         return Err(RpcError::unavailable().with_message("client is closed"));
     }
+    if entry.is_retired() {
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("endpoint retired")
+        );
+    }
     let prior_attempt = match &*guard {
         EndpointConnState::Ready(conn) => {
             if !conn.is_closed() {
@@ -500,12 +528,12 @@ pub(crate) async fn get_tcp_client(
             }
             let until = schedule_backoff(inner, 1);
             *guard = EndpointConnState::Backoff { attempt: 1, until };
-            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message("connection closed; backing off"));
         }
         EndpointConnState::Backoff { attempt, until } => {
             if tokio::time::Instant::now() < *until {
-                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message("endpoint is in reconnect backoff"));
             }
             *attempt
@@ -875,9 +903,17 @@ impl TcpResponseReader {
                         return Err(err);
                     }
                     Err(e) => {
-                        self.state.finish_err(&e);
-                        self.stream.release().await;
-                        return Err(e);
+                        // DESIGN 6.3: a STREAM_RESET arriving after a parsed
+                        // STATUS is ignored; the parsed status is authoritative.
+                        if self.stream.peer_reset_code().is_some()
+                            || self.stream.reset_code().is_some()
+                        {
+                            // fall through with parsed status
+                        } else {
+                            self.state.finish_err(&e);
+                            self.stream.release().await;
+                            return Err(e);
+                        }
                     }
                     _ => {}
                 }
@@ -944,7 +980,8 @@ impl TcpRequestWriter {
             ));
         }
         self.state.check_interrupt()?;
-        let len = u32::try_from(payload.len())
+        let payload_len = payload.len();
+        let len = u32::try_from(payload_len)
             .map_err(|_| RpcError::local_message(StatusCode::Internal, "encode error: overflow"))?;
         let header = crate::proto::FrameHeader {
             ty: crate::proto::FrameType::Message.as_u8(),
@@ -962,7 +999,7 @@ impl TcpRequestWriter {
         match res {
             Ok(()) => {
                 self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
-                trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
+                trace::emit_request_encoded(&self.state.span, self.state.event_level, payload_len);
                 Ok(())
             }
             Err(e) => {
@@ -983,6 +1020,7 @@ impl TcpRequestWriter {
             ));
         }
         self.state.check_interrupt()?;
+        let traced_len = bytes.len();
         let send = self.stream.send_bytes_batched(bytes, false);
         tokio::pin!(send);
         let res = tokio::select! {
@@ -993,7 +1031,7 @@ impl TcpRequestWriter {
         match res {
             Ok(()) => {
                 self.state.messages_sent.fetch_add(count, Ordering::Relaxed);
-                trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
+                trace::emit_request_encoded(&self.state.span, self.state.event_level, traced_len);
                 Ok(())
             }
             Err(e) => {
@@ -1680,10 +1718,21 @@ pub(crate) async fn unary_tcp(
     };
     let opened = interruptible(
         &state,
-        conn.open_stream_batch_split(StreamKind::Bidi, frames, true),
+        conn.open_stream_batch_split_with_drop_code(
+            StreamKind::Bidi,
+            frames,
+            true,
+            Some(state.cancel_code_handle()),
+        ),
     )
     .await;
-    let stream = match opened {
+
+    // The request write may be blocked on stream credit while the server has
+    // already produced a response (e.g. unknown method, rate limit, or an
+    // early handler return).  Response reading must therefore run
+    // concurrently with any pending request write/ack instead of waiting for
+    // the write to drain first.
+    let (stream, phase) = match opened {
         Ok(crate::mux::conn::OpenBatch::Ready(stream)) => {
             state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
                 Some(Arc::clone(&stream)),
@@ -1691,7 +1740,7 @@ pub(crate) async fn unary_tcp(
                 true,
                 None,
             )));
-            stream
+            (stream, UnarySendPhase::Ready)
         }
         Ok(crate::mux::conn::OpenBatch::Pending(stream, rx)) => {
             state.set_cancel(CancelAction::Tcp(TcpCancelAction::new(
@@ -1700,23 +1749,15 @@ pub(crate) async fn unary_tcp(
                 true,
                 None,
             )));
-            let ack_res = interruptible(&state, async move {
-                match rx.await {
-                    Ok(res) => res,
-                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                        .with_message("mux writer dropped frame")),
-                }
-            })
-            .await;
-            if let Err(e) = ack_res {
-                state.finish_err(&e);
-                let _ = stream.release().await;
-                return Err(e);
-            }
-            stream
+            (stream, UnarySendPhase::Ack(rx))
         }
         Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
-            let stream = match interruptible(&state, conn.open_stream(StreamKind::Bidi)).await {
+            let stream = match interruptible(
+                &state,
+                conn.open_stream_with_drop_code(StreamKind::Bidi, Some(state.cancel_code_handle())),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     state.finish_err(&e);
@@ -1729,24 +1770,13 @@ pub(crate) async fn unary_tcp(
                 true,
                 None,
             )));
-            if let Err(e) = interruptible(
-                &state,
-                stream.send_frames_and_finish(frames.into_iter().collect(), true),
-            )
-            .await
-            {
-                state.finish_err(&e);
-                let _ = stream.release().await;
-                return Err(e);
-            }
-            stream
+            (stream, UnarySendPhase::Frames(frames.into_iter().collect()))
         }
         Err(e) => {
             state.finish_err(&e);
             return Err(e);
         }
     };
-    state.messages_sent.fetch_add(1, Ordering::Relaxed);
 
     let mut reader = TcpResponseReader::new(
         Arc::clone(&stream),
@@ -1754,31 +1784,7 @@ pub(crate) async fn unary_tcp(
         inner.config.max_status_detail_size,
         Arc::clone(&state),
     );
-    let result = async {
-        let first = reader.next_message().await?;
-        let msg = match first {
-            Some(m) => m,
-            None => {
-                let err = RpcError::local_message(StatusCode::Internal, "response missing message");
-                state.finish_err(&err);
-                return Err(err);
-            }
-        };
-        match reader.next_message().await {
-            Ok(None) => Ok(msg),
-            Ok(Some(_)) => {
-                let err = RpcError::local_message(
-                    StatusCode::Internal,
-                    "unexpected extra response message",
-                );
-                let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                state.finish_err(&err);
-                Err(err)
-            }
-            Err(e) => Err(e),
-        }
-    }
-    .await;
+    let result = drive_unary_response(&mut reader, &stream, &state, phase).await;
     let out = match result {
         Ok(msg) => Ok((msg, Arc::clone(&state))),
         Err(e) => {
@@ -1788,6 +1794,100 @@ pub(crate) async fn unary_tcp(
     };
     let _ = stream.release().await;
     out
+}
+
+enum UnarySendPhase {
+    Ready,
+    Ack(oneshot::Receiver<Result<(), RpcError>>),
+    Frames(Vec<Bytes>),
+}
+
+async fn drive_unary_response(
+    reader: &mut TcpResponseReader,
+    stream: &Arc<MuxStream>,
+    state: &Arc<CallState>,
+    phase: UnarySendPhase,
+) -> Result<Message, RpcError> {
+    match phase {
+        UnarySendPhase::Ready => {
+            drive_unary_with_send(reader, stream, state, async { Ok(()) }).await
+        }
+        UnarySendPhase::Ack(rx) => {
+            let send = async move {
+                match rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            };
+            drive_unary_with_send(reader, stream, state, send).await
+        }
+        UnarySendPhase::Frames(frames) => {
+            let send_stream = Arc::clone(stream);
+            let send = async move { send_stream.send_frames_and_finish(frames, true).await };
+            drive_unary_with_send(reader, stream, state, send).await
+        }
+    }
+}
+
+async fn drive_unary_with_send<S>(
+    reader: &mut TcpResponseReader,
+    stream: &Arc<MuxStream>,
+    state: &Arc<CallState>,
+    send: S,
+) -> Result<Message, RpcError>
+where
+    S: Future<Output = Result<(), RpcError>>,
+{
+    tokio::pin!(send);
+    let response = read_unary_response(reader, stream);
+    tokio::pin!(response);
+    let mut send_done = false;
+    loop {
+        if send_done {
+            return response.await;
+        }
+        tokio::select! {
+            biased;
+            res = &mut response => return res,
+            res = &mut send => {
+                send_done = true;
+                if res.is_ok() {
+                    state.messages_sent.fetch_add(1, Ordering::Relaxed);
+                }
+                // A request-side error (e.g. STOP_SENDING after an early
+                // response) is not authoritative while a response may be
+                // queued; the response reader surfaces the status or the
+                // connection/stream error.
+            }
+        }
+    }
+}
+
+async fn read_unary_response(
+    reader: &mut TcpResponseReader,
+    stream: &Arc<MuxStream>,
+) -> Result<Message, RpcError> {
+    let first = reader.next_message().await?;
+    let msg = match first {
+        Some(m) => m,
+        None => {
+            return Err(RpcError::local_message(
+                StatusCode::Internal,
+                "response missing message",
+            ));
+        }
+    };
+    match reader.next_message().await {
+        Ok(None) => Ok(msg),
+        Ok(Some(_)) => {
+            let err =
+                RpcError::local_message(StatusCode::Internal, "unexpected extra response message");
+            let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+            Err(err)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn await_pending_response(
@@ -1868,6 +1968,7 @@ pub(crate) async fn start_server_stream_tcp(
         &opt,
         false,
     );
+    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Tcp);
     state.set_max_message_size(inner.config.max_message_size);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
@@ -1875,6 +1976,7 @@ pub(crate) async fn start_server_stream_tcp(
         state.finish_err(&err);
         return Err(err);
     }
+    let req_len = req.len();
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
         Err(e) => {
@@ -1895,7 +1997,12 @@ pub(crate) async fn start_server_stream_tcp(
             return Err(e);
         }
     };
-    let stream = match interruptible(&state, conn.open_stream(StreamKind::Uni)).await {
+    let stream = match interruptible(
+        &state,
+        conn.open_stream_with_drop_code(StreamKind::Uni, Some(state.cancel_code_handle())),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             state.finish_err(&e);
@@ -1943,15 +2050,21 @@ pub(crate) async fn start_server_stream_tcp(
         };
         interruptible(&state, send_fut).await
     };
-    if let Err(e) = send_res {
-        // A server that finishes early may STOP_SENDING the request direction
-        // while still opening the response stream with a terminal STATUS.
-        // Only a reset (REFUSED/UNIMPLEMENTED) or local failure aborts here.
-        let peer_stopped = stream.stop_sending_code().is_some();
-        if !peer_stopped {
-            state.finish_err(&e);
-            let _ = stream.release().await;
-            return Err(e);
+    match send_res {
+        Ok(()) => {
+            state.messages_sent.fetch_add(1, Ordering::Relaxed);
+            trace::emit_request_encoded(&state.span, state.event_level, req_len);
+        }
+        Err(e) => {
+            // A server that finishes early may STOP_SENDING the request direction
+            // while still opening the response stream with a terminal STATUS.
+            // Only a reset (REFUSED/UNIMPLEMENTED) or local failure aborts here.
+            let peer_stopped = stream.stop_sending_code().is_some();
+            if !peer_stopped {
+                state.finish_err(&e);
+                let _ = stream.release().await;
+                return Err(e);
+            }
         }
     }
     let response = match await_pending_response(&state, rx, &stream).await {
@@ -1994,6 +2107,7 @@ async fn open_streaming_tcp_request(
     let call_id = inner.next_call_id();
     let (state, trace_ctx) =
         make_client_state(inner, route, mode, call_id, TransportKind::Tcp, &opt, false);
+    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Tcp);
     state.set_max_message_size(inner.config.max_message_size);
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
@@ -2018,7 +2132,12 @@ async fn open_streaming_tcp_request(
     let mut pending_guard = PendingStreamGuard::new(Arc::clone(&pending_map), call_id);
     let opened = interruptible(
         &state,
-        conn.open_stream_batch_split(StreamKind::Uni, [pre], false),
+        conn.open_stream_batch_split_with_drop_code(
+            StreamKind::Uni,
+            [pre],
+            false,
+            Some(state.cancel_code_handle()),
+        ),
     )
     .await;
     let stream = match opened {
@@ -2055,7 +2174,12 @@ async fn open_streaming_tcp_request(
             stream
         }
         Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
-            let stream = match interruptible(&state, conn.open_stream(StreamKind::Uni)).await {
+            let stream = match interruptible(
+                &state,
+                conn.open_stream_with_drop_code(StreamKind::Uni, Some(state.cancel_code_handle())),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     state.finish_err(&e);

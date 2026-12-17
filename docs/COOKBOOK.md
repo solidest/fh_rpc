@@ -103,7 +103,7 @@ cargo run -p fh_rpc --example cookbook_wrappers --all-features
 可选独立 crate：[`fh_rpc_typed`](../fh_rpc_typed)（独立 `[workspace]`，不影响核心无类型 API/性能与依赖）。它基于 `fh_rpc` 的 `serde-adapter` 特性，把 serde 派生类型包装为 `Typed<T>`：
 
 - `Typed<T>` 实现 `Encode`/`Decode`/`DecodeOwned` 及 `ServerMessage`，编码结果与 `fh_rpc::Serde<T>` 逐字节一致；可直接作为服务契约请求/响应类型。
-- `Typed::to_bytes`、`Typed::to_docbuf`、`Typed::from_bytes`、`Typed::from_docbuf` 提供与 `DocBuf` 的透明互转（同一 FhBin v2 字节，无文档树中间层）；`encode_doc` 可直接写入已有缓冲。
+- `Typed::to_bytes`、`Typed::to_docbuf`、`Typed::from_bytes`、`Typed::from_docbuf` 提供与 `DocBuf` 的透明互转（同一 FhBin v2 字节，不引入额外 IDL 或线格式（serde 适配器内部仍使用 fh_data 文档模型））；`encode_doc` 可直接写入已有缓冲。
 - 重新导出 serde 的 `Serialize`/`Deserialize` derive；支持嵌套结构体、枚举（单元/元组/结构体变体）、`Option`、`Vec`。
 - 错误输入（空/截断/畸形/形状不匹配）返回 `DecodeError`，无 panic。
 

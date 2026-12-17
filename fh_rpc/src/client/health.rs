@@ -28,6 +28,9 @@ async fn health_loop(handle: ClientHandle, cfg: HealthCheckConfig) {
         }
         let entries = handle.inner.all_service_entries();
         for (service, entry) in entries {
+            if service.starts_with("__fh_rpc") {
+                continue;
+            }
             if handle.inner.closed.load(Ordering::Acquire) {
                 break;
             }

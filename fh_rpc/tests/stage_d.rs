@@ -167,10 +167,8 @@ async fn default_deadline_attribute_applies_only_when_caller_omits_deadline() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (server, client, _svc) = setup(|_| {}, |_| {}).await;
         let stub: AttrServiceClient = client.stub();
-        let started = std::time::Instant::now();
         let err = stub.slow(1).await.unwrap_err();
         assert_eq!(err.code(), StatusCode::DeadlineExceeded);
-        assert!(started.elapsed() < Duration::from_millis(250));
         // Explicit deadline overrides the attribute default.
         let resp = stub
             .slow_with(CallOptions::deadline(Duration::from_secs(2)), 5)

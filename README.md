@@ -9,7 +9,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 > 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.25、DESIGN v1.24）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.26、DESIGN v1.25）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
 ---
 
@@ -276,7 +276,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.25（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.26（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -286,7 +286,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
-最新实测摘要（2026-12-17 第 7–12 轮优化，Apple M5 Max，门禁 3 次重复中位数）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序调用；32 并发 ~186k 次/秒）、回环 TCP ~31.2 µs（~32k 次/秒顺序调用；32 并发 ~120k 次/秒）；流式：TCP 服务端流 32×1 KiB `send_batch` ~580 MiB/s（~608 MB/s 达标）、预编码批量 ~602 MiB/s、逐消息 ~324 MiB/s，TCP 客户端流 8×4 KiB `send_batch` ~638 MiB/s、预编码批量 ~655 MiB/s、逐消息 ~529 MiB/s（~555 MB/s 达标），TCP 大消息 ~1.58–2.64 GiB/s；IPC 服务端流 ~1.21–1.39 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 ~1.33–1.77 GiB/s（大消息 ~7.20 GiB/s）；空闲端点堆内存 TCP ~13.9 KB / IPC ~232 KB，IPC 活跃 slot ~4.14 MB（确定性 9 并发 hold 采样），空闲 CPU ~0–0.66%；稳态每调用总堆分配 TCP ~14.2 次 / IPC ~11.0 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）；跨进程 IPC 强杀服务端后调用快速返回 `Unavailable`。TCP 单连接顺序吞吐偏差原因见基准报告。
+最新实测摘要（2026-12-17 阶段 C 复测，Apple M5 Max，门禁 3 次重复中位数）：IPC 一元延迟 ~14.7 µs（~68k 次/秒顺序调用；32 并发 ~171k 次/秒）、回环 TCP ~31.7 µs（~31.5k 次/秒顺序调用；32 并发 ~104k 次/秒）；流式：TCP 服务端流 32×1 KiB `send_batch` ~499 MiB/s（~523 MB/s 达标）、预编码批量 ~514 MiB/s（~539 MB/s）、逐消息 ~307 MiB/s（~322 MB/s，waiver），TCP 客户端流 8×4 KiB `send_batch` ~540 MiB/s、预编码批量 ~547 MiB/s、逐消息 ~555 MiB/s（~582 MB/s 达标），TCP 大消息 ~1.37–2.78 GB/s；IPC 服务端流 ~1.20–1.42 GiB/s（8×16 KiB ~4.60 GiB/s）、客户端流 ~1.26–1.94 GiB/s（8×64 KiB ~7.27 GiB/s）；空闲端点堆内存 TCP ~14.7 KB / IPC ~171.5 KB，IPC 活跃 slot ~4.05–4.15 MB（确定性 9 并发 hold 采样，紧贴 4 MiB 门禁），空闲 CPU ~0.00–0.66%；稳态每调用总堆分配 TCP ~14.63 次 / IPC ~14.04 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）；跨进程 IPC 强杀服务端后调用快速返回 `Unavailable`。TCP 单连接顺序吞吐偏差原因见基准报告。
 
 ---
 
@@ -297,7 +297,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 - 序列化格式与 fh_data 对齐：仅支持 **FhBin version 2**，单文档上限 4 GiB，嵌套深度上限 128；版本不匹配返回明确错误而非静默兼容。
 - 单消息大小上限：`max_message_size` 默认 64 MiB，可配范围至 `u32::MAX` 字节；超限返回 `ResourceExhausted`，大载荷应走流式多消息。TCP 下接收缓冲（含流内帧重组）以声明的流/连接接收窗口为硬上限，单个流内帧总长不得超过窗口；发送大于默认窗口（流 256 KiB / 连接 4 MiB）的单条消息需增大 `MuxConfig` 窗口配置，或改用流式多条消息。IPC 下 `ipc.sample_payload_limit` 至少为 522 字节（容纳最大 PREAMBLE 与 STATUS 固定开销），预编码请求帧同样受该上限约束；`()` 规范编码为 FhBin 空对象，并兼容解码旧版 `len=0` 空载荷。
 - 依赖获取：按要求 `fh_data` 作为本地项目库的路径+版本依赖使用（`fh_rpc/Cargo.toml`：`path = "../../fh_data", version = "0.2.0"`），本仓库不内置 `fh_data`；构建或 CI 需在相邻目录提供 `/Users/solidest/Desktop/FastHIL/fh_data`（或等价 `../../fh_data`）源码。
-- 线协议自身版本化：流起始声明协议版本与调用模式（当前协议版本 1），未知版本或模式返回 `Unimplemented` 并关闭流。
+- 线协议自身版本化：流起始声明协议版本与调用模式（当前协议版本 2），未知版本或模式返回 `Unimplemented` 并关闭流。
 - 依赖版本（iceoryx2、tokio、fh_data）在 `Cargo.lock` 中锁定，由 CI 持续验证。
 
 ---
@@ -307,8 +307,8 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.25） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.24） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.26） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.25） |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 基准环境、复现命令、实测结果与偏差说明 |
 | [`docs/COOKBOOK.md`](docs/COOKBOOK.md) | 生态扩展：OTel/Prometheus 指标、韧性客户端、只读内省、横切包装、typed 消息与宏属性 |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 1.0 版本策略（SemVer）、弃用策略、API 快照锁与发布检查清单 |
@@ -323,7 +323,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.24](docs/DESIGN.md)） |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.25](docs/DESIGN.md)） |
 | M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 已完成 |
 | M2 | 三种流式调用（背压、提前结束与取消语义） | 已完成 |
 | M3 | 错误、超时与连接管理 | 已完成 |

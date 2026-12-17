@@ -75,25 +75,51 @@ fn tcp_client_config(addr: std::net::SocketAddr) -> ClientConfig {
     cfg
 }
 
-fn spawn_child(test_name: &str, envs: &[(&str, String)]) -> std::process::Child {
-    let exe = std::env::current_exe().expect("current test executable");
-    let mut cmd = Command::new(exe);
-    cmd.arg("--exact")
-        .arg(test_name)
-        .arg("--nocapture")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.spawn().expect("spawn child test process")
+struct ChildGuard {
+    child: Option<std::process::Child>,
 }
 
-async fn read_until_marker(
-    child: &mut std::process::Child,
-    marker: &str,
-) -> Result<String, String> {
-    let stdout = child.stdout.take().ok_or_else(|| "no stdout".to_string())?;
+impl ChildGuard {
+    fn spawn(test_name: &str, envs: &[(&str, String)]) -> Self {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut cmd = Command::new(exe);
+        cmd.arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        ChildGuard {
+            child: Some(cmd.spawn().expect("spawn child test process")),
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.child.as_mut().expect("child already reaped")
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+async fn read_until_marker(child: &mut ChildGuard, marker: &str) -> Result<String, String> {
+    let stdout = child
+        .child_mut()
+        .stdout
+        .take()
+        .ok_or_else(|| "no stdout".to_string())?;
     let marker = marker.to_owned();
     let task = tokio::task::spawn_blocking(move || {
         let mut reader = BufReader::new(stdout);
@@ -113,11 +139,6 @@ async fn read_until_marker(
         .await
         .map_err(|_| "timed out waiting for child marker".to_string())?
         .map_err(|e| format!("child reader task failed: {e}"))?
-}
-
-fn kill_and_reap(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Child entry: runs the TCP server whose process is SIGKILLed mid-stream.
@@ -202,11 +223,12 @@ async fn wait_until(mut cond: impl FnMut() -> bool, limit: Duration, what: &str)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_sigkill_mid_stream_terminates_stream_and_recovers_client() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut child = spawn_child("child_fault_server", &[("FH_E1_CHILD_SERVER", "1".into())]);
+        let mut child =
+            ChildGuard::spawn("child_fault_server", &[("FH_E1_CHILD_SERVER", "1".into())]);
         let line = match read_until_marker(&mut child, "CHILD_SERVER_ADDR=").await {
             Ok(l) => l,
             Err(e) => {
-                kill_and_reap(&mut child);
+                child.kill_and_reap();
                 panic!("{e}");
             }
         };
@@ -229,7 +251,7 @@ async fn server_sigkill_mid_stream_terminates_stream_and_recovers_client() {
         let first = stream.message().await.unwrap().unwrap();
         assert!(first.starts_with("s:"));
         // SIGKILL the server while the response stream is active.
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         let err = tokio::time::timeout(Duration::from_secs(5), stream.message())
             .await
             .expect("stream should not hang after server SIGKILL")
@@ -276,14 +298,14 @@ async fn client_process_kill_releases_server_call_and_connection() {
         )
         .unwrap();
 
-        let mut child = spawn_child(
+        let mut child = ChildGuard::spawn(
             "child_fault_client",
             &[("FH_E1_CHILD_CLIENT_ADDR", addr.to_string())],
         );
         let marker = match read_until_marker(&mut child, "CHILD_CLIENT_STARTED").await {
             Ok(l) => l,
             Err(e) => {
-                kill_and_reap(&mut child);
+                child.kill_and_reap();
                 panic!("{e}");
             }
         };
@@ -296,7 +318,7 @@ async fn client_process_kill_releases_server_call_and_connection() {
         .await;
         assert!(server.diagnostics().active_calls >= 1);
         // Simulate client process crash (SIGKILL).
-        kill_and_reap(&mut child);
+        child.kill_and_reap();
         wait_until(
             || !upload_live.load(Ordering::SeqCst),
             Duration::from_secs(5),

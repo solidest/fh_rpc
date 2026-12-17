@@ -10,13 +10,25 @@
 
 ## [1.0.0-rc.1] - 2026-12-17
 
+### 第五轮全量评审 19 项整改（PRD v1.26、DESIGN v1.25，2026-12-17）
+
+- **一元早退死锁与 STOP_SENDING**：客户端一元响应读取与请求写入并发进行，服务端提前拒绝/早退时为入站 Bidi 请求流发送 STOP_SENDING；STOP_SENDING 仅停止发送方向，不再重置或阻塞接收（Bidi 响应 STATUS 仍可读取）；新增 300 KiB 请求早退回归测试。
+- **扩展韧性层**：断路器 permit 引入 epoch 与状态校验，过期 Closed/HalfOpen 结果不再误关闭/误重开；`ConcurrencyLimiter::new(usize::MAX)` 校验拒绝避免 panic；ResilienceConfig 与每调用 RetryPolicy 完整校验（max_attempts/backoff/budget/jitter）；wait_for_ready 使用正退避与抖动、零延迟让出、等待同时监听取消与截止时间、`Duration::MAX` 不 panic；重试预算统一覆盖策略与 wait_for_ready，远端 Unavailable 不重放。
+- **压缩与协议版本**：`PROTOCOL_VERSION` 升至 2（压缩能力位仅在 v2 协商，v1 对端显式版本拒绝）；zstd 编码窗口绑定输入、解码 `WindowLogMax` 限制；解压移出连接状态锁且输出受接收流/连接窗口上限约束；IPC 拒绝 COMPRESSED 标志；压缩 wire 测试覆盖 gzip/zstd 的 MESSAGE 与 STATUS 压缩标志/线长及 preface 能力位；新增压缩 bomb 与压缩 fuzz 目标。
+- **IPC 健壮性**：低 `max_borrowed_samples=1/2` 下 unary 正常（提前释放 PREAMBLE 样本、必要时复制首个消息负载）；`IpcControlState` 使用 u64 打包错误态支持完整 u32 码空间（`0xFFFFFFFF` 不再被当哨兵），未知 reset 码保留 `raw_code`；客户端忽略迟到旧 `channel_id` 样本；信封长度上溢校验；压缩控制 fuzz 覆盖。
+- **Mux/客户端协议**：退休流 ID 判定加入发起方下界（非法 ID 1 触发协议错误关闭）；MuxStream 公开发送 API 禁止在 peer-initiated Uni 流反向发送；MuxConnection 句柄引用计数 Drop 自动关闭；取消码通过共享句柄在流打开阶段保留 DEADLINE_EXCEEDED/CANCELLED；STATUS 后迟到 RESET 被忽略；已知模式错误流布局返回 PROTOCOL_ERROR；reset 映射集中到 `proto::reset_code_for_error`（ResourceExhausted→REFUSED）；服务端 unary 响应缓冲与 finish_status 用 send_lock 串行化；流式 tracing 计数修正。
+- **重试/LB 语义**：默认截止时间纳入整体重试期限；wait_for_ready 仅重试 Transport 来源 Unavailable（远端 handler Unavailable 不重放）并受幂等/最大尝试次数约束；本地确定性错误不重试且不记端点失败/剔除；OutlierEjection 过滤客户端取消/截止时间与业务应用错误，半开仅允许单探针且失败立即重开；流式调用通过 CallState 终态观察者记录成功/失败，三个流式启动路径支持 wait_for_ready。
+- **客户端生命周期**：resolver 解析受调用截止时间/取消约束；解析移除的端点标记 retired 并关闭连接，旧快照不再重连，连接句柄 Drop 回收 socket/任务；diagnostics 作用域与 selector 一致；健康探测跳过保留路由缓存且保留路由不受 per-service 状态过滤；Server 调用准入与关闭通过原子门控消除 active_calls 竞态；优雅关闭期间 IPC 拒绝新 discovery（已有通道继续服务健康检查）。
+- **宏与测试/工程**：宏规范化不再把 `&self` 绑定到方法生命周期，保留显式生命周期（含多生命周期）并增加包装委托编译测试；UI 反例拆分为独立用例；fuzz `frame_decode` 通过隐藏 `fuzz-support` feature 入口编译（不暴露 Preamble/TraceContext 公共 API）；API 快照脚本去除不稳定 DefId 并分别锁定字段/变体/变体字段；stage_b 统一外层超时、stage_e 取消传播严格断言、fault_injection 子进程 RAII 守卫、stage_d 去除墙钟断言、soak 真正断言清理、alloc_probe 基线覆盖注册并实际启动数归一化、typed 层文案/测试去除零拷贝误述、package_rc 纳入 fuzz/deny/toolchain 并校验版本；bench_gate 默认保存到 target 不覆盖受控基线、移除伪造 Linux 基线、CI 补 serde-adapter 与 --doctests 覆盖率、fuzz 300s 覆盖 main。
+- **文档一致性**：DESIGN 修正状态码全集、前导版本/压缩 flags、MESSAGE/STATUS 压缩 flags、MuxConfig compression、默认 inbox 32 与内存/CPU/分配数值；PRD/README/BENCHMARKS/CHANGELOG 统一当前实测口径（IPC 空闲 ~171.5 KB、CPU 0.00–0.66%、分配 14.63/14.04、活跃 slot 4.05–4.15 MB）；DEV_PLAN 更新至 PRD v1.26/DESIGN v1.25/BENCHMARKS 6.16 并标记 G1–G5 已闭环，纳入 check_docs。
+
 ### 1.0.0-rc.1 稳定化与发布（PRD v1.25、DESIGN v1.24，2026-12-17）
 
 - **E1 长稳与故障注入**：新增 `tests/stage_e.rs`（TCP 连接反复建立/关闭资源回收、慢消费者流控背压与恢复无丢失、半开连接保活/部分前导超时、取消/超时并发交错、IPC 槽位池交错、`max_inbox_publishers=1` 边界返回 `Unavailable(ExceedsMaxSupportedPublishers)` 及释放后恢复）与 `tests/fault_injection.rs`（子进程 `SIGKILL` 服务端流中断与客户端崩溃，断言 `Unavailable`/资源清理/后续调用恢复）；`mux/flow.rs` 与 `transport/ipc/mod.rs` 新增确定性种子随机交错信用窗口/slot 池属性测试；新增 `examples/soak.rs` 长稳探测。
 - **E2 API 稳定与发布准备**：新增 `scripts/api_snapshot.py` 与 `api/fh_rpc.api`、`api/fh_rpc_macros.api` 公共 API 快照锁（rustdoc JSON）；`docs/RELEASE.md` 记录 SemVer、弃用策略、发布检查清单与 0.1→1.0.0-rc.1 迁移；新增 `examples/quickstart.rs`、`examples/retry_and_transport.rs` 与 `tests/readme_quickstart.rs` 校验 README 快速开始；示例覆盖四种模式/取消/负载均衡/双传输/重试/typed/观测；`scripts/package_rc.sh` 在 `fh_data` 本地路径依赖约束下生成 1.0.0-rc.1 源码发布包，`fh_rpc_macros` 支持独立打包/`cargo publish --dry-run`。
 - **E3 工程与文档自动化**：CI 增加 API 快照检查与 `coverage` 作业（cargo-llvm-cov，基线行 76.92% / 函数 76.12% / 区域 76.78% 记录于 `docs/COVERAGE.md`），保持 Linux/macOS、feature 矩阵、可选扩展 crate、`cargo-deny`/`audit`、rustdoc、MSRV 1.89、fuzz smoke 与 bench gate；新增 `docs/DEPLOYMENT.md` 补充 IPC `/dev/shm` 用户/组与命名空间隔离、容器部署及明文 TCP 外围防护（不内置 TLS）；记录 Windows 平台评估。
 - **E4 1.0 发布候选**：workspace 版本升至 `1.0.0-rc.1`；新增 `docs/release/RELEASE_NOTES_1.0.0-rc.1.md`、`docs/release/ANNOUNCEMENT_1.0.0-rc.1.md`；CHANGELOG 归档折叠开发期逐轮记录（性能汇总见下）；打 tag `v1.0.0-rc.1`。
-- **性能汇总（沿用阶段 C 实测，阶段 E 未改核心热路径）**：TCP 一元顺序 ~31.7 µs / 32 并发 ~104k 次/秒（tonic 对照 ~65.5 µs / ~83k）；IPC 一元顺序 ~14.7 µs / 32 并发 ~171k；空闲 IPC CPU 0.00%，空闲 IPC 端点 ~170.9 KB；每调用总分配 TCP ~14.63 / IPC ~12.04；活跃 slot ~4.06–4.15 MB、TCP 顺序吞吐/流式逐消息与分配结构性目标保留显式 waiver（详见 `docs/BENCHMARKS.md §3.6/§4.7`）。
+- **性能汇总（沿用阶段 C 实测，阶段 E 未改核心热路径）**：TCP 一元顺序 ~31.7 µs / 32 并发 ~104k 次/秒（tonic 对照 ~65.5 µs / ~83k）；IPC 一元顺序 ~14.7 µs / 32 并发 ~171k；空闲 IPC CPU 0.00%，空闲 IPC 端点 ~171.5 KB；每调用总分配 TCP ~14.63 / IPC ~14.04；活跃 slot ~4.06–4.15 MB、TCP 顺序吞吐/流式逐消息与分配结构性目标保留显式 waiver（详见 `docs/BENCHMARKS.md §3.6/§4.7`）。
 - **兼容性/安全边界**：未新增元数据、拦截器、TLS/鉴权/加密公共接口；协议帧与核心依赖清单不变；`fh_data` 保持本地路径+版本 `0.2.0` 依赖（crates.io 发布需先发布 `fh_data 0.2.0`）。
 
 <details>
@@ -37,7 +49,7 @@
 - **C1 tonic 对照基准**：新增独立 `benchmarks/tonic_compare`（tonic 0.12 + prost 0.13，独立 `[workspace]`，不进入核心依赖/CI），同机回环空载荷一元对照：tonic 顺序 ~65.5 µs（~15.3k 次/秒）、32 并发 ~83.0k 次/秒；fh_rpc 同轮 TCP 顺序 ~31.7 µs（~31.5k）/32 并发 ~104.1k，IPC 顺序 ~14.7 µs（~68k）/32 并发 ~171k，结论记录于 `BENCHMARKS.md §4.7`。
 - **C2 TCP 写路径与热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），保留既有单帧直写/分散写/批量写；PRD 6.1 流式吞吐经评审明确采用 `send_batch`/`send_encoded_batch` 批量口径（逐消息偏差保留 waiver），TCP 单连接顺序吞吐保留既有显式 waiver（当前 ~31–34 µs / ~30–31k/s，低于 20 µs/50k 目标，报告记录偏差）。
 - **C3 IPC 事件驱动评估与退避**：评估 iceoryx2 `Listener`/`WaitSet` 代价后采用分层指数退避（控制循环上限 256 ms、槽位接受 128 ms、接受循环 32/100 ms）保持短活跃窗口与退出检测；`alloc_probe` 空闲 IPC CPU 实测 **0.00%**（≤0.2% 目标），IPC 集成测试全部通过。
-- **C4 内存与分配余量**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点 ~231.9→161.7 KB（≤200 KB 目标，<256 KB 硬预算）；客户端选端点热路径去除临时 Vec/Arc 分配，每调用总分配保持 TCP 14.63 / IPC 12.04（硬预算 TCP≤15/IPC≤20 未放宽）；活跃 slot ~4.06–4.15 MB（≤4 MiB 门禁）与 TCP≤10–11/IPC≤8–9 结构性目标未达成，原因与后续方向记录于 `BENCHMARKS.md §3.6`。
+- **C4 内存与分配余量**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点总数 ~231.9→171.5 KB（Server ~162.3 KB + Client ~9.2 KB；≤200 KB 目标，<256 KB 硬预算）；客户端选端点热路径去除临时 Vec/Arc 分配，每调用总分配保持 TCP 14.63 / IPC 12.04（硬预算 TCP≤15/IPC≤20 未放宽）；活跃 slot ~4.06–4.15 MB（≤4 MiB 门禁）与 TCP≤10–11/IPC≤8–9 结构性目标未达成，原因与后续方向记录于 `BENCHMARKS.md §3.6`。
 - **C5 跨平台基线**：`scripts/bench_gate.py` 支持 `benchmarks/baselines/<platform>.json` 解析（新增 `darwin-arm64` 基线、`linux-x86_64` 种子与环境快照模板 README）；CI 按 runner 平台缓存种子基线，PR 使用 `--soft` 对相对基线回归输出告警，主干/定时任务与绝对目标/预算/编解码比例保持硬门禁。
 
 ### 阶段 B：gRPC 能力 Tier-1（PRD v1.22、DESIGN v1.21，2026-12-17）

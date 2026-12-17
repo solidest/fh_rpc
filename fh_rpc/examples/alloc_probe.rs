@@ -235,7 +235,6 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             .await
             .expect("bind");
         let addr = server.local_addr();
-        let s1 = snapshot();
         let probe_service = Arc::new(ProbeService::new());
         let svc: Arc<dyn Any + Send + Sync> = probe_service.clone();
         server
@@ -245,6 +244,9 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
                     .method("hold", CallMode::Unary, dispatch_hold),
             )
             .expect("register");
+        // Idle server baseline includes the listener, accept task and
+        // registered route/service descriptor allocations.
+        let s1 = snapshot();
 
         let resolver = Arc::new(StaticResolver::new());
         resolver.insert("Probe", vec![addr]);
@@ -319,7 +321,14 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             for t in tasks {
                 let _ = t.await;
             }
-            active_slot_bytes = Some((after - before) / 8);
+            let started = probe_service.started.load(Ordering::SeqCst).min(9);
+            active_slot_bytes = if started >= 2 {
+                // One slot already existed from the warm call; the remaining
+                // started-1 overlapping calls allocated new slots.
+                Some((after - before) / (started as isize - 1))
+            } else {
+                None
+            };
         }
 
         // Idle CPU over 1.5 s with control loops and an established

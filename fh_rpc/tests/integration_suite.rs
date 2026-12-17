@@ -663,7 +663,7 @@ async fn concurrency_and_rate_rejection() {
         // Rate limit (high refill rate keeps the recovery wait short and
         // bounded without a fixed sleep).
         let env = Env::start(tr, |s, _| {
-            s.rate_limit = Some(fh_rpc::RateLimit::with_burst(1000, 1));
+            s.rate_limit = Some(fh_rpc::RateLimit::with_burst(20, 1));
         })
         .await;
         env.stub.add(1).await.unwrap();

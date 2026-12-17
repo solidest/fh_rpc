@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.20）、`docs/DESIGN.md`（v1.19）、`docs/BENCHMARKS.md`（6.10）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.26）、`docs/DESIGN.md`（v1.25）、`docs/BENCHMARKS.md`（6.16）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |
@@ -16,23 +16,23 @@
 ### 1.1 已完成基线
 
 - 功能实现覆盖 M0–M6：无 IDL trait 契约与宏、四种调用模式、iceoryx2 IPC / TCP 自适应双传输、状态码与详情、截止时间与取消、负载均衡/健康检查、tracing、模糊测试目标、基准脚本与示例。
-- 当前质量检查（`83047bb`）：
-  - `cargo test --all-features`：136 通过 / 0 失败；
-  - `--no-default-features` 及 `macros`/`ipc` feature 组合测试、`cargo fmt --check`、`cargo clippy -D warnings` 全部通过；
-  - 4 个 fuzz 目标 smoke 通过；
-  - `examples/basic`、`examples/tracing_lb` 可运行。
+- 当前质量检查（阶段 A–E 完成、第五轮评审 19 项整改后，1.0.0-rc.1+）：
+  - `cargo test --all-features` 及各 feature 组合（`--no-default-features`、`macros`、`ipc`、`serde-adapter`）全部通过；
+  - `cargo fmt --check`、`cargo clippy -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc`、MSRV 1.89 check、`cargo deny check`、`cargo audit`、文档/API 快照检查通过；
+  - 5 个 fuzz 目标（含 `compression_decode`）通过 `cargo check` 并纳入 CI smoke；
+  - `examples/*`、`fh_rpc_ext`、`fh_rpc_typed` 示例均可运行；覆盖率基线记录于 `docs/COVERAGE.md`。
 
-### 1.2 当前阻塞与缺口
+### 1.2 阶段 A 启动时的历史阻塞与缺口（G1–G5 均已闭环）
 
 | 编号 | 现状 | 所属工作包 |
 |---|---|---|
-| G1 | `scripts/bench_gate.py` 退出码 1：IPC 流式相对基线退化（`client_stream_8x4k/8x64k/batch/encoded`、`server_stream_8x16k` 等 10 项，吞吐降至基线 24%–49%）；绝对目标中 TCP 顺序吞吐与 TCP 服务端流逐消息为已记录偏差 | WP-A1、WP-C2 |
-| G2 | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
-| G3 | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
-| G4 | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
-| G5 | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本 6.10 不一致 | WP-A3 |
+| G1（已解决：阶段 A/C，bench_gate 通过） | `scripts/bench_gate.py` 退出码 1：IPC 流式相对基线退化（`client_stream_8x4k/8x64k/batch/encoded`、`server_stream_8x16k` 等 10 项，吞吐降至基线 24%–49%）；绝对目标中 TCP 顺序吞吐与 TCP 服务端流逐消息为已记录偏差 | WP-A1、WP-C2 |
+| G2（已解决：阶段 A `decode_alloc` 测试） | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
+| G3（已解决：阶段 A trybuild 反例，阶段 D/E 扩充） | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
+| G4（已解决：阶段 A 补齐 LICENSE 文件） | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
+| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本 6.10 不一致 | WP-A3 |
 
-### 1.3 对标 gRPC 的能力差距（本次计划范围）
+### 1.3 对标 gRPC 的能力差距（规划时点；阶段 B–E 已完成全部对应工作包并同步 PRD/DESIGN）
 
 1. 状态码仅覆盖 10 个常用值，缺少 gRPC 标准码（6/7/9/10/11/15/16）。
 2. 缺少调用级重试、对冲、`wait_for_ready`、幂等性声明与重试预算。

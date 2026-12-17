@@ -15,7 +15,12 @@ pub(crate) use preamble::{Preamble, TraceContext};
 pub use status::Status;
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 introduced connection-preface capability flags for optional
+/// payload compression. Bumping the version keeps v1 peers from rejecting
+/// unknown flag bits as protocol errors (they reject the version explicitly
+/// instead, and compression is only negotiated between v2 endpoints).
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum length of the method name field in a PREAMBLE payload.
 pub const MAX_METHOD_LEN: usize = 256;
@@ -130,7 +135,7 @@ pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
     match err.code() {
         StatusCode::Cancelled => reset_code::CANCELLED,
         StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
-        StatusCode::ResourceExhausted => reset_code::MESSAGE_TOO_LARGE,
+        StatusCode::ResourceExhausted => reset_code::REFUSED,
         StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
         StatusCode::Internal => reset_code::INTERNAL,
         StatusCode::Unavailable => reset_code::INTERNAL,

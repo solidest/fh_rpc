@@ -87,17 +87,6 @@ fn remaining_ms_ceil(deadline: tokio::time::Instant) -> u64 {
     ceil.min((u64::MAX - 1) as u128) as u64
 }
 
-fn reset_code_for_rpc(e: &RpcError) -> u32 {
-    match e.code() {
-        StatusCode::ResourceExhausted => reset_code::MESSAGE_TOO_LARGE,
-        StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
-        StatusCode::Cancelled => reset_code::CANCELLED,
-        StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
-        StatusCode::Unavailable => reset_code::INTERNAL,
-        _ => reset_code::PROTOCOL_ERROR,
-    }
-}
-
 async fn send_status_and_fin(
     stream: &Arc<MuxStream>,
     code: StatusCode,
@@ -230,7 +219,7 @@ async fn handle_incoming_stream(
         Some(_) => stream.kind() == StreamKind::Uni,
         None => false,
     };
-    if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() || !layout_ok {
+    if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() {
         handle_unimplemented(
             stream,
             preamble.mode,
@@ -239,6 +228,13 @@ async fn handle_incoming_stream(
             &limits,
         )
         .await;
+        return;
+    }
+    if !layout_ok {
+        // Known mode on the wrong stream kind/layout is a protocol error, not
+        // an unknown-version/mode Unimplemented condition.
+        stream.reset(reset_code::PROTOCOL_ERROR).await;
+        stream.release().await;
         return;
     }
     let mode = match mode_opt {
@@ -260,7 +256,7 @@ async fn handle_incoming_stream(
         let pre = match response_preamble_frame(mode, call_id, deadline) {
             Ok(f) => f,
             Err(e) => {
-                let code = reset_code_for_rpc(&e);
+                let code = crate::proto::reset_code_for_error(&e);
                 stream.reset(code).await;
                 stream.release().await;
                 return;
@@ -320,7 +316,7 @@ async fn handle_incoming_stream(
         match opened {
             Ok(resp) => Some(resp),
             Err(e) => {
-                let code = reset_code_for_rpc(&e);
+                let code = crate::proto::reset_code_for_error(&e);
                 stream.reset(code).await;
                 stream.release().await;
                 return;
@@ -366,32 +362,35 @@ async fn handle_incoming_stream(
     let started = std::time::Instant::now();
     trace::emit_call_start(&span, event_level, call_id, route.as_str());
 
-    if shared.is_shutdown() && !is_health_route {
-        let _ = send_status_and_fin(
-            response_for_frames,
-            StatusCode::Unavailable,
-            "server shutting down",
-            &limits,
-        )
-        .await;
-        response_for_frames.release().await;
-        stream.release().await;
-        trace::finish_span(
-            &span,
-            event_level,
-            trace::FinishInfo {
-                code: StatusCode::Unavailable,
-                raw_code: StatusCode::Unavailable.as_u32(),
-                success: false,
-                duration_ms: trace::elapsed_ms(started),
-                messages_sent: 0,
-                messages_received: 0,
-                reason: Some("server shutting down".into()),
-                cancelled: false,
-            },
-        );
-        return;
-    }
+    let active_call = match shared.try_enter_call(is_health_route) {
+        Some(g) => g,
+        None => {
+            let _ = send_status_and_fin(
+                response_for_frames,
+                StatusCode::Unavailable,
+                "server shutting down",
+                &limits,
+            )
+            .await;
+            response_for_frames.release().await;
+            stream.release().await;
+            trace::finish_span(
+                &span,
+                event_level,
+                trace::FinishInfo {
+                    code: StatusCode::Unavailable,
+                    raw_code: StatusCode::Unavailable.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("server shutting down".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    };
 
     // Concurrency limits and rate limiting (DESIGN 9.3).
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
@@ -569,7 +568,7 @@ async fn handle_incoming_stream(
         span.clone(),
         event_level,
     );
-    let _call_guard = CallGuard::new(Arc::clone(&shared), endpoint_permit, conn_permit);
+    let _call_guard = CallGuard::new(active_call, endpoint_permit, conn_permit);
 
     let created: Result<Pin<Box<dyn Future<Output = ()> + Send + 'static>>, ()> = if is_health {
         Ok(Box::pin(run_health(call.clone(), Arc::clone(&shared))))

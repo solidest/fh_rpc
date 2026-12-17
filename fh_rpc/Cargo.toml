@@ -14,6 +14,7 @@ serde-adapter = ["dep:serde"]
 dns-resolver = []
 compression-gzip = ["dep:flate2"]
 compression-zstd = ["dep:zstd"]
+fuzz-support = ["compression-gzip", "compression-zstd"]
 
 [dependencies]
 fh_data = { path = "../../fh_data", version = "0.2.0", default-features = false }

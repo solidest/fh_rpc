@@ -110,3 +110,26 @@ pub use transport::{TransportKind, TransportSelector};
 
 #[cfg(feature = "macros")]
 pub use fh_rpc_macros::service;
+
+/// Hidden, feature-gated decode/compression wrappers for the out-of-tree fuzz
+/// targets. Not part of the stable public API surface (enabled only by the
+/// non-default `fuzz-support` feature).
+#[cfg(feature = "fuzz-support")]
+#[doc(hidden)]
+pub mod fuzz_support {
+    pub fn decode_preamble(data: &[u8]) {
+        let _ = crate::proto::Preamble::decode(data);
+    }
+
+    pub fn decode_trace_context(data: &[u8]) {
+        let _ = crate::proto::TraceContext::decode(data);
+    }
+
+    pub fn decompress(algorithm: u8, data: &[u8], max_output: usize) {
+        let alg = match algorithm % 2 {
+            0 => crate::config::CompressionAlgorithm::Gzip,
+            _ => crate::config::CompressionAlgorithm::Zstd,
+        };
+        let _ = crate::proto::compression::decompress(alg, data, max_output);
+    }
+}

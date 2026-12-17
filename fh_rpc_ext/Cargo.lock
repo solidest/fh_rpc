@@ -35,6 +35,7 @@ name = "fh_rpc_ext"
 version = "0.1.0"
 dependencies = [
  "fh_rpc",
+ "getrandom",
  "tokio",
 ]
 

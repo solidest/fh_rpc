@@ -42,6 +42,8 @@ jobs:
         run: cargo test --no-default-features --features macros
       - name: Test (IPC without macros)
         run: cargo test --no-default-features --features ipc
+      - name: Test (serde-adapter without default features)
+        run: cargo test --no-default-features --features serde-adapter
       - name: Test optional extension crates (fh_rpc_ext, fh_rpc_typed)
         run: |
           cargo test --manifest-path fh_rpc_ext/Cargo.toml
@@ -105,8 +107,8 @@ jobs:
       - name: Generate coverage (LCOV + summary)
         run: |
           mkdir -p target/coverage
-          cargo llvm-cov --workspace --all-features --lcov --output-path target/coverage/lcov.info
-          cargo llvm-cov --workspace --all-features --summary-only | tee target/coverage/summary.txt
+          cargo llvm-cov --workspace --all-features --doctests --lcov --output-path target/coverage/lcov.info
+          cargo llvm-cov --workspace --all-features --doctests --summary-only | tee target/coverage/summary.txt
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -134,10 +136,10 @@ jobs:
         working-directory: fuzz
         run: |
           secs=30
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.ref }}" = "refs/heads/main" ]; then
             secs=300
           fi
-          for target in frame_decode ipc_envelope_decode mux_decode doc_decode; do
+          for target in frame_decode ipc_envelope_decode mux_decode doc_decode compression_decode; do
             cargo +nightly fuzz run "$target" -- -max_total_time="$secs"
           done
 
@@ -164,22 +166,11 @@ jobs:
         run: |
           mkdir -p "$(dirname "$FH_BENCH_BASELINE")"
           if [ ! -f "$FH_BENCH_BASELINE" ]; then
-            case "${{ runner.os }}-${{ runner.arch }}" in
-              macOS-ARM64) seed=benchmarks/baselines/darwin-arm64.json ;;
-              Linux-X64) seed=benchmarks/baselines/linux-x86_64.json ;;
-              *) seed="" ;;
-            esac
-            if [ -n "$seed" ] && [ -f "$seed" ]; then
-              cp "$seed" "$FH_BENCH_BASELINE"
-              echo "Seeded platform baseline from $seed"
-            fi
-          fi
-          if [ ! -f "$FH_BENCH_BASELINE" ]; then
             if [ "${{ github.event_name }}" = "pull_request" ]; then
-              echo "error: benchmark baseline missing on pull_request; seed it from main first" >&2
+              echo "error: benchmark baseline missing on pull_request; run bench-gate on main first" >&2
               exit 1
             fi
-            echo "No cached baseline on this runner yet; creating initial baseline."
+            echo "No cached baseline on this runner yet; measuring and creating platform baseline."
             python3 scripts/bench_gate.py --save-baseline
           else
             python3 scripts/bench_gate.py

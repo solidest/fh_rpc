@@ -183,6 +183,7 @@ pub(crate) struct ServerShared {
     pub calls_done: Notify,
     pub shutdown: AtomicBool,
     pub shutdown_notify: Notify,
+    pub call_gate: Mutex<()>,
     pub connections: Mutex<Vec<(u64, MuxConnection)>>,
     pub next_conn_id: AtomicU64,
     pub service_status: RwLock<HashMap<String, ServingStatus>>,
@@ -193,6 +194,38 @@ pub(crate) struct ServerShared {
 impl ServerShared {
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Atomically enter a call relative to graceful shutdown. Returns `None`
+    /// for new non-health calls once shutdown has started. Health calls may
+    /// still be admitted during drain but are not counted against active_calls.
+    pub fn try_enter_call(
+        self: &Arc<Self>,
+        allow_during_shutdown: bool,
+    ) -> Option<ActiveCallGuard> {
+        let gate = match self.call_gate.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if self.shutdown.load(Ordering::Acquire) {
+            if allow_during_shutdown {
+                return Some(ActiveCallGuard { shared: None });
+            }
+            return None;
+        }
+        self.active_calls.fetch_add(1, Ordering::AcqRel);
+        drop(gate);
+        Some(ActiveCallGuard {
+            shared: Some(Arc::clone(self)),
+        })
+    }
+
+    pub fn begin_shutdown(&self) {
+        let _gate = match self.call_gate.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        self.shutdown.store(true, Ordering::Release);
     }
 
     pub fn register_connection(&self, conn: MuxConnection) -> u64 {
@@ -267,41 +300,45 @@ impl ServerShared {
     }
 }
 
+pub(crate) struct ActiveCallGuard {
+    shared: Option<Arc<ServerShared>>,
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            shared.active_calls.fetch_sub(1, Ordering::AcqRel);
+            shared.calls_done.notify_waiters();
+        }
+    }
+}
+
 pub(crate) struct CallGuard {
-    shared: Arc<ServerShared>,
+    _active: ActiveCallGuard,
     _endpoint: OwnedSemaphorePermit,
     _conn: Option<OwnedSemaphorePermit>,
 }
 
 impl CallGuard {
     pub fn new(
-        shared: Arc<ServerShared>,
+        active: ActiveCallGuard,
         endpoint: OwnedSemaphorePermit,
         conn: OwnedSemaphorePermit,
     ) -> Self {
-        shared.active_calls.fetch_add(1, Ordering::AcqRel);
         CallGuard {
-            shared,
+            _active: active,
             _endpoint: endpoint,
             _conn: Some(conn),
         }
     }
 
     #[cfg(feature = "ipc")]
-    pub fn new_ipc(shared: Arc<ServerShared>, endpoint: OwnedSemaphorePermit) -> Self {
-        shared.active_calls.fetch_add(1, Ordering::AcqRel);
+    pub fn new_ipc(active: ActiveCallGuard, endpoint: OwnedSemaphorePermit) -> Self {
         CallGuard {
-            shared,
+            _active: active,
             _endpoint: endpoint,
             _conn: None,
         }
-    }
-}
-
-impl Drop for CallGuard {
-    fn drop(&mut self) {
-        self.shared.active_calls.fetch_sub(1, Ordering::AcqRel);
-        self.shared.calls_done.notify_waiters();
     }
 }
 
@@ -341,6 +378,7 @@ impl Server {
             calls_done: Notify::new(),
             shutdown: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
+            call_gate: Mutex::new(()),
             connections: Mutex::new(Vec::new()),
             next_conn_id: AtomicU64::new(1),
             service_status: RwLock::new(HashMap::new()),
@@ -558,7 +596,7 @@ impl Server {
         // Graceful drain: advertise NotServing first so health probes and load
         // balancers move new calls away before connections are closed.
         self.shared.mark_all_not_serving();
-        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.begin_shutdown();
         self.shared.shutdown_notify.notify_waiters();
 
         let conns: Vec<(u64, MuxConnection)> = {

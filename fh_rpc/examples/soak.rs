@@ -78,7 +78,7 @@ async fn run_transport(
         client.close().await;
     }
     let after = rss_kb();
-    client_cleanup_check(&server, iterations).await;
+    client_cleanup_check(&server, iterations).await?;
     server.shutdown().await;
     let delta = match (before, after) {
         (Some(b), Some(a)) => format!("{} KiB", a as i64 - b as i64),
@@ -88,11 +88,28 @@ async fn run_transport(
     Ok(())
 }
 
-async fn client_cleanup_check(server: &Server, iterations: u64) {
-    // Diagnostics are best-effort here; socket teardown can be observed a
-    // moment after the final close. The scheduled soak script asserts RSS and
-    // process health over longer windows.
-    let _ = (server, iterations);
+async fn client_cleanup_check(
+    server: &Server,
+    iterations: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let wait = async {
+        loop {
+            let diag = server.diagnostics();
+            if diag.active_connections == 0 && diag.active_calls == 0 {
+                return Ok::<(), String>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), wait).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(format!(
+            "resource cleanup check timed out after {iterations} iterations: {:?}",
+            server.diagnostics()
+        )
+        .into()),
+    }
 }
 
 #[tokio::main]
@@ -114,12 +131,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
+    if !matches!(which.as_str(), "tcp" | "ipc" | "both") {
+        return Err(format!("unsupported --transport value: {which}").into());
+    }
     if which == "tcp" || which == "both" {
         run_transport("tcp", TransportMode::Tcp, iterations).await?;
     }
     #[cfg(feature = "ipc")]
     if which == "ipc" || which == "both" {
         run_transport("ipc", TransportMode::Ipc, iterations).await?;
+    }
+    #[cfg(not(feature = "ipc"))]
+    if which == "ipc" {
+        return Err("--transport ipc requires the `ipc` feature".into());
     }
     Ok(())
 }

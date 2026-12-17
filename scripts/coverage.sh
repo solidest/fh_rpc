@@ -7,5 +7,5 @@ if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
   exit 1
 fi
 mkdir -p target/coverage
-cargo llvm-cov --workspace --all-features --lcov --output-path target/coverage/lcov.info
-cargo llvm-cov --workspace --all-features --summary-only | tee target/coverage/summary.txt
+cargo llvm-cov --workspace --all-features --doctests --lcov --output-path target/coverage/lcov.info
+cargo llvm-cov --workspace --all-features --doctests --summary-only | tee target/coverage/summary.txt

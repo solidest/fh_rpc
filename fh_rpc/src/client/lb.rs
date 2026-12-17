@@ -283,6 +283,18 @@ struct EjectState {
     consecutive: u32,
     ejections: u32,
     ejected_until: Option<Instant>,
+    probe_in_flight: bool,
+}
+
+fn is_ejection_failure_code(code: StatusCode) -> bool {
+    matches!(
+        code,
+        StatusCode::Unavailable
+            | StatusCode::Internal
+            | StatusCode::ResourceExhausted
+            | StatusCode::DataLoss
+            | StatusCode::Unknown
+    )
 }
 
 /// Outlier ejection wrapper: consecutive failures eject an endpoint for an
@@ -338,12 +350,78 @@ impl OutlierEjection {
             *state = EjectState::default();
             return;
         }
+        // Client-side cancellations/deadlines are inconclusive: release a
+        // half-open probe slot without changing consecutive failure state.
+        if matches!(
+            result.code,
+            StatusCode::Cancelled | StatusCode::DeadlineExceeded
+        ) {
+            state.probe_in_flight = false;
+            return;
+        }
+        if !is_ejection_failure_code(result.code) {
+            // The endpoint responded with an application-level status; this
+            // proves reachability and must not count as an endpoint failure.
+            *state = EjectState::default();
+            return;
+        }
+        let expired = state.ejected_until.is_some_and(|until| now >= until);
+        if state.probe_in_flight || expired {
+            // A failed half-open probe immediately re-ejects for a longer
+            // cooldown instead of requiring the full threshold again.
+            state.probe_in_flight = false;
+            state.consecutive = 0;
+            state.ejections = state.ejections.saturating_add(1);
+            state.ejected_until = now.checked_add(self.cooldown(state.ejections));
+            return;
+        }
         state.consecutive = state.consecutive.saturating_add(1);
         if state.consecutive >= self.config.consecutive_failures.max(1) {
             state.consecutive = 0;
             state.ejections = state.ejections.saturating_add(1);
             state.ejected_until = now.checked_add(self.cooldown(state.ejections));
+            state.probe_in_flight = false;
         }
+    }
+}
+
+impl OutlierEjection {
+    pub(crate) fn pick_keyed_at(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+        now: Instant,
+    ) -> Option<Arc<EndpointEntry>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let any_probing = guard.values().any(|s| s.probe_in_flight);
+        let available: Vec<Arc<EndpointEntry>> = endpoints
+            .iter()
+            .filter(|entry| {
+                let Some(state) = guard.get(&entry.addr()) else {
+                    return true;
+                };
+                match state.ejected_until {
+                    None => true,
+                    Some(until) if now < until => false,
+                    Some(_) => !state.probe_in_flight,
+                }
+            })
+            .cloned()
+            .collect();
+        let picked = if available.is_empty() {
+            if any_probing {
+                return None;
+            }
+            self.inner.pick_keyed(endpoints, key)
+        } else {
+            self.inner.pick_keyed(&available, key)
+        }?;
+        if let Some(state) = guard.get_mut(&picked.addr()) {
+            if state.ejected_until.is_some_and(|until| now >= until) {
+                state.probe_in_flight = true;
+            }
+        }
+        Some(picked)
     }
 }
 
@@ -357,25 +435,7 @@ impl LoadBalancer for OutlierEjection {
         endpoints: &[Arc<EndpointEntry>],
         key: Option<&str>,
     ) -> Option<Arc<EndpointEntry>> {
-        let now = Instant::now();
-        let available: Vec<Arc<EndpointEntry>> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            endpoints
-                .iter()
-                .filter(|entry| {
-                    guard
-                        .get(&entry.addr())
-                        .and_then(|s| s.ejected_until)
-                        .is_none_or(|until| now >= until)
-                })
-                .cloned()
-                .collect()
-        };
-        if available.is_empty() {
-            self.inner.pick_keyed(endpoints, key)
-        } else {
-            self.inner.pick_keyed(&available, key)
-        }
+        self.pick_keyed_at(endpoints, key, Instant::now())
     }
 
     fn on_result(&self, endpoint: &EndpointEntry, result: &CallOutcome) {
@@ -537,5 +597,59 @@ mod tests {
             t0 + Duration::from_millis(100),
         );
         assert!(!lb.is_ejected_at(eps[0].addr(), t0 + Duration::from_millis(100)));
+    }
+    #[test]
+    fn outlier_ejection_ignores_app_errors_and_probes_half_open() {
+        let eps = entries(2);
+        let cfg = OutlierEjectionConfig {
+            consecutive_failures: 2,
+            base_ejection: Duration::from_millis(100),
+            max_ejection: Duration::from_millis(400),
+        };
+        let lb = OutlierEjection::new(Arc::new(PickFirst::new()), cfg);
+        let t0 = Instant::now();
+        // Application errors and client cancellations/deadlines are not
+        // endpoint failures.
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::NotFound), t0);
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Cancelled), t0);
+        lb.on_result_at(
+            &eps[0],
+            &CallOutcome::failure(StatusCode::DeadlineExceeded),
+            t0,
+        );
+        lb.on_result_at(
+            &eps[0],
+            &CallOutcome::failure(StatusCode::InvalidArgument),
+            t0,
+        );
+        assert!(!lb.is_ejected_at(eps[0].addr(), t0));
+
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Unavailable), t0);
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Unavailable), t0);
+        assert!(lb.is_ejected_at(eps[0].addr(), t0 + Duration::from_millis(50)));
+
+        // After cooldown, exactly one half-open probe is admitted and a
+        // failure immediately re-ejects for a longer cooldown.
+        let t1 = t0 + Duration::from_millis(150);
+        let probe = lb.pick_keyed_at(&eps, None, t1).unwrap();
+        assert_eq!(probe.addr(), eps[0].addr());
+        // While the probe is in flight the endpoint is not selected again.
+        let other = lb.pick_keyed_at(&eps, None, t1).unwrap();
+        assert_eq!(other.addr(), eps[1].addr());
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Unavailable), t1);
+        assert!(lb.is_ejected_at(eps[0].addr(), t1 + Duration::from_millis(100)));
+        // Cooldown doubled from 100ms to 200ms.
+        assert!(!lb.is_ejected_at(eps[0].addr(), t1 + Duration::from_millis(200)));
+
+        // Successful half-open probe clears state.
+        let t2 = t1 + Duration::from_millis(250);
+        let probe = lb.pick_keyed_at(&eps, None, t2).unwrap();
+        assert_eq!(probe.addr(), eps[0].addr());
+        lb.on_result_at(&eps[0], &CallOutcome::success(), t2);
+        assert!(!lb.is_ejected_at(eps[0].addr(), t2));
+        assert_eq!(
+            lb.pick_keyed_at(&eps, None, t2).unwrap().addr(),
+            eps[0].addr()
+        );
     }
 }

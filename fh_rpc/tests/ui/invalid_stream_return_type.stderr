@@ -1,0 +1,5 @@
+error: streaming methods with ResponseSink must return Result<(), RpcError>
+ --> tests/ui/invalid_stream_return_type.rs:6:83
+  |
+6 |     async fn bad_stream(&self, req: i64, tx: fh_rpc::ResponseSink<i64>) -> Result<i64, RpcError>;
+  |                                                                                   ^^^

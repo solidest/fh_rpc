@@ -1,5 +1,19 @@
 #![allow(clippy::field_reassign_with_default)]
 
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -138,6 +152,7 @@ async fn wait_duration(d: Duration) {
     let _ = tokio::time::timeout(d, std::future::pending::<()>()).await;
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retry_success_exhaustion_non_idempotent_and_budget() {
     let svc = Arc::new(StageSvc::default());
@@ -225,7 +240,9 @@ async fn retry_success_exhaustion_non_idempotent_and_budget() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_for_ready_survives_unavailable_until_server_starts() {
     let svc = Arc::new(StageSvc::default());
@@ -262,7 +279,9 @@ async fn wait_for_ready_survives_unavailable_until_server_starts() {
     client.close().await;
     server2.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_route_reports_per_service_serving_status_and_drain() {
     let svc = Arc::new(StageSvc::default());
@@ -363,7 +382,9 @@ async fn health_route_reports_per_service_serving_status_and_drain() {
     assert_eq!(err.code(), StatusCode::Unavailable);
     client.close().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outlier_ejection_skips_failed_endpoint() {
     let svc1 = Arc::new(StageSvc::default());
@@ -435,8 +456,10 @@ async fn outlier_ejection_skips_failed_endpoint() {
     client.close().await;
     server2.shutdown().await;
 }
+}
 
 #[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compression_roundtrip_and_negotiation_downgrade() {
     use fh_rpc::{CompressionAlgorithm, CompressionConfig};
@@ -508,7 +531,9 @@ async fn compression_roundtrip_and_negotiation_downgrade() {
         run_case(&payload, Some(enabled), Some(other)).await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graceful_shutdown_advertises_not_serving_and_routes_new_calls_away() {
     let svc1 = Arc::new(StageSvc::default());
@@ -640,4 +665,5 @@ async fn graceful_shutdown_advertises_not_serving_and_routes_new_calls_away() {
     direct.close().await;
     client.close().await;
     server1.shutdown().await;
+}
 }

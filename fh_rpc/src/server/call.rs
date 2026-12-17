@@ -446,6 +446,14 @@ impl ServerCall {
                 "unary request missing message",
             ));
         };
+        #[cfg(feature = "ipc")]
+        let msg = match &self.inner.backend {
+            CallBackend::Ipc(b) if b.max_borrowed_samples() <= 1 => {
+                let bytes = msg.into_payload().into_bytes();
+                Message::new(crate::message::OwnedPayload::Bytes(bytes))
+            }
+            _ => msg,
+        };
         match self.recv_message().await {
             Ok(None) => Ok(msg),
             Ok(Some(_)) => Err(RpcError::local_message(
@@ -478,6 +486,10 @@ impl ServerCall {
             CallBackend::Tcp(b) => {
                 let len = payload.len();
                 if self.inner.mode == CallMode::Unary {
+                    // Serialize with finish_status so a concurrent STATUS
+                    // cannot observe an empty unary buffer and drop the message.
+                    let _guard = b.send_lock.lock().await;
+                    self.check_response_open()?;
                     if self.inner.unary_response_buf.set(payload).is_err() {
                         return Err(RpcError::local_message(
                             StatusCode::InvalidArgument,

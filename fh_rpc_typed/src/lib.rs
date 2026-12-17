@@ -6,9 +6,11 @@
 //! [`Typed<T>`], which implements the core `Encode`/`Decode`/`DecodeOwned`
 //! traits over fh_data's FhBin v2 encoding.
 //!
-//! The wrapper is transparent: [`Typed::encode`] produces exactly the same
-//! FhBin wire bytes as [`fh_rpc::Serde`], and [`Typed`] converts to/from
-//! [`fh_rpc::DocBuf`] without an intermediate document tree.
+//! The wrapper is transparent on the wire: [`Typed::encode`] produces exactly
+//! the same FhBin bytes as [`fh_rpc::Serde`]. Conversion to/from
+//! [`fh_rpc::DocBuf`] reuses those FhBin bytes and validates the document, but
+//! is not allocation-free: serde serialization/deserialization and document
+//! validation allocate as in the underlying `Serde<T>` adapter.
 //!
 //! ```
 //! use fh_rpc_typed::{Deserialize, Serialize, Typed};
@@ -122,8 +124,11 @@ impl<T: Serialize> Typed<T> {
         Ok(out)
     }
 
-    /// Convert to a validated `DocBuf` without going through a document tree.
-    /// The encoded FhBin bytes are copied once into the owned document buffer.
+    /// Encode to FhBin bytes and wrap them in a validated `DocBuf`.
+    ///
+    /// This reuses the same encoding as [`fh_rpc::Serde`] and validates the
+    /// resulting FhBin document; it is a copy/validation boundary, not a
+    /// zero-allocation conversion.
     pub fn to_docbuf(&self) -> Result<DocBuf, EncodeError> {
         let bytes = self.to_bytes()?;
         DocBuf::from_vec(bytes).map_err(|e| match e {
@@ -132,7 +137,8 @@ impl<T: Serialize> Typed<T> {
         })
     }
 
-    /// Zero-copy encode directly into an existing document byte buffer.
+    /// Encode directly into an existing byte buffer (same FhBin bytes as
+    /// [`Encode::encode`]).
     pub fn encode_doc(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         self.encode(out)
     }
@@ -144,8 +150,8 @@ impl<T: DeserializeOwned> Typed<T> {
         <Self as Decode>::decode(src)
     }
 
-    /// Decode from an existing `DocBuf` without re-validating the document:
-    /// the wrapper decodes the validated FhBin slice directly.
+    /// Decode from an existing `DocBuf`'s validated FhBin bytes. The serde
+    /// adapter still decodes the fh_data document to deserialize `T`.
     pub fn from_docbuf(doc: &DocBuf) -> Result<Self, DecodeError> {
         <Self as Decode>::decode(doc.as_bytes())
     }
@@ -245,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_docbuf_zero_copy_conversion() {
+    fn typed_docbuf_conversion_roundtrip() {
         let req = Typed(sample());
         let doc = req.to_docbuf().unwrap();
         assert_eq!(doc.as_bytes(), req.to_bytes().unwrap().as_slice());

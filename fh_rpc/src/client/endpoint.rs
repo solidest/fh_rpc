@@ -59,6 +59,7 @@ pub struct EndpointEntry {
     pub(crate) tcp_conn: tokio::sync::Mutex<EndpointConnState>,
     pub(crate) pending_streams: Mutex<PendingStreamMap>,
     service_status: Mutex<HashMap<String, ServingStatus>>,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl EndpointEntry {
@@ -74,6 +75,7 @@ impl EndpointEntry {
             tcp_conn: tokio::sync::Mutex::new(EndpointConnState::Idle),
             pending_streams: Mutex::new(Arc::new(Mutex::new(HashMap::new()))),
             service_status: Mutex::new(HashMap::new()),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -86,6 +88,14 @@ impl EndpointEntry {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     pub fn transport(&self) -> Option<TransportKind> {

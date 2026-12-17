@@ -23,6 +23,9 @@ struct FlakyImpl {
 impl Flaky for FlakyImpl {
     async fn ping(&self, req: String) -> Result<String, RpcError> {
         let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if req == "remote-busy" {
+            return Err(RpcError::unavailable().with_message("remote busy"));
+        }
         if !self.healthy.load(Ordering::SeqCst) || (req == "once" && n == 0) {
             return Err(RpcError::unavailable().with_message("down"));
         }
@@ -191,6 +194,98 @@ async fn retry_and_retry_budget_integrate_with_idempotent_calls() {
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::Unavailable);
         assert_eq!(svc.attempts.load(Ordering::SeqCst), attempts_before + 1);
+        client.close().await;
+        server.shutdown().await;
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn wait_for_ready_respects_retry_budget_and_remote_origin() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (server, client, svc) = setup().await;
+        svc.healthy.store(true, Ordering::SeqCst);
+        // Remote Unavailable must not be replayed by wait_for_ready.
+        let resilient = ResilientClient::new(
+            client.handle(),
+            ResilienceConfig {
+                breaker: CircuitBreakerConfig {
+                    consecutive_failure_threshold: 100,
+                    ..Default::default()
+                },
+                max_concurrent: Some(2),
+                rate_limit: None,
+                retry: None,
+                retry_budget: Some(RetryBudgetConfig {
+                    max_tokens: 1.0,
+                    refill_per_success: 0.0,
+                    initial_tokens: 1.0,
+                }),
+            },
+        )
+        .unwrap();
+        svc.attempts.store(0, Ordering::SeqCst);
+        let err = resilient
+            .call_unary(
+                "Flaky/ping",
+                encode(&client, "remote-busy"),
+                CallOptions::default()
+                    .with_deadline(Duration::from_secs(2))
+                    .with_wait_for_ready(true),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unavailable);
+        assert_eq!(svc.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(resilient.retry_budget().unwrap().tokens(), 1.0);
+
+        // Transport-level wait_for_ready consumes the shared retry budget and
+        // stops once it is exhausted instead of waiting/spinning forever.
+        let unused = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("Flaky", vec![unused]);
+        let mut ccfg = ClientConfig::default();
+        ccfg.transport_mode = TransportMode::Tcp;
+        ccfg.resolver = resolver;
+        let client2 = Client::new(ccfg).await.unwrap();
+        let resilient2 = ResilientClient::new(
+            client2.handle(),
+            ResilienceConfig {
+                breaker: CircuitBreakerConfig {
+                    consecutive_failure_threshold: 100,
+                    ..Default::default()
+                },
+                max_concurrent: Some(2),
+                rate_limit: None,
+                retry: None,
+                retry_budget: Some(RetryBudgetConfig {
+                    max_tokens: 1.0,
+                    refill_per_success: 0.0,
+                    initial_tokens: 1.0,
+                }),
+            },
+        )
+        .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            resilient2.call_unary(
+                "Flaky/ping",
+                encode(&client2, "down"),
+                CallOptions::default()
+                    .with_deadline(Duration::from_secs(5))
+                    .with_wait_for_ready(true),
+            ),
+        )
+        .await
+        .expect("wait_for_ready must respect retry budget")
+        .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unavailable);
+        assert_eq!(resilient2.retry_budget().unwrap().tokens(), 0.0);
+        client2.close().await;
         client.close().await;
         server.shutdown().await;
     })

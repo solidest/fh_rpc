@@ -50,6 +50,7 @@ def main() -> int:
     claude = read("CLAUDE.md")
     benchmarks = read("docs/BENCHMARKS.md")
     changelog = read("CHANGELOG.md")
+    dev_plan = read("docs/DEV_PLAN.md")
 
     for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
         license_text = read(license_name).strip()
@@ -150,6 +151,15 @@ def main() -> int:
     require_match(
         r"^\|\s*报告版本\s*\|\s*\d+\.\d+", benchmarks, "BENCHMARKS report version"
     )
+
+    # DEV_PLAN must reference the current baseline versions (stage/plan drift).
+    if f"PRD.md`（v{prd_version}）" not in dev_plan or f"DESIGN.md`（v{design_version}）" not in dev_plan:
+        fail(
+            "DEV_PLAN.md does not reference current baseline versions "
+            f"(PRD v{prd_version} / DESIGN v{design_version})"
+        )
+    if f"BENCHMARKS.md`（" not in dev_plan:
+        fail("DEV_PLAN.md does not reference BENCHMARKS.md version")
 
     # Latest CHANGELOG section should record the synchronized versions.
     latest_section = changelog.split("\n### ", 2)[1] if "\n### " in changelog else changelog

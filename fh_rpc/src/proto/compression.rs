@@ -59,7 +59,16 @@ pub(crate) fn compress(
         CompressionAlgorithm::Zstd => {
             #[cfg(feature = "compression-zstd")]
             {
-                zstd::stream::encode_all(input, 1)
+                // Bound the encoder window to the input size (10..=27) so a
+                // tiny payload cannot advertise a large decoder window.
+                let window_log = (usize::BITS - input.len().max(1).leading_zeros()).clamp(10, 27);
+                let mut compressor = zstd::bulk::Compressor::new(1)
+                    .map_err(|e| CompressionError::Compress(e.to_string()))?;
+                compressor
+                    .set_parameter(zstd::zstd_safe::CParameter::WindowLog(window_log))
+                    .map_err(|e| CompressionError::Compress(format!("zstd window log: {e:?}")))?;
+                compressor
+                    .compress(input)
                     .map_err(|e| CompressionError::Compress(e.to_string()))
             }
             #[cfg(not(feature = "compression-zstd"))]
@@ -104,9 +113,20 @@ pub(crate) fn decompress(
         CompressionAlgorithm::Zstd => {
             #[cfg(feature = "compression-zstd")]
             {
-                use std::io::Read;
-                let decoder = zstd::stream::read::Decoder::new(input)
-                    .map_err(|e| CompressionError::Decompress(e.to_string()))?;
+                use std::io::{BufReader, Read};
+                // Bound the zstd window allocation to the configured output
+                // limit (clamped to the format's 10..=27 range) instead of
+                // accepting the decoder default of up to 128 MiB.
+                let window_log = (usize::BITS - max_output.max(1).leading_zeros()).clamp(10, 27);
+                let mut dctx = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                    CompressionError::Decompress("zstd context allocation failed".into())
+                })?;
+                dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(window_log))
+                    .map_err(|e| {
+                        CompressionError::Decompress(format!("zstd window limit failed: {e:?}"))
+                    })?;
+                let reader = BufReader::new(input);
+                let decoder = zstd::stream::read::Decoder::with_context(reader, &mut dctx);
                 let mut limited = decoder.take(max_output.saturating_add(1) as u64);
                 let mut out = Vec::new();
                 limited
@@ -162,6 +182,27 @@ mod tests {
         #[cfg(not(any(feature = "compression-gzip", feature = "compression-zstd")))]
         {
             let _ = roundtrip;
+        }
+    }
+    #[test]
+    fn decompression_bounds_highly_expanding_payloads() {
+        #[cfg(feature = "compression-gzip")]
+        {
+            let data = vec![b'a'; 2 * 1024 * 1024];
+            let compressed = compress(CompressionAlgorithm::Gzip, &data).unwrap();
+            assert!(matches!(
+                decompress(CompressionAlgorithm::Gzip, &compressed, 64 * 1024),
+                Err(CompressionError::TooLarge { .. })
+            ));
+        }
+        #[cfg(feature = "compression-zstd")]
+        {
+            let data = vec![b'a'; 2 * 1024 * 1024];
+            let compressed = compress(CompressionAlgorithm::Zstd, &data).unwrap();
+            assert!(decompress(CompressionAlgorithm::Zstd, &compressed, 64 * 1024).is_err());
+            // Correct limit round-trips.
+            let ok = decompress(CompressionAlgorithm::Zstd, &compressed, data.len()).unwrap();
+            assert_eq!(ok, data);
         }
     }
 }

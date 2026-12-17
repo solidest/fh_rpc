@@ -60,8 +60,8 @@ cargo run -p fh_rpc --example inspect --all-features
 cargo run -p fh_rpc --example cookbook_wrappers --all-features
 cargo run -p fh_rpc --example retry_and_transport --all-features
 cargo run -p fh_rpc --example soak --all-features -- --iterations 50
-cargo run -p fh_rpc_ext --example resilient
-cargo run -p fh_rpc_typed --example typed_echo
+cargo run --manifest-path fh_rpc_ext/Cargo.toml --example resilient
+cargo run --manifest-path fh_rpc_typed/Cargo.toml --example typed_echo
 # 可选压缩示例（需启用对应 feature）
 cargo run -p fh_rpc --example compression_probe --features compression-gzip,compression-zstd,macros
 # 分配探针（release）

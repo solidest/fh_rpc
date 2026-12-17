@@ -222,6 +222,10 @@ impl ClientInner {
         &self,
         entry: &EndpointEntry,
     ) -> Result<TransportKind, RpcError> {
+        if entry.is_retired() {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("endpoint retired"));
+        }
         if let Some(kind) = entry.transport() {
             return Ok(kind);
         }
@@ -260,6 +264,15 @@ impl ClientInner {
         &self,
         name: &str,
     ) -> Result<Arc<Vec<Arc<EndpointEntry>>>, RpcError> {
+        self.resolve_entries_with(name, None, None).await
+    }
+
+    pub(crate) async fn resolve_entries_with(
+        &self,
+        name: &str,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&crate::cancel::CancelToken>,
+    ) -> Result<Arc<Vec<Arc<EndpointEntry>>>, RpcError> {
         {
             let cache = lock(&self.cache);
             if let Some(c) = cache.get(name) {
@@ -268,7 +281,7 @@ impl ClientInner {
                 }
             }
         }
-        let addrs = self.config.resolver.resolve(name).await?;
+        let addrs = await_resolver(self.config.resolver.resolve(name), deadline, cancel).await?;
         if addrs.is_empty() {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message(format!("resolver returned no endpoints for '{name}'")));
@@ -308,13 +321,16 @@ impl ClientInner {
         Ok(entries)
     }
 
-    pub(crate) async fn pick_endpoint_keyed(
+    pub(crate) async fn pick_endpoint_keyed_with(
         &self,
         name: &str,
         key: &str,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&crate::cancel::CancelToken>,
     ) -> Result<Arc<EndpointEntry>, RpcError> {
-        let entries = self.resolve_entries(name).await?;
-        let all_serving = entries.iter().all(|e| e.accepts_service(name));
+        let entries = self.resolve_entries_with(name, deadline, cancel).await?;
+        let reserved_route = name.starts_with("__fh_rpc");
+        let all_serving = reserved_route || entries.iter().all(|e| e.accepts_service(name));
         let mut filtered_serving: Vec<Arc<EndpointEntry>> = Vec::new();
         let serving: &[Arc<EndpointEntry>] = if all_serving {
             entries.as_slice()
@@ -349,6 +365,14 @@ impl ClientInner {
     }
 
     pub(crate) fn record_outcome(&self, entry: &EndpointEntry, result: &Result<(), RpcError>) {
+        // Local deterministic errors (configuration, encoding/size validation,
+        // cancellation before transport) say nothing about endpoint health and
+        // must not feed outlier ejection or passive failure accounting.
+        if let Err(e) = result {
+            if e.origin() == Origin::Local {
+                return;
+            }
+        }
         match result {
             Ok(()) => {
                 entry.reset_passive_failures();
@@ -428,6 +452,7 @@ impl ClientInner {
 }
 
 async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear_pending: bool) {
+    entry.retire();
     {
         let mut guard = entry.tcp_conn.lock().await;
         if let endpoint::EndpointConnState::Ready(conn) = &*guard {
@@ -529,10 +554,7 @@ impl Client {
             .map(|entry| crate::introspect::EndpointDiagnostics {
                 address: entry.addr(),
                 transport: entry.transport(),
-                scope: crate::transport::selector::endpoint_scope(
-                    entry.addr(),
-                    self.inner.config.local_ips.as_deref(),
-                ),
+                scope: self.inner.selector.scope(entry.addr()),
                 healthy: entry.is_healthy(),
                 service_status: entry.service_statuses(),
             })
@@ -631,6 +653,102 @@ impl std::fmt::Debug for ClientHandle {
     }
 }
 
+fn effective_deadline(
+    inner: &ClientInner,
+    opts: &CallOptions,
+    start: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    opts.deadline
+        .or(inner.config.default_deadline)
+        .and_then(|d| start.checked_add(d))
+}
+
+async fn await_resolver<F>(
+    fut: F,
+    deadline: Option<tokio::time::Instant>,
+    cancel: Option<&crate::cancel::CancelToken>,
+) -> Result<Vec<SocketAddr>, RpcError>
+where
+    F: Future<Output = Result<Vec<SocketAddr>, RpcError>>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        _ = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(RpcError::cancelled()),
+        _ = async {
+            match deadline {
+                Some(limit) => tokio::time::sleep_until(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(RpcError::deadline_exceeded()),
+        res = &mut fut => res,
+    }
+}
+
+fn wait_for_ready_retry_allowed(
+    inner: &ClientInner,
+    entry: Option<&Arc<EndpointEntry>>,
+    opts: &CallOptions,
+    err: &RpcError,
+    attempt: u32,
+) -> bool {
+    if !opts.wait_for_ready
+        || err.code() != StatusCode::Unavailable
+        || err.origin() != Origin::Transport
+    {
+        return false;
+    }
+    let policy = opts.retry.clone().or_else(|| inner.config.retry.clone());
+    if let Some(p) = &policy {
+        if attempt >= p.max_attempts {
+            return false;
+        }
+    }
+    if opts.idempotent {
+        return true;
+    }
+    let Some(entry) = entry else {
+        // Failure before any endpoint was chosen: nothing was sent yet.
+        return true;
+    };
+    match entry.transport() {
+        None => true,
+        Some(TransportKind::Tcp) => match entry.tcp_conn.try_lock() {
+            Ok(guard) => !matches!(&*guard, endpoint::EndpointConnState::Ready(_)),
+            Err(_) => false,
+        },
+        Some(TransportKind::Ipc) => {
+            // Only pre-send IPC setup failures may be replayed for a
+            // non-idempotent call; remote handler Unavailable is
+            // Origin::Remote and already excluded above.
+            err.message().is_some_and(|m| {
+                m.contains("IPC transport unavailable")
+                    || m.contains("no available endpoints")
+                    || m.contains("max concurrent channels")
+            })
+        }
+    }
+}
+
+async fn ready_retry_delay(
+    inner: &ClientInner,
+    opts: &CallOptions,
+    attempt: u32,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), RpcError> {
+    let policy = opts.retry.clone().or_else(|| inner.config.retry.clone());
+    let delay = match &policy {
+        Some(p) => p.backoff(attempt.saturating_sub(1), backoff_jitter_sample()),
+        None => inner.config.backoff.delay(attempt, backoff_jitter_sample()),
+    };
+    wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await
+}
+
 impl ClientHandle {
     pub fn max_message_size(&self) -> usize {
         self.inner.config.max_message_size
@@ -699,14 +817,21 @@ impl ClientHandle {
         let retry_marked = opts.idempotent && policy.is_some();
         let wait_ready = opts.wait_for_ready;
         if !retry_marked && !wait_ready {
+            let start = tokio::time::Instant::now();
+            let deadline = effective_deadline(&self.inner, &opts, start);
             let entry = self
                 .inner
-                .pick_endpoint_keyed(service_for_route(route), route)
+                .pick_endpoint_keyed_with(
+                    service_for_route(route),
+                    route,
+                    deadline,
+                    opts.cancel_token.as_ref(),
+                )
                 .await?;
             return self.dispatch_unary(entry, route, req, opts, true).await;
         }
         let start = tokio::time::Instant::now();
-        let call_deadline = opts.deadline.and_then(|d| start.checked_add(d));
+        let call_deadline = effective_deadline(&self.inner, &opts, start);
         let budget_deadline = policy
             .as_ref()
             .and_then(|p| p.total_budget)
@@ -733,36 +858,46 @@ impl ClientHandle {
             if let Some(limit) = deadline {
                 attempt_opts.deadline = Some(limit.saturating_duration_since(now));
             }
-            let result = match self
+            let (entry, result) = match self
                 .inner
-                .pick_endpoint_keyed(service_for_route(route), route)
+                .pick_endpoint_keyed_with(
+                    service_for_route(route),
+                    route,
+                    deadline,
+                    opts.cancel_token.as_ref(),
+                )
                 .await
             {
                 Ok(entry) => {
-                    self.dispatch_unary(entry, route, req.clone(), attempt_opts, true)
-                        .await
+                    let result = self
+                        .dispatch_unary(entry.clone(), route, req.clone(), attempt_opts, true)
+                        .await;
+                    (Some(entry), result)
                 }
-                Err(e) => Err(e),
+                Err(e) => (None, Err(e)),
             };
             let err = match result {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            let policy_retry =
-                retry_marked && policy.as_ref().is_some_and(|p| p.should_retry(&err));
-            let wait_retry = wait_ready && err.code() == StatusCode::Unavailable;
             let attempts_left = policy.as_ref().is_none_or(|p| attempt < p.max_attempts);
-            let can_retry = (policy_retry && attempts_left) || wait_retry;
+            let policy_retry = retry_marked
+                && attempts_left
+                && err.origin() != Origin::Local
+                && policy.as_ref().is_some_and(|p| p.should_retry(&err));
+            let wait_retry =
+                wait_for_ready_retry_allowed(&self.inner, entry.as_ref(), &opts, &err, attempt);
+            let can_retry = policy_retry || wait_retry;
             if !can_retry || self.inner.closed.load(Ordering::Acquire) {
                 return Err(err);
             }
-            let delay = if let Some(p) = &policy {
-                p.backoff(attempt.saturating_sub(1), backoff_jitter_sample())
-            } else {
-                self.inner
+            let delay = match &policy {
+                Some(p) => p.backoff(attempt.saturating_sub(1), backoff_jitter_sample()),
+                None => self
+                    .inner
                     .config
                     .backoff
-                    .delay(attempt, backoff_jitter_sample())
+                    .delay(attempt, backoff_jitter_sample()),
             };
             last_err = Some(err);
             attempt = attempt.saturating_add(1);
@@ -779,6 +914,10 @@ impl ClientHandle {
     ) -> Result<Message, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
+        }
+        if req.len() > self.inner.config.max_message_size {
+            return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                .with_message("request message exceeds max_message_size"));
         }
         if route.is_empty() || !route.contains('/') {
             return Err(RpcError::local_message(
@@ -804,6 +943,10 @@ impl ClientHandle {
     ) -> Result<T, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
+        }
+        if req.len() > self.inner.config.max_message_size {
+            return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                .with_message("request message exceeds max_message_size"));
         }
         if route.is_empty() || !route.contains('/') {
             return Err(RpcError::local_message(
@@ -835,37 +978,94 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
+        if req.len() > self.inner.config.max_message_size {
+            return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                .with_message("request message exceeds max_message_size"));
+        }
         self.inner.check_compression_preference(&opts)?;
-        let entry = self
-            .inner
-            .pick_endpoint_keyed(service_for_route(route), route)
-            .await?;
-        let kind = self.inner.select_transport(&entry)?;
-        let result = match kind {
-            TransportKind::Tcp => {
-                call::start_server_stream_tcp(&self.inner, &entry, route, req, opts).await
-            }
-            TransportKind::Ipc => {
-                #[cfg(feature = "ipc")]
-                {
-                    call::start_server_stream_ipc(&self.inner, &entry, route, req, opts).await
+        if let Some(p) = &opts.retry {
+            validate_retry_policy(p)
+                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+        }
+        let start = tokio::time::Instant::now();
+        let deadline = effective_deadline(&self.inner, &opts, start);
+        let mut attempt: u32 = 1;
+        loop {
+            let entry = match self
+                .inner
+                .pick_endpoint_keyed_with(
+                    service_for_route(route),
+                    route,
+                    deadline,
+                    opts.cancel_token.as_ref(),
+                )
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
                 }
-                #[cfg(not(feature = "ipc"))]
-                {
-                    let _ = (route, req, opts);
-                    Err(RpcError::unavailable().with_message("IPC not compiled in"))
+            };
+            let kind = match self.inner.select_transport(&entry) {
+                Ok(k) => k,
+                Err(e) => {
+                    let err = e;
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
+                    {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(err);
                 }
-            }
-        };
-        match result {
-            Ok(raw) => {
-                self.inner.record_call_outcome(&entry, kind, &Ok(()));
-                Ok(ResponseStream::new(raw))
-            }
-            Err(e) => {
-                self.inner
-                    .record_call_outcome(&entry, kind, &Err(e.clone()));
-                Err(e)
+            };
+            let mut attempt_opts = opts.clone();
+            attempt_opts.attempt = attempt;
+            let result = match kind {
+                TransportKind::Tcp => {
+                    call::start_server_stream_tcp(
+                        &self.inner,
+                        &entry,
+                        route,
+                        req.clone(),
+                        attempt_opts,
+                    )
+                    .await
+                }
+                TransportKind::Ipc => {
+                    #[cfg(feature = "ipc")]
+                    {
+                        call::start_server_stream_ipc(
+                            &self.inner,
+                            &entry,
+                            route,
+                            req.clone(),
+                            attempt_opts,
+                        )
+                        .await
+                    }
+                    #[cfg(not(feature = "ipc"))]
+                    {
+                        let _ = (&entry, route, &req, attempt_opts);
+                        Err(RpcError::unavailable().with_message("IPC not compiled in"))
+                    }
+                }
+            };
+            match result {
+                Ok(raw) => return Ok(ResponseStream::new(raw)),
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -880,36 +1080,76 @@ impl ClientHandle {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
         self.inner.check_compression_preference(&opts)?;
-        let entry = self
-            .inner
-            .pick_endpoint_keyed(service_for_route(route), route)
-            .await?;
-        let kind = self.inner.select_transport(&entry)?;
-        let result = match kind {
-            TransportKind::Tcp => {
-                call::start_client_stream_tcp(&self.inner, &entry, route, opts).await
-            }
-            TransportKind::Ipc => {
-                #[cfg(feature = "ipc")]
-                {
-                    call::start_client_stream_ipc(&self.inner, &entry, route, opts).await
+        if let Some(p) = &opts.retry {
+            validate_retry_policy(p)
+                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+        }
+        let start = tokio::time::Instant::now();
+        let deadline = effective_deadline(&self.inner, &opts, start);
+        let mut attempt: u32 = 1;
+        loop {
+            let entry = match self
+                .inner
+                .pick_endpoint_keyed_with(
+                    service_for_route(route),
+                    route,
+                    deadline,
+                    opts.cancel_token.as_ref(),
+                )
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
                 }
-                #[cfg(not(feature = "ipc"))]
-                {
-                    let _ = (route, opts);
-                    Err(RpcError::unavailable().with_message("IPC not compiled in"))
+            };
+            let kind = match self.inner.select_transport(&entry) {
+                Ok(k) => k,
+                Err(e) => {
+                    let err = e;
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
+                    {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(err);
                 }
-            }
-        };
-        match result {
-            Ok(raw) => {
-                self.inner.record_call_outcome(&entry, kind, &Ok(()));
-                Ok(ClientStreamCall::new(raw))
-            }
-            Err(e) => {
-                self.inner
-                    .record_call_outcome(&entry, kind, &Err(e.clone()));
-                Err(e)
+            };
+            let mut attempt_opts = opts.clone();
+            attempt_opts.attempt = attempt;
+            let result = match kind {
+                TransportKind::Tcp => {
+                    call::start_client_stream_tcp(&self.inner, &entry, route, attempt_opts).await
+                }
+                TransportKind::Ipc => {
+                    #[cfg(feature = "ipc")]
+                    {
+                        call::start_client_stream_ipc(&self.inner, &entry, route, attempt_opts)
+                            .await
+                    }
+                    #[cfg(not(feature = "ipc"))]
+                    {
+                        let _ = (&entry, route, attempt_opts);
+                        Err(RpcError::unavailable().with_message("IPC not compiled in"))
+                    }
+                }
+            };
+            match result {
+                Ok(raw) => return Ok(ClientStreamCall::new(raw)),
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -924,34 +1164,75 @@ impl ClientHandle {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
         self.inner.check_compression_preference(&opts)?;
-        let entry = self
-            .inner
-            .pick_endpoint_keyed(service_for_route(route), route)
-            .await?;
-        let kind = self.inner.select_transport(&entry)?;
-        let result = match kind {
-            TransportKind::Tcp => call::start_bidi_tcp(&self.inner, &entry, route, opts).await,
-            TransportKind::Ipc => {
-                #[cfg(feature = "ipc")]
-                {
-                    call::start_bidi_ipc(&self.inner, &entry, route, opts).await
+        if let Some(p) = &opts.retry {
+            validate_retry_policy(p)
+                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+        }
+        let start = tokio::time::Instant::now();
+        let deadline = effective_deadline(&self.inner, &opts, start);
+        let mut attempt: u32 = 1;
+        loop {
+            let entry = match self
+                .inner
+                .pick_endpoint_keyed_with(
+                    service_for_route(route),
+                    route,
+                    deadline,
+                    opts.cancel_token.as_ref(),
+                )
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
                 }
-                #[cfg(not(feature = "ipc"))]
-                {
-                    let _ = (route, opts);
-                    Err(RpcError::unavailable().with_message("IPC not compiled in"))
+            };
+            let kind = match self.inner.select_transport(&entry) {
+                Ok(k) => k,
+                Err(e) => {
+                    let err = e;
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
+                    {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(err);
                 }
-            }
-        };
-        match result {
-            Ok(raw) => {
-                self.inner.record_call_outcome(&entry, kind, &Ok(()));
-                Ok(BidiCall::new(raw))
-            }
-            Err(e) => {
-                self.inner
-                    .record_call_outcome(&entry, kind, &Err(e.clone()));
-                Err(e)
+            };
+            let mut attempt_opts = opts.clone();
+            attempt_opts.attempt = attempt;
+            let result = match kind {
+                TransportKind::Tcp => {
+                    call::start_bidi_tcp(&self.inner, &entry, route, attempt_opts).await
+                }
+                TransportKind::Ipc => {
+                    #[cfg(feature = "ipc")]
+                    {
+                        call::start_bidi_ipc(&self.inner, &entry, route, attempt_opts).await
+                    }
+                    #[cfg(not(feature = "ipc"))]
+                    {
+                        let _ = (&entry, route, attempt_opts);
+                        Err(RpcError::unavailable().with_message("IPC not compiled in"))
+                    }
+                }
+            };
+            match result {
+                Ok(raw) => return Ok(BidiCall::new(raw)),
+                Err(e) => {
+                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                        ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -985,6 +1266,19 @@ async fn wait_retry_delay(
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&crate::cancel::CancelToken>,
 ) -> Result<(), RpcError> {
+    if delay.is_zero() {
+        if cancel.is_some_and(|t| t.is_cancelled()) {
+            return Err(RpcError::cancelled());
+        }
+        if let Some(limit) = deadline {
+            if tokio::time::Instant::now() >= limit {
+                return Err(RpcError::deadline_exceeded());
+            }
+        }
+        // Never spin in a single poll when a zero delay is configured.
+        tokio::task::yield_now().await;
+        return Ok(());
+    }
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     tokio::select! {

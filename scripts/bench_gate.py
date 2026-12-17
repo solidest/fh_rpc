@@ -34,14 +34,35 @@ def platform_tag() -> str:
     return f"{system}-{machine}"
 
 
-def default_baseline_path() -> Path:
+def controlled_platform_baseline() -> Path:
+    return ROOT / "benchmarks" / "baselines" / f"{platform_tag()}.json"
+
+
+def default_write_baseline_path() -> Path:
+    """Path used when --save-baseline is passed without an explicit baseline.
+
+    Never silently overwrites the checked-in platform baselines; updating one
+    requires passing --baseline benchmarks/baselines/<platform>.json explicitly.
+    """
     env = os.environ.get("FH_BENCH_BASELINE")
     if env:
         return Path(env)
-    platform_file = ROOT / "benchmarks" / "baselines" / f"{platform_tag()}.json"
+    return ROOT / "target" / "bench_baseline.json"
+
+
+def resolve_read_baseline_path(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit)
+    env = os.environ.get("FH_BENCH_BASELINE")
+    if env:
+        return Path(env)
+    local = ROOT / "target" / "bench_baseline.json"
+    if local.exists():
+        return local
+    platform_file = controlled_platform_baseline()
     if platform_file.exists():
         return platform_file
-    return ROOT / "target" / "bench_baseline.json"
+    return local
 IDLE_LIMIT = 256 * 1024
 ALLOC_LIMITS = {"tcp": 15.0, "ipc": 20.0}
 ACTIVE_SLOT_LIMIT = 4 * 1024 * 1024
@@ -502,7 +523,12 @@ def main() -> int:
     probe = run_alloc_probe()
     failures.extend(check_alloc_budgets(probe))
 
-    baseline_path = Path(args.baseline) if args.baseline else default_baseline_path()
+    if args.save_baseline:
+        baseline_path = (
+            Path(args.baseline) if args.baseline else default_write_baseline_path()
+        )
+    else:
+        baseline_path = resolve_read_baseline_path(args.baseline)
     if not args.skip_bench:
         runs = max(1, args.runs)
         run_results = [run_benchmarks() for _ in range(runs)]

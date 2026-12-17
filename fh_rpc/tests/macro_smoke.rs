@@ -416,3 +416,28 @@ async fn macro_custom_lifetime_server_message_owned_compiles_and_roundtrips() {
     server.shutdown().await;
 }
 }
+
+#[fh_rpc::service]
+pub trait DelegatedLifetime {
+    async fn fetch<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError>;
+}
+
+#[allow(dead_code)]
+struct InnerLifetime;
+impl DelegatedLifetime for InnerLifetime {
+    async fn fetch<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
+        Ok(req)
+    }
+}
+
+/// Wrapper/delegating implementation must compile: the normalized trait
+/// method must not bind `&self` to the request lifetime.
+#[allow(dead_code)]
+struct WrappedLifetime {
+    inner: InnerLifetime,
+}
+impl DelegatedLifetime for WrappedLifetime {
+    async fn fetch<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
+        self.inner.fetch(req).await
+    }
+}

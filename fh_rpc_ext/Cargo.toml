@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 fh_rpc = { path = "../fh_rpc", default-features = false, features = ["macros"] }
 tokio = { version = "1", features = ["sync", "time"] }
+getrandom = "0.4"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread", "time", "net", "sync"] }

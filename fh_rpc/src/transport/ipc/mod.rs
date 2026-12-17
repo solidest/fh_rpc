@@ -13,7 +13,7 @@ pub(crate) use server::{IpcServerBackend, IpcServerRuntime};
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -416,6 +416,19 @@ pub(crate) fn parse_raw_sample(
     })
 }
 
+pub(crate) fn validate_ipc_frame_header(header: &FrameHeader) -> Result<(), ProtoError> {
+    if header.ty == crate::proto::FrameType::Preamble.as_u8() {
+        if header.flags & !0x03 != 0 {
+            return Err(ProtoError::InvalidFlags(header.flags));
+        }
+    } else if header.flags != 0 {
+        // IPC has no compression negotiation; a compressed MESSAGE/STATUS
+        // stream frame is a protocol violation rather than silently dropped.
+        return Err(ProtoError::InvalidFlags(header.flags));
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_stream_frame_from_raw(
     raw: RawEnvelope,
     limits: &FrameLimits,
@@ -431,6 +444,7 @@ pub(crate) fn decode_stream_frame_from_raw(
     }
     let header = FrameHeader::decode(payload)?;
     header.validate(limits)?;
+    validate_ipc_frame_header(&header)?;
     let len = header.len as usize;
     if len > sample_payload_limit {
         return Err(ProtoError::TooLarge {
@@ -574,6 +588,9 @@ pub(crate) async fn send_stream_frame_bytes(
     channel_id: u64,
     frame_bytes: &[u8],
 ) -> Result<(), IpcSendError> {
+    if u32::try_from(frame_bytes.len()).is_err() {
+        return Err(IpcSendError::LoanFailed);
+    }
     let header = envelope_header(channel_id, FrameKind::StreamFrame, frame_bytes.len());
     send_sample_parts(publisher, &[&header, frame_bytes]).await
 }
@@ -591,6 +608,9 @@ pub(crate) async fn send_stream_frame_parts(
     let frame_payload_len = 6usize
         .checked_add(payload.len())
         .ok_or(IpcSendError::LoanFailed)?;
+    if u32::try_from(frame_payload_len).is_err() {
+        return Err(IpcSendError::LoanFailed);
+    }
     let header = envelope_header(channel_id, FrameKind::StreamFrame, frame_payload_len);
     let stream_header = crate::proto::FrameHeader {
         ty,
@@ -930,8 +950,10 @@ fn ipc_control_notify() -> &'static Notify {
 /// Shared control state for one IPC call direction.
 pub(crate) struct IpcControlState {
     pub remote_fin: AtomicBool,
-    /// `u32::MAX` means no error/cancel received.
-    pub error_code: AtomicU32,
+    /// Packed error state: `u64::MAX` means no error/cancel received; any
+    /// other value stores `error_code as u64 + 1`, so the full `u32` code space
+    /// (including `0xFFFF_FFFF`) is representable.
+    error_state: AtomicU64,
     pub peer_gone: AtomicBool,
 }
 
@@ -939,7 +961,7 @@ impl IpcControlState {
     pub(crate) fn new() -> Self {
         IpcControlState {
             remote_fin: AtomicBool::new(false),
-            error_code: AtomicU32::new(u32::MAX),
+            error_state: AtomicU64::new(u64::MAX),
             peer_gone: AtomicBool::new(false),
         }
     }
@@ -965,9 +987,12 @@ impl IpcControlState {
     }
 
     pub(crate) fn set_error(&self, code: u32) {
-        let _ =
-            self.error_code
-                .compare_exchange(u32::MAX, code, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.error_state.compare_exchange(
+            u64::MAX,
+            u64::from(code) + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.notify_waiters();
     }
 
@@ -981,11 +1006,11 @@ impl IpcControlState {
     }
 
     pub(crate) fn error(&self) -> Option<u32> {
-        let v = self.error_code.load(Ordering::Acquire);
-        if v == u32::MAX {
+        let v = self.error_state.load(Ordering::Acquire);
+        if v == u64::MAX {
             None
         } else {
-            Some(v)
+            Some((v - 1) as u32)
         }
     }
 }
@@ -1148,5 +1173,52 @@ mod tests {
                 initial
             );
         }
+    }
+    #[test]
+    fn ipc_frame_header_rejects_compressed_payload_flags() {
+        let message = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: crate::proto::FRAME_FLAG_COMPRESSED,
+            len: 10,
+        };
+        assert!(matches!(
+            validate_ipc_frame_header(&message),
+            Err(crate::proto::ProtoError::InvalidFlags(_))
+        ));
+        let status = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Status.as_u8(),
+            flags: crate::proto::FRAME_FLAG_COMPRESSED,
+            len: 10,
+        };
+        assert!(matches!(
+            validate_ipc_frame_header(&status),
+            Err(crate::proto::ProtoError::InvalidFlags(_))
+        ));
+        let preamble = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Preamble.as_u8(),
+            flags: 0x03,
+            len: 10,
+        };
+        assert!(validate_ipc_frame_header(&preamble).is_ok());
+        let plain_message = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len: 10,
+        };
+        assert!(validate_ipc_frame_header(&plain_message).is_ok());
+    }
+
+    #[test]
+    fn ipc_control_state_accepts_full_u32_code_space() {
+        let state = IpcControlState::new();
+        assert_eq!(state.error(), None);
+        state.set_error(u32::MAX);
+        assert_eq!(state.error(), Some(u32::MAX));
+        let err = RpcError::from_reset_code(u32::MAX);
+        assert_eq!(err.code(), crate::error::StatusCode::Unknown);
+        assert_eq!(err.raw_code(), u32::MAX);
+        // First error wins, including the full-width code.
+        state.set_error(1);
+        assert_eq!(state.error(), Some(u32::MAX));
     }
 }

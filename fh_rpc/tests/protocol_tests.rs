@@ -40,7 +40,7 @@ async fn bind_server(cfg: ServerConfig) -> (Server, std::net::SocketAddr) {
 }
 
 fn valid_client_preface() -> [u8; PREFACE_LEN] {
-    ConnectionPreface::new(1, 256 * 1024, 4 * 1024 * 1024, 256).encode()
+    ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode()
 }
 
 async fn raw_handshake(addr: std::net::SocketAddr) -> TcpStream {
@@ -637,7 +637,7 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
             },
         )
         .await;
-        let frame = encode_preamble(1, 9, 1, "TestSvc/add");
+        let frame = encode_preamble(PROTOCOL_VERSION, 9, 1, "TestSvc/add");
         send_mux(
             &mut s,
             &MuxFrame::StreamData {
@@ -661,7 +661,7 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
             },
         )
         .await;
-        let frame = encode_preamble(1, 1, 1, "TestSvc/add"); // ServerStream
+        let frame = encode_preamble(PROTOCOL_VERSION, 1, 1, "TestSvc/add"); // ServerStream
         send_mux(
             &mut s,
             &MuxFrame::StreamData {
@@ -674,6 +674,43 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
         assert_eq!(status.code, StatusCode::InvalidArgument);
         // Mode mismatch is sent on the server-opened response stream (id 3).
         expect_stream_fin(&mut s, 3).await;
+    }
+    // Known mode on the wrong stream layout -> STREAM_RESET(PROTOCOL_ERROR).
+    {
+        let mut s = raw_handshake(addr).await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Uni,
+            },
+        )
+        .await;
+        // Unary must use a Bidi stream, not Uni.
+        let frame = encode_preamble(PROTOCOL_VERSION, 0, 1, "TestSvc/add");
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(frame),
+            },
+        )
+        .await;
+        let reset = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match read_mux_frame(&mut s).await {
+                    Some(MuxFrame::StreamReset {
+                        stream_id: 2,
+                        error_code,
+                    }) => return Some(error_code),
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .expect("reset wait timed out");
+        assert_eq!(reset, Some(fh_rpc::proto::reset_code::PROTOCOL_ERROR));
     }
     server.shutdown().await;
 }
@@ -832,5 +869,196 @@ async fn malformed_compressed_stream_is_rejected_without_panic() {
     // Compressed flag without negotiation -> clear Internal error, no panic.
     let unnegotiated = run(0, true).await;
     assert_eq!(unnegotiated, Some(StatusCode::Internal));
+}
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unopened_stream_id_below_initiator_base_is_protocol_error() {
+    let (server, addr) = bind_server(test_server_config()).await;
+    let mut s = raw_handshake(addr).await;
+    // Server local stream IDs start at 3; ID 1 is illegal, not a retired ID.
+    send_mux(
+        &mut s,
+        &MuxFrame::StreamData {
+            stream_id: 1,
+            data: bytes::Bytes::from_static(b"illegal"),
+        },
+    )
+    .await;
+    expect_closed(&mut s).await;
+    server.shutdown().await;
+}
+}
+
+#[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_message_and_status_set_flag_and_shrink_wire() {
+    use fh_rpc::mux::{PREFACE_FLAG_COMPRESS_GZIP, PREFACE_FLAG_COMPRESS_ZSTD};
+    use fh_rpc::proto::FRAME_FLAG_COMPRESSED;
+    use fh_rpc::{CompressionAlgorithm, CompressionConfig, RpcError};
+
+    fn dispatch_big(
+        _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        call: fh_rpc::server::ServerCall,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let big = "abcdefgh".repeat(3000);
+            let res: Result<(), RpcError> = async {
+                call.send_message(&big).await?;
+                call.finish_ok().await
+            }
+            .await;
+            if let Err(e) = res {
+                let _ = call.finish_error(&e).await;
+            }
+        })
+    }
+    fn dispatch_err(
+        _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        call: fh_rpc::server::ServerCall,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let err = RpcError::local_message(StatusCode::FailedPrecondition, "e".repeat(500));
+            let _ = call.finish_error(&err).await;
+        })
+    }
+
+    async fn run_case(
+        alg: CompressionAlgorithm,
+        flag: u16,
+        route: &str,
+        target_ty: u8,
+        uncompressed_len: usize,
+    ) {
+        let mut cfg = test_server_config();
+        cfg.mux.compression = CompressionConfig {
+            enabled: true,
+            algorithm: alg,
+            threshold: 1,
+        };
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), cfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        server
+            .register_descriptor(
+                fh_rpc::ServiceDescriptor::new("Comp", std::sync::Arc::new(()))
+                    .method("big", fh_rpc::CallMode::Unary, dispatch_big)
+                    .method("err", fh_rpc::CallMode::Unary, dispatch_err),
+            )
+            .unwrap();
+        // Manual handshake so we can assert the server preface capability bit.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut pref = ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode();
+        pref[6..8].copy_from_slice(&flag.to_le_bytes());
+        s.write_all(&pref).await.unwrap();
+        let mut buf = [0u8; PREFACE_LEN];
+        s.read_exact(&mut buf).await.unwrap();
+        let sp = ConnectionPreface::decode(&buf).unwrap();
+        assert!(!sp.is_reject());
+        assert_ne!(sp.flags & flag, 0, "server must advertise compression capability");
+
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+        )
+        .await;
+        let preamble = encode_preamble(PROTOCOL_VERSION, CallMode::Unary as u8, 1, route);
+        let mut req_stream = preamble;
+        // Empty MESSAGE frame; the dispatch does not read the request.
+        req_stream.extend_from_slice(
+            &FrameHeader {
+                ty: FrameType::Message.as_u8(),
+                flags: 0,
+                len: 0,
+            }
+            .encode(),
+        );
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(req_stream),
+            },
+        )
+        .await;
+        send_mux(&mut s, &MuxFrame::StreamFin { stream_id: 2 }).await;
+
+        let found = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut stream_bytes: Vec<u8> = Vec::new();
+            loop {
+                let frame = read_mux_frame(&mut s).await?;
+                if let MuxFrame::StreamData { stream_id: 2, data } = frame {
+                    stream_bytes.extend_from_slice(&data);
+                }
+                while stream_bytes.len() >= 6 {
+                    let header = FrameHeader::decode(&stream_bytes).ok()?;
+                    let total = 6 + header.len as usize;
+                    if stream_bytes.len() < total {
+                        break;
+                    }
+                    let payload = stream_bytes[6..total].to_vec();
+                    stream_bytes.drain(..total);
+                    if header.ty == target_ty {
+                        return Some((header.flags, header.len as usize, payload.len()));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("compressed response wait timed out");
+        let (flags, len, payload_len) = found.expect("target stream frame not received");
+        assert_ne!(flags & FRAME_FLAG_COMPRESSED, 0, "target frame must be compressed");
+        assert_eq!(len, payload_len);
+        assert!(
+            len < uncompressed_len,
+            "compressed payload {len} should be smaller than {uncompressed_len}"
+        );
+        server.shutdown().await;
+    }
+
+    #[cfg(feature = "compression-gzip")]
+    {
+        run_case(
+            CompressionAlgorithm::Gzip,
+            PREFACE_FLAG_COMPRESS_GZIP,
+            "Comp/big",
+            FrameType::Message.as_u8(),
+            24_000,
+        )
+        .await;
+        run_case(
+            CompressionAlgorithm::Gzip,
+            PREFACE_FLAG_COMPRESS_GZIP,
+            "Comp/err",
+            FrameType::Status.as_u8(),
+            510,
+        )
+        .await;
+    }
+    #[cfg(feature = "compression-zstd")]
+    {
+        run_case(
+            CompressionAlgorithm::Zstd,
+            PREFACE_FLAG_COMPRESS_ZSTD,
+            "Comp/big",
+            FrameType::Message.as_u8(),
+            24_000,
+        )
+        .await;
+        run_case(
+            CompressionAlgorithm::Zstd,
+            PREFACE_FLAG_COMPRESS_ZSTD,
+            "Comp/err",
+            FrameType::Status.as_u8(),
+            510,
+        )
+        .await;
+    }
 }
 }

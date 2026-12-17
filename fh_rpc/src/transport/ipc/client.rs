@@ -349,6 +349,7 @@ struct ClientSlotCore {
     max_message_size: usize,
     max_status_detail_size: usize,
     sample_payload_limit: usize,
+    max_borrowed_samples: usize,
     queue_capacity: usize,
     current: Mutex<Option<Weak<IpcClientResources>>>,
     borrow_count: Arc<AtomicUsize>,
@@ -419,6 +420,10 @@ impl IpcClientResources {
 
     pub(crate) fn sample_payload_limit(&self) -> usize {
         self.slot.core.sample_payload_limit
+    }
+
+    pub(crate) fn max_borrowed_samples(&self) -> usize {
+        self.slot.core.max_borrowed_samples
     }
 
     pub(crate) fn ctl_state(&self) -> &IpcControlState {
@@ -675,6 +680,7 @@ async fn create_slot(
         max_message_size: cfg.max_message_size,
         max_status_detail_size: cfg.max_status_detail_size,
         sample_payload_limit,
+        max_borrowed_samples: cfg.ipc.max_borrowed_samples,
         queue_capacity,
         current: Mutex::new(None),
         borrow_count: Arc::new(AtomicUsize::new(0)),
@@ -757,6 +763,21 @@ pub(crate) async fn setup_channel(
 fn ipc_unavailable(msg: String) -> RpcError {
     RpcError::new(StatusCode::Unavailable, Origin::Transport)
         .with_message(format!("IPC transport unavailable: {msg}"))
+}
+
+/// With `max_borrowed_samples == 1` a held MESSAGE sample would block the
+/// receive of the following STATUS frame on the same subscriber. Copy the
+/// message payload into owned bytes before reading the next frame.
+pub(crate) fn release_borrow_for_next_frame(
+    msg: crate::message::Message,
+    limit: usize,
+) -> crate::message::Message {
+    if limit <= 1 {
+        let bytes = msg.into_payload().into_bytes();
+        crate::message::Message::new(crate::message::OwnedPayload::Bytes(bytes))
+    } else {
+        msg
+    }
 }
 
 async fn client_control_loop(core: Arc<ClientSlotCore>) {
@@ -956,6 +977,7 @@ impl IpcRequestWriter {
         self.state.check_interrupt()?;
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
+        let traced_len = payload.len();
         let send = send_stream_frame_parts(
             pub_,
             self.resources.channel_id,
@@ -980,7 +1002,7 @@ impl IpcRequestWriter {
             }
         }
         self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
-        trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
+        trace::emit_request_encoded(&self.state.span, self.state.event_level, traced_len);
         Ok(())
     }
 
@@ -1028,7 +1050,7 @@ impl IpcRequestWriter {
         }
         self.send_frame_bytes(frame_bytes).await?;
         self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
-        trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
+        trace::emit_request_encoded(&self.state.span, self.state.event_level, payload_len);
         Ok(())
     }
 
@@ -1130,6 +1152,11 @@ impl IpcResponseReader {
                             self.terminal = true;
                             self.state.finish_err(&err);
                             return Err(err);
+                        }
+                        Err(super::EnvelopeError::ChannelMismatch { .. }) => {
+                            // Late response samples from an older call on a
+                            // reused slot are stale; discard and keep waiting.
+                            continue;
                         }
                         Err(e) => {
                             tracing::error!(target: "fh_rpc", error=%e, "invalid IPC response envelope");
@@ -1428,6 +1455,8 @@ impl IpcClientStream {
                 return Err(err);
             }
         };
+        let limit = self.reader.resources.max_borrowed_samples();
+        let msg = release_borrow_for_next_frame(msg, limit);
         match self.reader.next_message().await {
             Ok(None) => Ok(msg),
             Ok(Some(_)) => {
@@ -1569,6 +1598,7 @@ pub(crate) async fn client_unary(
                 return Err(err);
             }
         };
+        let msg = release_borrow_for_next_frame(msg, resources.max_borrowed_samples());
         match reader.next_message().await {
             Ok(None) => Ok(msg),
             Ok(Some(_)) => {
@@ -1603,6 +1633,7 @@ pub(crate) async fn client_server_stream(
     let call_id = inner.next_call_id();
     let (state, trace_ctx, opt) =
         make_state_and_options(inner, route, CallMode::ServerStream, call_id, &opts, false);
+    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Ipc);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
             .with_message("request message exceeds max_message_size");
@@ -1661,6 +1692,7 @@ async fn start_ipc_streaming(
 ) -> Result<(IpcRequestWriter, IpcResponseReader, Arc<CallState>), RpcError> {
     let call_id = inner.next_call_id();
     let (state, trace_ctx, opt) = make_state_and_options(inner, route, mode, call_id, &opts, false);
+    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Ipc);
     let runtime = ipc_runtime(inner)?;
     let limits = FrameLimits::new(
         inner.config.max_message_size,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fh_rpc::mux::{ConnectionPreface, PREFACE_LEN};
+use fh_rpc::proto::PROTOCOL_VERSION;
 use fh_rpc::{
     CallOptions, CancelToken, Client, ClientConfig, RequestStream, ResponseSink, RpcError, Server,
     ServerConfig, StatusCode, TransportMode,
@@ -46,6 +47,9 @@ struct FlowState {
     done_notify: Notify,
     shipped: AtomicU32,
     drops: AtomicU32,
+    gate_live: AtomicBool,
+    gate_release: Notify,
+    gate_dropped: Notify,
 }
 
 struct FlowGuard(Arc<FlowState>);
@@ -61,6 +65,7 @@ pub trait StageE {
     async fn work(&self, n: i64) -> Result<i64, RpcError>;
     async fn flow_stream(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError>;
     async fn upload_forever(&self, req: RequestStream<String>) -> Result<String, RpcError>;
+    async fn gate(&self, n: i64) -> Result<i64, RpcError>;
 }
 
 struct StageESvc {
@@ -68,6 +73,17 @@ struct StageESvc {
     upload_started: Arc<Notify>,
     upload_dropped: Arc<Notify>,
     upload_live: Arc<AtomicBool>,
+    work_started: Arc<Notify>,
+    work_dropped: Arc<Notify>,
+}
+
+struct WorkGuard {
+    dropped: Arc<Notify>,
+}
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        self.dropped.notify_waiters();
+    }
 }
 
 impl StageE for StageESvc {
@@ -76,7 +92,15 @@ impl StageE for StageESvc {
     }
 
     async fn work(&self, n: i64) -> Result<i64, RpcError> {
-        tokio::task::yield_now().await;
+        let _guard = WorkGuard {
+            dropped: Arc::clone(&self.work_dropped),
+        };
+        self.work_started.notify_waiters();
+        // Bounded yield loop: cancellation must drop this future and fire the
+        // guard promptly; no wall-clock sleeps needed.
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
         Ok(n * 2)
     }
 
@@ -107,6 +131,20 @@ impl StageE for StageESvc {
         self.upload_live.store(false, Ordering::SeqCst);
         self.upload_dropped.notify_waiters();
         Ok(format!("total={total}"))
+    }
+
+    async fn gate(&self, n: i64) -> Result<i64, RpcError> {
+        struct GateGuard(Arc<FlowState>);
+        impl Drop for GateGuard {
+            fn drop(&mut self) {
+                self.0.gate_live.store(false, Ordering::SeqCst);
+                self.0.gate_dropped.notify_waiters();
+            }
+        }
+        let _guard = GateGuard(Arc::clone(&self.flow));
+        self.flow.gate_live.store(true, Ordering::SeqCst);
+        self.flow.gate_release.notified().await;
+        Ok(n * 2)
     }
 }
 
@@ -145,6 +183,8 @@ async fn start_tcp(
             upload_started: Arc::clone(&upload_started),
             upload_dropped: Arc::clone(&upload_dropped),
             upload_live: Arc::clone(&upload_live),
+            work_started: Arc::new(Notify::new()),
+            work_dropped: Arc::new(Notify::new()),
         },
     )
     .unwrap();
@@ -180,6 +220,8 @@ async fn tcp_soak_repeated_connections_release_resources() {
                 upload_started: Arc::new(Notify::new()),
                 upload_dropped: Arc::new(Notify::new()),
                 upload_live: Arc::new(AtomicBool::new(false)),
+                work_started: Arc::new(Notify::new()),
+                work_dropped: Arc::new(Notify::new()),
             },
         )
         .unwrap();
@@ -298,13 +340,16 @@ async fn half_open_connection_times_out_and_releases_connection_slot() {
                 upload_started: Arc::new(Notify::new()),
                 upload_dropped: Arc::new(Notify::new()),
                 upload_live: Arc::new(AtomicBool::new(false)),
+                work_started: Arc::new(Notify::new()),
+                work_dropped: Arc::new(Notify::new()),
             },
         )
         .unwrap();
 
         // Valid handshake, then never answer PING: keepalive must close it.
         let mut raw = TcpStream::connect(addr).await.unwrap();
-        let preface = ConnectionPreface::new(1, 256 * 1024, 4 * 1024 * 1024, 256).encode();
+        let preface =
+            ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode();
         raw.write_all(&preface).await.unwrap();
         let mut peer_preface = [0u8; PREFACE_LEN];
         raw.read_exact(&mut peer_preface).await.unwrap();
@@ -359,37 +404,73 @@ async fn half_open_connection_times_out_and_releases_connection_slot() {
 #[tokio::test]
 async fn seeded_concurrent_cancel_interleaving_keeps_tcp_clean() {
     tokio::time::timeout(Duration::from_secs(20), async {
-        let (server, client, _addr, _, _, _, _) = start_tcp(|_, _| {}).await;
+        // Deterministic seeded interleaving plus a strict cancellation
+        // assertion: the server handler must have started before cancel, the
+        // client must observe Cancelled, and the server handler future must be
+        // dropped promptly.
+        let mut seed = 0x5eed_1234_u64;
+        let mut next_order = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let (server, client, _addr, flow, _, _, _) = start_tcp(|_, _| {}).await;
         let stub = StageEClient::new(client.handle());
-        let mut tasks = Vec::new();
-        for i in 0..32i64 {
+
+        // Normal work calls interleaved according to the seeded order.
+        let order: Vec<i64> = (0..8).map(|_| (next_order() % 8) as i64).collect();
+        let mut handles = Vec::new();
+        for i in order {
             let stub = stub.clone();
-            let opts = CallOptions::deadline(Duration::from_secs(3));
-            if i % 3 == 0 {
-                let (handle, token) = CancelToken::new();
-                let t =
-                    tokio::spawn(
-                        async move { stub.work_with(opts.with_cancel_token(token), i).await },
-                    );
-                handle.cancel();
-                tasks.push((i, t, true));
-            } else {
-                let t = tokio::spawn(async move { stub.work_with(opts, i).await });
-                tasks.push((i, t, false));
-            }
+            handles.push(tokio::spawn(async move {
+                stub.work_with(CallOptions::deadline(Duration::from_secs(3)), i)
+                    .await
+            }));
         }
-        for (i, t, cancelled) in tasks {
-            let res = t.await.unwrap();
-            if cancelled {
-                if let Ok(v) = res {
-                    assert_eq!(v, i * 2);
-                } else {
-                    assert_eq!(res.unwrap_err().code(), StatusCode::Cancelled);
-                }
-            } else {
-                assert_eq!(res.unwrap(), i * 2);
-            }
+        for t in handles {
+            assert!(t.await.unwrap().is_ok());
         }
+
+        // Cancellation must propagate to the in-flight server handler.
+        let (cancel_handle, token) = CancelToken::new();
+        let stub_gate = stub.clone();
+        let gate_task = tokio::spawn(async move {
+            stub_gate
+                .gate_with(
+                    CallOptions::deadline(Duration::from_secs(5)).with_cancel_token(token),
+                    21,
+                )
+                .await
+        });
+        wait_until(
+            || flow.gate_live.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "server gate handler start",
+        )
+        .await;
+        cancel_handle.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), gate_task)
+            .await
+            .expect("cancelled call hung")
+            .unwrap();
+        let err = res.expect_err("cancelled gate call must fail");
+        assert_eq!(err.code(), StatusCode::Cancelled);
+        wait_until(
+            || !flow.gate_live.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "server gate handler drop",
+        )
+        .await;
+
+        // Zero-deadline call is rejected locally/server-side with
+        // DeadlineExceeded and does not leak an active call.
+        let err = stub
+            .work_with(CallOptions::deadline(Duration::ZERO), 3)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::DeadlineExceeded);
+
         assert_eq!(
             stub.add_with(CallOptions::deadline(Duration::from_secs(2)), 1)
                 .await
@@ -424,10 +505,12 @@ async fn ipc_slot_pool_under_cancel_timeout_interleaving() {
         register_stage_e(
             &mut server,
             StageESvc {
-                flow,
+                flow: Arc::clone(&flow),
                 upload_started: Arc::new(Notify::new()),
                 upload_dropped: Arc::new(Notify::new()),
                 upload_live: Arc::new(AtomicBool::new(false)),
+                work_started: Arc::new(Notify::new()),
+                work_dropped: Arc::new(Notify::new()),
             },
         )
         .unwrap();
@@ -439,50 +522,70 @@ async fn ipc_slot_pool_under_cancel_timeout_interleaving() {
         ccfg.resolver = resolver;
         let client = Client::new(ccfg).await.unwrap();
         let stub = StageEClient::new(client.handle());
-        let mut tasks = Vec::new();
-        for i in 0..24i64 {
+
+        // Deterministic in-flight cancellation on the shared IPC slot pool.
+        let (cancel_handle, token) = CancelToken::new();
+        let gate_stub = stub.clone();
+        let gate_task = tokio::spawn(async move {
+            gate_stub
+                .gate_with(
+                    CallOptions::deadline(Duration::from_secs(5)).with_cancel_token(token),
+                    7,
+                )
+                .await
+        });
+        // Interleave normal, zero-deadline and gate calls.
+        let mut handles = Vec::new();
+        for i in 0..16i64 {
             let stub = stub.clone();
-            match i % 4 {
-                0 => {
-                    let (handle, token) = CancelToken::new();
-                    let t = tokio::spawn(async move {
-                        stub.work_with(
-                            CallOptions::deadline(Duration::from_secs(3)).with_cancel_token(token),
-                            i,
-                        )
-                        .await
-                    });
-                    handle.cancel();
-                    tasks.push((i, t, 0u8));
-                }
-                1 => {
-                    let t = tokio::spawn(async move {
-                        stub.work_with(CallOptions::deadline(Duration::from_millis(0)), i)
-                            .await
-                    });
-                    tasks.push((i, t, 1));
-                }
-                _ => {
-                    let t = tokio::spawn(async move {
+            match i % 3 {
+                0 => handles.push((
+                    i,
+                    tokio::spawn(async move {
                         stub.work_with(CallOptions::deadline(Duration::from_secs(3)), i)
                             .await
-                    });
-                    tasks.push((i, t, 2));
-                }
+                    }),
+                    0u8,
+                )),
+                _ => handles.push((
+                    i,
+                    tokio::spawn(async move {
+                        stub.work_with(CallOptions::deadline(Duration::ZERO), i)
+                            .await
+                    }),
+                    1u8,
+                )),
             }
         }
-        for (i, t, kind) in tasks {
+        wait_until(
+            || flow.gate_live.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "IPC server gate handler start",
+        )
+        .await;
+        cancel_handle.cancel();
+        let gate_res = tokio::time::timeout(Duration::from_secs(2), gate_task)
+            .await
+            .expect("IPC cancelled gate call hung")
+            .unwrap();
+        assert_eq!(
+            gate_res
+                .expect_err("cancelled IPC gate call must fail")
+                .code(),
+            StatusCode::Cancelled
+        );
+        wait_until(
+            || !flow.gate_live.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "IPC server gate handler drop",
+        )
+        .await;
+        for (i, t, kind) in handles {
             let res = t.await.unwrap();
-            match kind {
-                2 => assert_eq!(res.unwrap(), i * 2),
-                1 => assert_eq!(res.unwrap_err().code(), StatusCode::DeadlineExceeded),
-                _ => {
-                    if let Ok(v) = res {
-                        assert_eq!(v, i * 2);
-                    } else {
-                        assert_eq!(res.unwrap_err().code(), StatusCode::Cancelled);
-                    }
-                }
+            if kind == 0 {
+                assert_eq!(res.unwrap(), i * 2);
+            } else {
+                assert_eq!(res.unwrap_err().code(), StatusCode::DeadlineExceeded);
             }
         }
         assert_eq!(
@@ -523,6 +626,8 @@ async fn ipc_max_inbox_publishers_boundary_is_bounded() {
                 upload_started: Arc::new(Notify::new()),
                 upload_dropped: Arc::new(Notify::new()),
                 upload_live: Arc::new(AtomicBool::new(false)),
+                work_started: Arc::new(Notify::new()),
+                work_dropped: Arc::new(Notify::new()),
             },
         )
         .unwrap();

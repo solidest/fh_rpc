@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 bytes = "1"
-fh_rpc = { path = "../fh_rpc", default-features = false, features = ["ipc"] }
+fh_rpc = { path = "../fh_rpc", default-features = false, features = ["ipc", "fuzz-support"] }
 
 [[bin]]
 name = "frame_decode"
@@ -42,3 +42,10 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "compression_decode"
+path = "fuzz_targets/compression_decode.rs"
+test = false
+doc = false
+bench = false

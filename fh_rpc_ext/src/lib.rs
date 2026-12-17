@@ -142,6 +142,31 @@ struct BreakerInner {
     opened_at: Instant,
     half_open_in_flight: u32,
     half_open_successes: u32,
+    /// State-transition epoch. Permits from an older epoch are stale and
+    /// their late outcomes must not affect the current breaker state.
+    epoch: u64,
+}
+
+impl BreakerInner {
+    fn reset_counts(&mut self) {
+        self.window.clear();
+        self.consecutive_failures = 0;
+        self.half_open_in_flight = 0;
+        self.half_open_successes = 0;
+    }
+
+    fn trip_open(&mut self, now: Instant, _open_duration: Duration) {
+        self.state = BreakerState::Open;
+        self.opened_at = now;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.reset_counts();
+    }
+
+    fn close(&mut self) {
+        self.state = BreakerState::Closed;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.reset_counts();
+    }
 }
 
 /// Thread-safe circuit breaker with a closed → open → half-open → closed cycle.
@@ -164,6 +189,7 @@ impl fmt::Debug for CircuitBreaker {
 pub struct BreakerPermit<'a> {
     breaker: &'a CircuitBreaker,
     half_open: bool,
+    epoch: u64,
     finished: bool,
 }
 
@@ -171,26 +197,29 @@ impl<'a> BreakerPermit<'a> {
     /// Record a successful call outcome.
     pub fn success(mut self) {
         self.finished = true;
-        self.breaker.record_at(Instant::now(), self.half_open, true);
+        self.breaker
+            .record_permit_at(self.epoch, self.half_open, true, Instant::now());
     }
 
     /// Record a failed call outcome.
     pub fn failure(mut self) {
         self.finished = true;
         self.breaker
-            .record_at(Instant::now(), self.half_open, false);
+            .record_permit_at(self.epoch, self.half_open, false, Instant::now());
     }
 
     /// Record a successful call outcome at an explicit timestamp.
     pub fn success_at(mut self, now: Instant) {
         self.finished = true;
-        self.breaker.record_at(now, self.half_open, true);
+        self.breaker
+            .record_permit_at(self.epoch, self.half_open, true, now);
     }
 
     /// Record a failed call outcome at an explicit timestamp.
     pub fn failure_at(mut self, now: Instant) {
         self.finished = true;
-        self.breaker.record_at(now, self.half_open, false);
+        self.breaker
+            .record_permit_at(self.epoch, self.half_open, false, now);
     }
 }
 
@@ -198,7 +227,7 @@ impl Drop for BreakerPermit<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.breaker
-                .record_at(Instant::now(), self.half_open, false);
+                .record_permit_at(self.epoch, self.half_open, false, Instant::now());
         }
     }
 }
@@ -215,6 +244,7 @@ impl CircuitBreaker {
                 opened_at: Instant::now(),
                 half_open_in_flight: 0,
                 half_open_successes: 0,
+                epoch: 0,
             }),
         })
     }
@@ -239,18 +269,20 @@ impl CircuitBreaker {
             BreakerState::Closed => Ok(BreakerPermit {
                 breaker: self,
                 half_open: false,
+                epoch: inner.epoch,
                 finished: false,
             }),
             BreakerState::Open => {
                 let elapsed = now.saturating_duration_since(inner.opened_at);
                 if elapsed >= self.config.open_duration {
                     inner.state = BreakerState::HalfOpen;
-                    inner.half_open_in_flight = 0;
-                    inner.half_open_successes = 0;
+                    inner.epoch = inner.epoch.wrapping_add(1);
                     inner.half_open_in_flight = 1;
+                    inner.half_open_successes = 0;
                     Ok(BreakerPermit {
                         breaker: self,
                         half_open: true,
+                        epoch: inner.epoch,
                         finished: false,
                     })
                 } else {
@@ -267,6 +299,7 @@ impl CircuitBreaker {
                     Ok(BreakerPermit {
                         breaker: self,
                         half_open: true,
+                        epoch: inner.epoch,
                         finished: false,
                     })
                 }
@@ -274,32 +307,36 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record an outcome directly (convenience for tests/tools). Prefer the
-    /// RAII permit returned by [`Self::try_acquire`] in production paths.
-    pub fn record_at(&self, now: Instant, half_open: bool, ok: bool) {
+    fn record_permit_at(&self, epoch: u64, half_open: bool, ok: bool, now: Instant) {
         let mut inner = self.lock();
-        if half_open || inner.state == BreakerState::HalfOpen {
-            inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
-            if ok {
-                inner.half_open_successes += 1;
-                if inner.half_open_successes >= self.config.half_open_success_threshold {
-                    inner.state = BreakerState::Closed;
-                    inner.window.clear();
-                    inner.consecutive_failures = 0;
-                    inner.half_open_in_flight = 0;
-                    inner.half_open_successes = 0;
-                }
-            } else {
-                inner.state = BreakerState::Open;
-                inner.opened_at = now;
-                inner.half_open_in_flight = 0;
-                inner.half_open_successes = 0;
-                inner.window.clear();
-                inner.consecutive_failures = 0;
-            }
+        if inner.epoch != epoch {
+            // Stale permit from an earlier state epoch; ignore its outcome.
             return;
         }
-        // Closed state observation.
+        match (inner.state, half_open) {
+            (BreakerState::Closed, false) => {
+                self.observe_closed_locked(&mut inner, ok, now);
+            }
+            (BreakerState::HalfOpen, true) => {
+                inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
+                if ok {
+                    inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                    if inner.half_open_successes >= self.config.half_open_success_threshold {
+                        inner.close();
+                    }
+                } else {
+                    let open_duration = self.config.open_duration;
+                    inner.trip_open(now, open_duration);
+                }
+            }
+            _ => {
+                // State changed since admission; ignore the stale outcome and
+                // release any probe bookkeeping only via epoch transitions.
+            }
+        }
+    }
+
+    fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
         inner.window.push_back((now, ok));
         let cutoff = now.checked_sub(self.config.window);
         while let Some(&(ts, _)) = inner.window.front() {
@@ -322,12 +359,30 @@ impl CircuitBreaker {
         let consecutive_trip =
             inner.consecutive_failures >= self.config.consecutive_failure_threshold;
         if (rate_trip || consecutive_trip) && inner.state == BreakerState::Closed {
-            inner.state = BreakerState::Open;
-            inner.opened_at = now;
-            inner.half_open_in_flight = 0;
-            inner.half_open_successes = 0;
-            inner.window.clear();
-            inner.consecutive_failures = 0;
+            let open_duration = self.config.open_duration;
+            inner.trip_open(now, open_duration);
+        }
+    }
+
+    /// Record an outcome directly (convenience for tests/tools). Prefer the
+    /// RAII permit returned by [`Self::try_acquire`] in production paths.
+    pub fn record_at(&self, now: Instant, _half_open: bool, ok: bool) {
+        let mut inner = self.lock();
+        match inner.state {
+            BreakerState::Closed => self.observe_closed_locked(&mut inner, ok, now),
+            BreakerState::HalfOpen => {
+                inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
+                if ok {
+                    inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                    if inner.half_open_successes >= self.config.half_open_success_threshold {
+                        inner.close();
+                    }
+                } else {
+                    let open_duration = self.config.open_duration;
+                    inner.trip_open(now, open_duration);
+                }
+            }
+            BreakerState::Open => {}
         }
     }
 
@@ -352,11 +407,7 @@ impl CircuitBreaker {
     /// Force the breaker closed and clear observations (admin/test hook).
     pub fn force_close(&self) {
         let mut inner = self.lock();
-        inner.state = BreakerState::Closed;
-        inner.window.clear();
-        inner.consecutive_failures = 0;
-        inner.half_open_in_flight = 0;
-        inner.half_open_successes = 0;
+        inner.close();
     }
 }
 
@@ -381,6 +432,12 @@ impl ConcurrencyLimiter {
     pub fn new(max_concurrent: usize) -> Result<Self, ConfigError> {
         if max_concurrent == 0 {
             return Err(ConfigError("max_concurrent must be >= 1".into()));
+        }
+        if max_concurrent > Semaphore::MAX_PERMITS {
+            return Err(ConfigError(format!(
+                "max_concurrent exceeds Semaphore::MAX_PERMITS ({})",
+                Semaphore::MAX_PERMITS
+            )));
         }
         Ok(ConcurrencyLimiter {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
@@ -580,6 +637,53 @@ impl RetryBudget {
     }
 }
 
+const MAX_CONFIG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn check_timeout(name: &str, value: Duration) -> Result<(), ConfigError> {
+    if value.is_zero() {
+        return Err(ConfigError(format!("{name} must be > 0")));
+    }
+    if value > MAX_CONFIG_TIMEOUT {
+        return Err(ConfigError(format!(
+            "{name} exceeds maximum {:?}",
+            MAX_CONFIG_TIMEOUT
+        )));
+    }
+    Ok(())
+}
+
+/// Mirror of the core RetryPolicy validation for wrapper-owned retries and
+/// per-call overrides (the inner handle clears retry before forwarding).
+fn validate_retry_policy_compat(p: &RetryPolicy) -> Result<(), ConfigError> {
+    if p.max_attempts == 0 || p.max_attempts > 100 {
+        return Err(ConfigError(
+            "retry.max_attempts out of range 1..=100".into(),
+        ));
+    }
+    check_timeout("retry.initial_backoff", p.initial_backoff)?;
+    check_timeout("retry.max_backoff", p.max_backoff)?;
+    if p.initial_backoff > p.max_backoff {
+        return Err(ConfigError(
+            "retry.initial_backoff must be <= retry.max_backoff".into(),
+        ));
+    }
+    if !p.jitter.is_finite() || !(0.0..=1.0).contains(&p.jitter) {
+        return Err(ConfigError("retry.jitter must be in [0.0, 1.0]".into()));
+    }
+    if let Some(budget) = p.total_budget {
+        check_timeout("retry.total_budget", budget)?;
+    }
+    Ok(())
+}
+
+fn jitter_sample() -> f64 {
+    let mut buf = [0u8; 8];
+    match getrandom::fill(&mut buf) {
+        Ok(()) => (u64::from_le_bytes(buf) as f64) / (u64::MAX as f64 + 1.0),
+        Err(_) => 0.5,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Resilient client wrapper
 // ---------------------------------------------------------------------------
@@ -611,8 +715,15 @@ impl Default for ResilienceConfig {
 impl ResilienceConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.breaker.validate()?;
-        if self.max_concurrent == Some(0) {
-            return Err(ConfigError("max_concurrent must be >= 1".into()));
+        match self.max_concurrent {
+            Some(0) => return Err(ConfigError("max_concurrent must be >= 1".into())),
+            Some(n) if n > Semaphore::MAX_PERMITS => {
+                return Err(ConfigError(format!(
+                    "max_concurrent exceeds Semaphore::MAX_PERMITS ({})",
+                    Semaphore::MAX_PERMITS
+                )))
+            }
+            _ => {}
         }
         if let Some((rate, burst)) = self.rate_limit {
             if rate == 0 || burst == 0 {
@@ -620,12 +731,7 @@ impl ResilienceConfig {
             }
         }
         if let Some(p) = &self.retry {
-            if p.max_attempts == 0 {
-                return Err(ConfigError("retry.max_attempts must be >= 1".into()));
-            }
-            if !(0.0..=1.0).contains(&p.jitter) || !p.jitter.is_finite() {
-                return Err(ConfigError("retry.jitter must be in [0, 1]".into()));
-            }
+            validate_retry_policy_compat(p)?;
         }
         if let Some(b) = &self.retry_budget {
             b.validate()?;
@@ -701,6 +807,10 @@ impl ResilientClient {
         req: Vec<u8>,
         opts: CallOptions,
     ) -> Result<Message, RpcError> {
+        if let Some(p) = &opts.retry {
+            validate_retry_policy_compat(p)
+                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+        }
         let now = Instant::now();
         let start = tokio::time::Instant::now();
         let call_deadline = opts.deadline.and_then(|d| start.checked_add(d));
@@ -781,26 +891,30 @@ impl ResilientClient {
                 }
                 Err(e) => e,
             };
-            let policy_retry = retry_marked && retry.as_ref().is_some_and(|p| p.should_retry(&err));
-            let wait_retry = wait_ready && err.code() == StatusCode::Unavailable;
             let attempts_left = retry.as_ref().is_none_or(|p| attempt < p.max_attempts);
-            let can_retry = (policy_retry && attempts_left) || wait_retry;
+            let policy_retry = retry_marked
+                && attempts_left
+                && err.origin() != fh_rpc::Origin::Local
+                && retry.as_ref().is_some_and(|p| p.should_retry(&err));
+            let wait_retry = wait_ready
+                && err.code() == StatusCode::Unavailable
+                && err.origin() == fh_rpc::Origin::Transport
+                && attempts_left;
+            let can_retry = policy_retry || wait_retry;
             if !can_retry || opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
                 permit.failure();
                 return Err(err);
             }
-            if policy_retry {
-                if let Some(budget) = &self.retry_budget {
-                    if !budget.try_acquire_retry() {
-                        permit.failure();
-                        return Err(err);
-                    }
+            if let Some(budget) = &self.retry_budget {
+                if !budget.try_acquire_retry() {
+                    permit.failure();
+                    return Err(err);
                 }
             }
-            let delay = retry
-                .as_ref()
-                .map(|p| p.backoff(attempt.saturating_sub(1), 0.5))
-                .unwrap_or(Duration::ZERO);
+            let delay = match &retry {
+                Some(p) => p.backoff(attempt.saturating_sub(1), jitter_sample()),
+                None => default_ready_backoff(attempt),
+            };
             last_err = Some(err);
             attempt = attempt.saturating_add(1);
             if let Err(e) = wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await {
@@ -877,35 +991,53 @@ where
     }
 }
 
+fn default_ready_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let ms = 10u64.saturating_mul(1u64 << shift);
+    Duration::from_millis(ms.min(1000))
+}
+
 async fn wait_retry_delay(
     delay: Duration,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&fh_rpc::CancelToken>,
 ) -> Result<(), RpcError> {
+    if cancel.is_some_and(|t| t.is_cancelled()) {
+        return Err(RpcError::local_message(
+            StatusCode::Cancelled,
+            "call cancelled",
+        ));
+    }
+    if let Some(limit) = deadline {
+        if tokio::time::Instant::now() >= limit {
+            return Err(RpcError::deadline_exceeded());
+        }
+    }
     if delay.is_zero() {
+        // Yield once instead of spinning in a single poll.
+        tokio::task::yield_now().await;
         if cancel.is_some_and(|t| t.is_cancelled()) {
             return Err(RpcError::local_message(
                 StatusCode::Cancelled,
                 "call cancelled",
             ));
         }
-        if let Some(limit) = deadline {
-            if tokio::time::Instant::now() >= limit {
-                return Err(RpcError::deadline_exceeded());
-            }
-        }
         return Ok(());
     }
-    let sleep_until = tokio::time::Instant::now() + delay;
-    let target = match deadline {
-        Some(limit) if limit < sleep_until => {
-            tokio::time::sleep_until(limit).await;
-            return Err(RpcError::deadline_exceeded());
+    let sleep_until = tokio::time::Instant::now().checked_add(delay);
+    let sleep = async {
+        match sleep_until {
+            Some(target) => tokio::time::sleep_until(target).await,
+            None => std::future::pending::<()>().await,
         }
-        _ => sleep_until,
     };
-    let sleep = tokio::time::sleep_until(target);
     tokio::pin!(sleep);
+    let deadline_fut = async {
+        match deadline {
+            Some(limit) => tokio::time::sleep_until(limit).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     let cancel_fut = async {
         match cancel {
             Some(token) => token.cancelled().await,
@@ -914,8 +1046,9 @@ async fn wait_retry_delay(
     };
     tokio::select! {
         biased;
-        _ = &mut sleep => Ok(()),
         _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
+        _ = deadline_fut => Err(RpcError::deadline_exceeded()),
+        _ = &mut sleep => Ok(()),
     }
 }
 
@@ -1072,5 +1205,122 @@ mod tests {
         let p2 = l.try_acquire().unwrap();
         drop(p2);
         assert_eq!(l.available_permits(), 1);
+    }
+    #[test]
+    fn stale_permits_do_not_mutate_new_epochs() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 2,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        // Old closed-state permit admitted before the breaker opens.
+        let old = b.try_acquire_at(t0).unwrap();
+        b.record_at(t0, false, false);
+        assert_eq!(b.state_at(t0), BreakerState::Open);
+        let probe = b.try_acquire_at(t0 + Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(1)),
+            BreakerState::HalfOpen
+        );
+        // Late success of the pre-open permit must be ignored.
+        old.success_at(t0 + Duration::from_secs(1));
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(1)),
+            BreakerState::HalfOpen
+        );
+        probe.success_at(t0 + Duration::from_secs(1));
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(1)),
+            BreakerState::Closed
+        );
+
+        // Reopen and verify a stale half-open permit from the previous epoch
+        // cannot close the breaker after the first probe failed and reopened it.
+        b.record_at(t0 + Duration::from_secs(2), false, false);
+        assert_eq!(b.state_at(t0 + Duration::from_secs(2)), BreakerState::Open);
+        let p1 = b.try_acquire_at(t0 + Duration::from_secs(3)).unwrap();
+        let p2 = b.try_acquire_at(t0 + Duration::from_secs(3)).unwrap();
+        p1.failure_at(t0 + Duration::from_secs(3));
+        assert_eq!(b.state_at(t0 + Duration::from_secs(3)), BreakerState::Open);
+        p2.success_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(3)),
+            BreakerState::Open,
+            "stale half-open permit must not close the new epoch"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_extreme_limits_and_retry_policies() {
+        assert!(ConcurrencyLimiter::new(usize::MAX).is_err());
+        let cfg = ResilienceConfig {
+            max_concurrent: Some(usize::MAX),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let bad_retry = ResilienceConfig {
+            retry: Some(RetryPolicy {
+                max_attempts: 101,
+                ..RetryPolicy::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_retry.validate().is_err());
+        let bad_backoff = ResilienceConfig {
+            retry: Some(RetryPolicy {
+                initial_backoff: Duration::from_secs(2),
+                max_backoff: Duration::from_secs(1),
+                ..RetryPolicy::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_backoff.validate().is_err());
+        let bad_budget = ResilienceConfig {
+            retry: Some(RetryPolicy {
+                total_budget: Some(Duration::from_secs(25 * 3600)),
+                ..RetryPolicy::default()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_budget.validate().is_err());
+        assert!(validate_retry_policy_compat(&RetryPolicy {
+            max_attempts: 0,
+            ..RetryPolicy::default()
+        })
+        .is_err());
+        assert!(validate_retry_policy_compat(&RetryPolicy {
+            initial_backoff: Duration::ZERO,
+            ..RetryPolicy::default()
+        })
+        .is_err());
+        assert!(validate_retry_policy_compat(&RetryPolicy {
+            jitter: f64::NAN,
+            ..RetryPolicy::default()
+        })
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn retry_wait_honors_cancel_before_deadline_and_extreme_delay() {
+        let (handle, token) = fh_rpc::CancelToken::new();
+        handle.cancel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let err = wait_retry_delay(Duration::from_secs(10), Some(deadline), Some(&token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Cancelled);
+        let err = wait_retry_delay(Duration::MAX, None, Some(&token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Cancelled);
+        // Zero-delay path yields instead of spinning and checks cancellation.
+        let err = wait_retry_delay(Duration::ZERO, None, Some(&token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Cancelled);
     }
 }
