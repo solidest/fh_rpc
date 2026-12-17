@@ -16,6 +16,7 @@
 - **IPC 控制对象复用与槽位复用竞态修复**：服务端 `ServerCallControl` 的 `Arc` 在无其他引用时回收到 slot 内池并重置，控制循环改为不跨等待持有 `Arc` 克隆；取消/超时/丢弃的 IPC 调用在发送取消前将 slot 标记为不可复用，避免旧服务端管线消费新调用前言，下一调用新建 slot 保持隔离。IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（10.04），提升 IPC 流式稳定性（服务端流 `send_batch` ~943 MiB/s、预编码 ~1.15 GiB/s）。
 - **门禁稳定性**：`scripts/bench_gate.py` 默认重复 3 次运行基准并取各项中位数（`--runs` 可调）；基线中位数 <100 µs 的微基准采用 25% 噪声容差，其余保持 15%，硬预算仍严格执行；修复此前 IPC 预编码微基准 30% 波动导致的假回归。
 - **测试与文档**：新增未知客户端流方法/丢弃取消后的 IPC 槽位复用清理双传输回归测试（`client_stream_unknown_method_and_drop_cleanup`）；PRD 升至 v1.10、DESIGN 升至 v1.9、BENCHMARKS 升至 6.0，同步 README/CLAUDE 的 3 次中位数门禁、按流唤醒、控制池与实测数据。
+- **单帧编码消息快路径与多进程测试**：`MuxStream::send_encoded_frame` 直接构造单个 `STREAM_DATA` 帧（线长 ≤2048 字节栈上组装，更大单块用 2 个 `IoSlice` 零拷贝 `try_write_vectored`，部分写回退后台任务保序；快路径未写入时归还信用并退回通用分段路径），替换 TCP 服务端/客户端逐消息流式与 server-stream 请求的帧 `Vec` 分配/复制；TCP 一元 ~31.7 µs、32 并发 ~106k 次/秒、服务端流逐消息 ~271 MiB/s；新增 `tests/ipc_multiprocess.rs` 独立子进程 IPC 调用与崩溃后不可用校验；PRD 升至 v1.11、DESIGN 升至 v1.10、BENCHMARKS 升至 6.1。
 
 ### 性能优化第 4–6 轮（PRD v1.9、DESIGN v1.8，2026-12-17）
 

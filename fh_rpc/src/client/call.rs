@@ -16,8 +16,8 @@ use crate::message::{Message, OwnedPayload};
 use crate::mux::frame::StreamKind;
 use crate::mux::{incoming_stream_channel, ConnectionPreface, MuxConnection, MuxStream};
 use crate::proto::{
-    reset_code, CallMode, Frame, FrameLimits, FrameType, Preamble, ProtoError, Status,
-    TraceContext, PROTOCOL_VERSION,
+    reset_code, CallMode, FrameLimits, FrameType, Preamble, ProtoError, Status, TraceContext,
+    PROTOCOL_VERSION,
 };
 use crate::trace;
 use crate::transport::tcp::handshake::{apply_socket_options, client_handshake};
@@ -441,11 +441,6 @@ pub(crate) fn preamble_frame(
     Ok(Bytes::from(bytes))
 }
 
-pub(crate) fn message_frame(payload: Bytes) -> Result<Bytes, RpcError> {
-    let bytes = Frame::message(payload).encode().map_err(proto_rpc)?;
-    Ok(Bytes::from(bytes))
-}
-
 // ---- TCP connection pool ----
 
 fn backoff_sample() -> f64 {
@@ -771,25 +766,20 @@ impl TcpRequestWriter {
 
     async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
         self.state.check_interrupt()?;
-        let res = if payload.len() > 2048 {
-            let header = crate::message::encode_message_header(payload.len())?;
-            let parts = [header, payload];
-            let send = self.stream.send_bytes_parts(&parts, false);
-            tokio::pin!(send);
-            tokio::select! {
-                biased;
-                r = &mut send => r,
-                err = self.state.wait_interrupt() => Err(err),
-            }
-        } else {
-            let frame = message_frame(payload)?;
-            let send = self.stream.send_bytes(frame);
-            tokio::pin!(send);
-            tokio::select! {
-                biased;
-                r = &mut send => r,
-                err = self.state.wait_interrupt() => Err(err),
-            }
+        let len = u32::try_from(payload.len())
+            .map_err(|_| RpcError::local_message(StatusCode::Internal, "encode error: overflow"))?;
+        let header = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Message.as_u8(),
+            flags: 0,
+            len,
+        }
+        .encode();
+        let send = self.stream.send_encoded_frame(header, payload, false);
+        tokio::pin!(send);
+        let res = tokio::select! {
+            biased;
+            r = &mut send => r,
+            err = self.state.wait_interrupt() => Err(err),
         };
         match res {
             Ok(()) => {
@@ -1537,8 +1527,18 @@ pub(crate) async fn start_server_stream_tcp(
         let send_fut = async {
             let pre = pre?;
             stream.send_bytes(pre).await?;
-            let msg = message_frame(Bytes::from(req))?;
-            stream.send_bytes(msg).await?;
+            let len = u32::try_from(req.len()).map_err(|_| {
+                RpcError::local_message(StatusCode::Internal, "encode error: overflow")
+            })?;
+            let header = crate::proto::FrameHeader {
+                ty: crate::proto::FrameType::Message.as_u8(),
+                flags: 0,
+                len,
+            }
+            .encode();
+            stream
+                .send_encoded_frame(header, Bytes::from(req), false)
+                .await?;
             stream.finish().await?;
             Ok::<(), RpcError>(())
         };

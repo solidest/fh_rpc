@@ -11,7 +11,7 @@ use crate::config::EventLevel;
 use crate::error::{Origin, RpcError, StatusCode};
 use crate::message::{encode_message, Encode, Message, OwnedPayload};
 use crate::mux::{MuxConnection, MuxStream};
-use crate::proto::{reset_code as rc, CallMode, Frame, FrameLimits, FrameType, Status};
+use crate::proto::{reset_code as rc, CallMode, FrameLimits, FrameType, Status};
 use crate::trace;
 use crate::transport::TransportKind;
 
@@ -472,36 +472,35 @@ impl ServerCall {
                         // Unary responses are contractually single-message; if a
                         // handler sends more than one, flush this one directly.
                         let _guard = b.send_lock.lock().await;
-                        if payload.len() > 2048 {
-                            let header = crate::message::encode_message_header(payload.len())?;
-                            b.response
-                                .send_bytes_parts(&[header, payload], false)
-                                .await?;
-                        } else {
-                            let bytes = Frame::message(payload).encode().map_err(|e| {
-                                RpcError::local_message(
-                                    StatusCode::Internal,
-                                    format!("encode error: {e}"),
-                                )
-                            })?;
-                            b.response.send_bytes(Bytes::from(bytes)).await?;
+                        let hdr_len = u32::try_from(payload.len()).map_err(|_| {
+                            RpcError::local_message(StatusCode::Internal, "encode error: overflow")
+                        })?;
+                        let header = crate::proto::FrameHeader {
+                            ty: crate::proto::FrameType::Message.as_u8(),
+                            flags: 0,
+                            len: hdr_len,
                         }
+                        .encode();
+                        b.response
+                            .send_encoded_frame(header, payload, false)
+                            .await?;
                     }
                     trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                     return Ok(());
                 }
                 let _guard = b.send_lock.lock().await;
-                if len > 2048 {
-                    let header = crate::message::encode_message_header(len)?;
-                    b.response
-                        .send_bytes_parts(&[header, payload], false)
-                        .await?;
-                } else {
-                    let bytes = Frame::message(payload).encode().map_err(|e| {
-                        RpcError::local_message(StatusCode::Internal, format!("encode error: {e}"))
-                    })?;
-                    b.response.send_bytes(Bytes::from(bytes)).await?;
+                let hdr_len = u32::try_from(len).map_err(|_| {
+                    RpcError::local_message(StatusCode::Internal, "encode error: overflow")
+                })?;
+                let header = crate::proto::FrameHeader {
+                    ty: crate::proto::FrameType::Message.as_u8(),
+                    flags: 0,
+                    len: hdr_len,
                 }
+                .encode();
+                b.response
+                    .send_encoded_frame(header, payload, false)
+                    .await?;
                 trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                 Ok(())
             }

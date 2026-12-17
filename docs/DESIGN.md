@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.10 |
-| 文档版本 | v1.9 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.11 |
+| 文档版本 | v1.10 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -23,6 +23,7 @@
 | v1.7 | 2026-12-17 | 三轮性能与内存实现同步：新增 `encode_frame`/`send_encoded_batch` 预编码流式帧批量 API 与 TCP 精确容量拼接；TCP 直写快路径增加分散写（`try_write_vectored`）并按 `pending_outbound` 保证顺序与取消安全回退；客户端/服务端流式 `STREAM_OPEN`+PREAMBLE 合并写入，客户端流响应流等待延迟到 `finish` 实现管线化；新增 `IpcConfig.max_borrowed_samples`（默认 8，1..=4096）与 IPC 活跃 slot 内存测量（~3.38 MB <4 MiB）、控制循环自适应空闲退避（空闲 CPU ~0.66%）、活跃轮询窗口、slot 池惰性清理、控制状态全局通知与 IPC 服务端取消去 `CancelToken` 分配；`alloc_probe` 增加活跃 slot 内存与空闲 CPU 探针，`bench_gate.py` 增加 slot ≤4 MiB 与空闲 CPU ≤2% 预算；每调用总分配降至 TCP ~12.2 / IPC ~11.0；对应 PRD v1.8。 |
 | v1.8 | 2026-12-17 | 第 4–6 轮优化实现同步：`encode_stream_frames_batch` 复用单 scratch 消除每消息临时分配；`MuxStream::send_bytes_parts` 对 >2 KiB 载荷按 `STREAM_DATA` 分段零拷贝发送并合并为单次写事务（避免分段 `split_to` 提升分配），小载荷保留合并帧快路径；`fast_write_frame_refs` 将 `try_write_vectored` 分散写扩展至最多 16 帧的 Batch/大 OPEN 批次；IPC `send_sample_parts` 对 ≤2048 字节多段帧栈上组装后单次 `write_from_slice`；`IpcConfig.max_borrowed_samples` 默认 16（活跃 slot ~3.44 MB <4 MiB，恢复服务端流吞吐）；新增预编码批量校验/复用与大帧流式回归测试；对应 PRD v1.9。 |
 | v1.9 | 2026-12-17 | 第 7–9 轮优化实现同步：TCP `StreamState` 增加 `recv_waker`，读任务在读批次末尾按受影响流定向唤醒（替代数据/控制帧的连接级 `notify_waiters` 抖动，保留连接关闭/发送信用全局通知），32 并发一元吞吐提升至 ~105k 次/秒；IPC 每 slot 复用 `Arc<ServerCallControl>`（控制循环不再跨等待持有 Arc，`strong_count == 1` 时回池并 `reset`），取消/超时调用标记槽位不可复用修复旧管线消费新前言竞态；`bench_gate.py` 默认 3 次重复取中位数并对基线 <100 µs 指标使用 25% 噪声容差（其余 15%）；每调用总分配 IPC 降至 ~10.0；新增未知客户端流方法/丢弃取消清理回归测试；对应 PRD v1.10。 |
+| v1.10 | 2026-12-17 | 单帧编码消息快路径同步：`MuxStream::send_encoded_frame` 对可装入单个 `MuxFrame` 的 6 字节流帧头+载荷优先走 `fast_write_encoded_frame`（≤2048 字节线长栈上组帧后直写；更大单块用 2 个 `IoSlice` 零拷贝 `try_write_vectored`，部分写回退后台任务保序），信用预留失败或快路径未写入时退款回退通用分段路径；服务端/客户端流式消息与 server-stream 请求改用该路径，消除每消息帧 `Vec` 分配与双重复制；新增 `tests/ipc_multiprocess.rs` 独立子进程 IPC 崩溃清理测试；对应 PRD v1.11。 |
 
 ---
 
@@ -1333,6 +1334,7 @@ struct EndpointEntry {
 - 一元热路径（客户端）：端点缓存返回 `Arc<Vec<EndpointEntry>>`（单端点无候选 Vec 分配）→ 取 `Ready` 连接 → 生成 `call_id`（原子）→ 单缓冲区编码 PREAMBLE+MESSAGE → 与 `STREAM_OPEN` 合并为单次写批次（含 `STREAM_FIN`）→ 读响应 → 解码 → 状态检查。避免不必要的 channel 与 spawn（客户端一元调用直接在调用方任务上驱动）；`STREAM_OPEN` 分配在串行化打开锁内按 ID 顺序入队，保证并发调用下服务端接收到的流 ID 单调递增。取消处理器内联于 `CallState`（`OnceLock`），常见路径零互斥锁分配。
 - TCP 写快路径（v1.7/v1.8）：连接写半部由共享 `tokio::sync::Mutex` 持有，无排队帧（`pending_outbound == 0`）时调用任务通过 `try_lock_owned` 直接 `try_write`/`try_write_vectored` 写入；未写完时由持有 guard 的后台任务完成剩余字节并在完成后才递减 `pending_outbound`，保证直写与 writer task 的字节顺序、取消安全（等待 `writable()` 被 drop 时 guard 自动释放）与部分写回退。`IoSlice` 分散写覆盖小批次与最多 16 帧的 Batch/大 OPEN 批次（栈上编码帧头与内联控制载荷，仅部分写回退时才物化连续缓冲）；大于 2 KiB 的流内帧通过 `send_bytes_parts` 将 6 字节帧头与载荷作为独立 `STREAM_DATA` 分段零拷贝写入同一写事务，接收端 `FrameAssembler` 直接产出载荷 `Bytes` 视图（无复制），避免每消息大缓冲分配与复制；批量 `send_batch` 编码复用单个 scratch 缓冲，避免每消息临时 `Vec` 分配；批量预编码帧按总长精确预留一次拷贝；流式请求/响应方向均将 `STREAM_OPEN` 与 `PREAMBLE` 合并为一次写批次，客户端流把响应流打开等待延迟到 `finish`，使请求前言、数据与 FIN 可与服务端响应打开/读取流水化。
 - IPC 分配削减与分段写入（v1.7/v1.8）：客户端每调用资源内联信用/控制状态并以 `Weak<IpcClientResources>` 注册到 slot（去掉每调用 `ClientCallControl` Arc）；服务端 IPC 调用复用 `CallShared` 内置取消语义（`IpcControlState`），去掉每调用 `CancelToken` 与配置克隆；`send_sample_parts` 对 ≤2048 字节的多段帧在栈上组装后单次 `write_from_slice` 写入共享内存，消除小帧堆分配与逐字节闭包开销；每调用 6 个 iceoryx2 loan 元数据分配（每约 104 B）与用户分发 `Box::pin`/服务端 `CallShared` 等构成剩余下限。
+- 单帧消息快路径（v1.10）：`MuxStream::send_encoded_frame` 直接把 6 字节流帧头与载荷编码为单个 `STREAM_DATA` `MuxFrame`；线长 ≤2048 字节时在栈上组装后走 `fast_write_wire`，大载荷通过 2 个 `IoSlice` 的 `try_write_vectored` 零拷贝直写，部分写仍由持锁后台任务完成剩余字节并保持顺序；若快路径因待写队列/竞争未写入则退回本地信用并走通用分段路径。服务端/客户端逐消息流式与 server-stream 请求使用该路径，避免每消息帧 `Vec` 分配与复制，TCP 服务端流 32×1 KiB 逐消息 ~271 MiB/s、客户端预编码 ~640 MiB/s。
 - 按流定向唤醒与 IPC 控制池（v1.9）：`StreamState` 保存接收任务 `Waker`；TCP 读任务仅在读批次末对实际收到数据/`FIN`/`RESET`/`STOP_SENDING` 的流唤醒对应任务，避免 32 并发流共享连接 `Notify::notify_waiters` 引发的惊群调度，同时保留控制链路的连接级信用唤醒与关闭广播；IPC 服务端 `ServerCallControl` 的 `Arc` 在调用结束且无其他引用（含分离任务持有的 `ServerCall`）时回收到 slot 内复用并重置字段，控制循环不再跨等待持有 `Arc` 克隆；取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，防止旧服务端管线读取并丢弃同一 slot 上新调用的前言帧，下一次调用新建 slot 以保证隔离。
 - 服务端一元路径：每个连接流仍由独立 tokio 任务执行；分发 future 在该任务内通过 `catch_unwind` 轮询（保留 panic → `Internal` 映射并去除二次 task spawn 跳转），连接读任务通过回调直接派发新流。一元响应 MESSAGE 与 STATUS/`STREAM_FIN` 合并为单次写入批次；TCP 读端以 64 KiB `BytesMut` 零逐帧分配解析（头部直接拷贝不切分样本），写端小批次栈上编码并合并 `STREAM_OPEN` 与请求帧；IPC 端通过 slot 池复用 iceoryx2 服务、每调用原子信用限流与半窗口批量 `CREDIT`，并直接向共享内存样本写入信封/帧头。服务端路由使用 64 字节内联 `RouteString` 避免常见路径字符串分配。
 - 帧头固定 6 字节，使用小端手写读写（`to_le_bytes`），避免 `serde`/反射类开销；IPC 信封头同样固定小端手写，共享内存样本接收路径不做中间缓冲复制。

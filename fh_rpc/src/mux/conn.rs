@@ -20,8 +20,8 @@ use crate::proto::{self, Frame, FrameHeader, FrameLimits, ProtoError, STATUS_FIX
 
 use super::flow::RecvWindow;
 use super::frame::{
-    ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, MAX_MUX_FRAME_PAYLOAD,
-    MUX_FRAME_HEADER_LEN,
+    ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, FRAME_STREAM_DATA,
+    MAX_MUX_FRAME_PAYLOAD, MUX_FRAME_HEADER_LEN,
 };
 
 const OUTBOUND_CAPACITY: usize = 1024;
@@ -518,6 +518,132 @@ impl MuxConn {
             Ok(0) => Ok(false),
             Ok(n) => {
                 let remaining = bytes[n..].to_vec();
+                let conn = Arc::clone(self);
+                let timeout = self.write_timeout;
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let res = {
+                        let Some(w) = guard.as_mut() else {
+                            let _ = tx.send(Err(RpcError::new(
+                                StatusCode::Unavailable,
+                                Origin::Transport,
+                            )
+                            .with_message("mux writer closed")));
+                            return;
+                        };
+                        let fut = w.write_all(&remaining);
+                        let write_res = match timeout {
+                            Some(t) => match tokio::time::timeout(t, fut).await {
+                                Ok(r) => r.map_err(|e| e.to_string()),
+                                Err(_) => Err("write timeout".to_string()),
+                            },
+                            None => fut.await.map_err(|e| e.to_string()),
+                        };
+                        match write_res {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                let _ = guard.take();
+                                Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message(format!("mux write failed: {e}")))
+                            }
+                        }
+                    };
+                    drop(guard);
+                    let failed = res.as_ref().err().cloned();
+                    let _ = tx.send(res);
+                    if let Some(err) = failed {
+                        conn.close_with(err);
+                    }
+                });
+                match rx.await {
+                    Ok(res) => res.map(|_| true),
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("mux writer dropped frame")),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) => {
+                let _ = guard.take();
+                drop(guard);
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message(format!("mux write failed: {e}"));
+                self.close_with(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn fast_write_encoded_frame(
+        self: &Arc<Self>,
+        stream_id: u64,
+        frame_header: [u8; crate::proto::STREAM_FRAME_HEADER_LEN],
+        payload: &Bytes,
+    ) -> Result<bool, RpcError> {
+        use std::io::IoSlice;
+        let total = 6usize.saturating_add(payload.len());
+        if total > MAX_MUX_FRAME_PAYLOAD {
+            return Ok(false);
+        }
+        let Ok(payload_len) = u32::try_from(total) else {
+            return Ok(false);
+        };
+        let mut header = [0u8; MUX_FRAME_HEADER_LEN + crate::proto::STREAM_FRAME_HEADER_LEN];
+        header[..MUX_FRAME_HEADER_LEN].copy_from_slice(
+            &MuxFrameHeader {
+                ty: FRAME_STREAM_DATA,
+                flags: 0,
+                stream_id,
+                payload_len,
+            }
+            .encode(),
+        );
+        header[MUX_FRAME_HEADER_LEN..].copy_from_slice(&frame_header);
+        let wire_len = header.len().saturating_add(payload.len());
+        if wire_len <= 2048 {
+            let mut buf = [0u8; 2048];
+            buf[..header.len()].copy_from_slice(&header);
+            buf[header.len()..wire_len].copy_from_slice(payload);
+            return self
+                .fast_write_wire(WireBuf::Stack { buf, len: wire_len })
+                .await;
+        }
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        if self.pending_outbound.load(Ordering::Acquire) != 0 {
+            return Ok(false);
+        }
+        let write_arc = Arc::clone(&self.write);
+        let Ok(mut guard) = write_arc.try_lock_owned() else {
+            return Ok(false);
+        };
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let Some(writer) = guard.as_mut() else {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("mux writer closed"));
+        };
+        if let Err(e) = writer.writable().await {
+            let _ = guard.take();
+            drop(guard);
+            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message(format!("mux write failed: {e}"));
+            self.close_with(err.clone());
+            return Err(err);
+        }
+        let iov = [IoSlice::new(&header), IoSlice::new(payload.as_ref())];
+        match writer.try_write_vectored(&iov) {
+            Ok(n) if n == wire_len => Ok(true),
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                let mut remaining = Vec::with_capacity(wire_len - n);
+                if n < header.len() {
+                    remaining.extend_from_slice(&header[n..]);
+                    remaining.extend_from_slice(payload);
+                } else {
+                    remaining.extend_from_slice(&payload[n - header.len()..]);
+                }
                 let conn = Arc::clone(self);
                 let timeout = self.write_timeout;
                 let (tx, rx) = oneshot::channel();
@@ -1813,6 +1939,72 @@ impl MuxStream {
     /// frames using as few MuxFrame chunks as allowed by
     /// `max_mux_frame_payload`, awaiting credit and write completion once for
     /// the whole batch when it fits the current windows.
+    /// Send a complete 6-byte stream-frame header plus payload. Payloads whose
+    /// stream frame fits in one MuxFrame are written directly (stack-copied for
+    /// small frames, scatter-gathered zero-copy for larger ones); others fall
+    /// back to the general segmented path.
+    pub(crate) async fn send_encoded_frame(
+        &self,
+        frame_header: [u8; crate::proto::STREAM_FRAME_HEADER_LEN],
+        payload: Bytes,
+        finish: bool,
+    ) -> Result<(), RpcError> {
+        let total = crate::proto::STREAM_FRAME_HEADER_LEN.saturating_add(payload.len());
+        let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
+        if !finish && total <= chunk_limit.min(MAX_MUX_FRAME_PAYLOAD) {
+            let fits = {
+                let mut st = lock(&self.conn.inner.state);
+                if let Some(err) = st.closed.clone() {
+                    return Err(err);
+                }
+                let conn_credit = st.conn_send_credit;
+                let Some(stream) = st.streams.get(&self.id) else {
+                    return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                        .with_message("stream no longer exists"));
+                };
+                if let Some(code) = stream.reset.or(stream.stop_sending) {
+                    return Err(RpcError::from_reset_code(code));
+                }
+                if stream.local_fin {
+                    return Err(RpcError::new(StatusCode::Internal, Origin::Local)
+                        .with_message("send after FIN on logical stream"));
+                }
+                let stream_credit = stream.send_credit_stream;
+                if total <= stream_credit.min(conn_credit) as usize {
+                    if let Some(stream) = st.streams.get_mut(&self.id) {
+                        stream.send_credit_stream -= total as u32;
+                    }
+                    st.conn_send_credit -= total as u32;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fits {
+                if self
+                    .conn
+                    .inner
+                    .fast_write_encoded_frame(self.id, frame_header, &payload)
+                    .await?
+                {
+                    return Ok(());
+                }
+                // Fast path did not write any bytes (busy/would-block); refund
+                // the locally reserved credit and use the general writer path.
+                let mut st = lock(&self.conn.inner.state);
+                if let Some(stream) = st.streams.get_mut(&self.id) {
+                    if stream.reset.is_none() {
+                        stream.send_credit_stream =
+                            stream.send_credit_stream.saturating_add(total as u32);
+                        st.conn_send_credit = st.conn_send_credit.saturating_add(total as u32);
+                    }
+                }
+            }
+        }
+        let header = Bytes::copy_from_slice(&frame_header);
+        self.send_bytes_parts(&[header, payload], finish).await
+    }
+
     /// Send one or more byte segments as a contiguous logical stream payload
     /// (optionally followed by FIN) in a single write transaction when window
     /// credit allows. Segments are split into `STREAM_DATA` chunks without
