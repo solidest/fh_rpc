@@ -196,8 +196,14 @@ async fn accept_loop(
     let reject_limit = Arc::new(tokio::sync::Semaphore::new(
         config.max_concurrent_channels.max(1),
     ));
+    // Rejected channels are serialized by `reject_limit`, but discoveries
+    // must be queued rather than dropped when a prior rejection is still
+    // draining its request subscriber; keep a bounded waiter queue.
     let reject_waiters = Arc::new(tokio::sync::Semaphore::new(
-        config.max_concurrent_channels.max(1),
+        config
+            .max_concurrent_channels
+            .saturating_mul(4)
+            .clamp(64, 1024),
     ));
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -399,6 +405,7 @@ async fn reject_channel(
     // client had already queued behind its PREAMBLE so its send does not fail
     // before it observes the ResourceExhausted STATUS above.
     let drain_deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(500));
+    use iceoryx2::prelude::PortFactory as _;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -406,7 +413,11 @@ async fn reject_channel(
         match req_sub.receive() {
             Ok(Some(_)) => continue,
             Ok(None) => {
-                if drain_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                // The reject subscriber only needs to stay alive until the
+                // client has received STATUS/FIN and dropped its publishers.
+                if req_factory.dynamic_config().number_of_publishers() == 0
+                    || drain_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
                     break;
                 }
                 poll_idle().await;
@@ -1396,6 +1407,10 @@ impl IpcServerBackend {
         shared: &CallShared,
         encoded: &[u8],
     ) -> Result<(), RpcError> {
+        // Flush any consumed request credit before waiting for response
+        // credit; an early handler error may otherwise deadlock a tiny
+        // response queue against a client blocked on request credit.
+        self.finish_request_side();
         let send_result: Result<(), RpcError> = async {
             let _send_guard = self.send_lock.lock().await;
             let deadline_expired = shared

@@ -26,6 +26,8 @@ struct ReviewImpl {
     attempts: AtomicUsize,
     hold_started: Notify,
     hold_release: Notify,
+    hold_live: std::sync::atomic::AtomicBool,
+    hold_dropped: Notify,
 }
 
 fn value_doc(v: i64) -> Doc<'static> {
@@ -69,6 +71,15 @@ impl ReviewSvc for ReviewImpl {
     }
 
     async fn hold(&self, req: String) -> Result<String, RpcError> {
+        struct LiveGuard<'a>(&'a ReviewImpl);
+        impl Drop for LiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.hold_live.store(false, Ordering::SeqCst);
+                self.0.hold_dropped.notify_one();
+            }
+        }
+        self.hold_live.store(true, Ordering::SeqCst);
+        let _guard = LiveGuard(self);
         self.hold_started.notify_one();
         self.hold_release.notified().await;
         Ok(req)
@@ -112,6 +123,92 @@ fn dispatch_early(
     })
 }
 
+struct TestTcpProxy {
+    addr: std::net::SocketAddr,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    target: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
+    attempts: Arc<AtomicUsize>,
+    attempts_notify: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestTcpProxy {
+    async fn bind() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target = Arc::new(std::sync::Mutex::new(None));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_notify = Arc::new(Notify::new());
+        let (ready_task, target_task, attempts_task, notify_task) = (
+            Arc::clone(&ready),
+            Arc::clone(&target),
+            Arc::clone(&attempts),
+            Arc::clone(&attempts_notify),
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                let ready = Arc::clone(&ready_task);
+                let target = Arc::clone(&target_task);
+                let attempts = Arc::clone(&attempts_task);
+                let notify = Arc::clone(&notify_task);
+                tokio::spawn(async move {
+                    if !ready.load(Ordering::Acquire) {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_waiters();
+                        drop(inbound);
+                        return;
+                    }
+                    let Some(dst) = *target.lock().unwrap() else {
+                        return;
+                    };
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(dst).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        TestTcpProxy {
+            addr,
+            ready,
+            target,
+            attempts,
+            attempts_notify,
+            task,
+        }
+    }
+
+    async fn wait_first_attempt(&self) {
+        loop {
+            let notified = self.attempts_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.attempts.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn route_to(&self, target: std::net::SocketAddr) {
+        *self.target.lock().unwrap() = Some(target);
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for TestTcpProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 async fn setup(
     configure: impl FnOnce(&mut ServerConfig, &mut ClientConfig),
 ) -> (Server, Client, Arc<ReviewImpl>, std::net::SocketAddr) {
@@ -119,6 +216,8 @@ async fn setup(
         attempts: AtomicUsize::new(0),
         hold_started: Notify::new(),
         hold_release: Notify::new(),
+        hold_live: std::sync::atomic::AtomicBool::new(false),
+        hold_dropped: Notify::new(),
     });
     let mut scfg = ServerConfig::default();
     scfg.ipc.enabled = false;
@@ -132,11 +231,19 @@ async fn setup(
     register_review_svc(&mut server, ArcImpl(Arc::clone(&svc))).unwrap();
     server
         .register_descriptor(
-            fh_rpc::ServiceDescriptor::new("Early", Arc::new(())).method(
-                "fail",
-                fh_rpc::CallMode::Unary,
-                dispatch_early,
-            ),
+            fh_rpc::ServiceDescriptor::new("Early", Arc::new(()))
+                .method("fail", fh_rpc::CallMode::Unary, dispatch_early)
+                .method(
+                    "server_stream_fail",
+                    fh_rpc::CallMode::ServerStream,
+                    dispatch_early,
+                )
+                .method(
+                    "client_stream_fail",
+                    fh_rpc::CallMode::ClientStream,
+                    dispatch_early,
+                )
+                .method("bidi_fail", fh_rpc::CallMode::Bidi, dispatch_early),
         )
         .unwrap();
     let resolver = Arc::new(fh_rpc::StaticResolver::new());
@@ -237,15 +344,12 @@ async fn remote_unavailable_is_not_retried_by_wait_for_ready() {
 #[tokio::test]
 async fn wait_for_ready_respects_default_deadline_and_max_attempts() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        // Server that is down: resolver points at an unused port, so connect
-        // fails with transport Unavailable and wait_for_ready loops.
-        let unused = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-            // listener dropped at end of block
-        };
+        // Server that is down: a held proxy listener refuses every connection
+        // (without bind/drop port races), so connect fails with transport
+        // Unavailable and wait_for_ready loops.
+        let proxy = TestTcpProxy::bind().await;
         let resolver = Arc::new(fh_rpc::StaticResolver::new());
-        resolver.insert("ReviewSvc", vec![unused]);
+        resolver.insert("ReviewSvc", vec![proxy.addr]);
         let mut cfg = ClientConfig::default();
         cfg.transport_mode = TransportMode::Tcp;
         cfg.resolver = resolver;
@@ -287,6 +391,7 @@ async fn wait_for_ready_respects_default_deadline_and_max_attempts() {
         assert_eq!(err.code(), StatusCode::Unavailable);
         client.close().await;
         client2.close().await;
+        proxy.abort();
     })
     .await
     .expect("default deadline test timed out");
@@ -396,6 +501,8 @@ async fn ipc_unary_works_with_low_borrow_limits() {
                 attempts: AtomicUsize::new(0),
                 hold_started: Notify::new(),
                 hold_release: Notify::new(),
+                hold_live: std::sync::atomic::AtomicBool::new(false),
+                hold_dropped: Notify::new(),
             });
             let mut scfg = ServerConfig::default();
             scfg.ipc.namespace = ns.clone();
@@ -450,6 +557,8 @@ async fn ipc_streaming_handles_borrow_limit_and_mismatched_configs() {
                 attempts: AtomicUsize::new(0),
                 hold_started: Notify::new(),
                 hold_release: Notify::new(),
+                hold_live: std::sync::atomic::AtomicBool::new(false),
+                hold_dropped: Notify::new(),
             });
             let mut scfg = ServerConfig::default();
             scfg.ipc.namespace = ns.clone();
@@ -518,6 +627,8 @@ async fn ipc_queue_capacity_one_early_reject_and_concurrency_limit_do_not_deadlo
             attempts: AtomicUsize::new(0),
             hold_started: Notify::new(),
             hold_release: Notify::new(),
+            hold_live: std::sync::atomic::AtomicBool::new(false),
+            hold_dropped: Notify::new(),
         });
         let mut scfg = ServerConfig::default();
         scfg.ipc.namespace = ns.clone();
@@ -528,9 +639,27 @@ async fn ipc_queue_capacity_one_early_reject_and_concurrency_limit_do_not_deadlo
             .unwrap();
         let addr = server.local_addr();
         register_review_svc(&mut server, ArcImpl(Arc::clone(&svc))).unwrap();
+        server
+            .register_descriptor(
+                fh_rpc::ServiceDescriptor::new("Early", Arc::new(()))
+                    .method("fail", fh_rpc::CallMode::Unary, dispatch_early)
+                    .method(
+                        "server_stream_fail",
+                        fh_rpc::CallMode::ServerStream,
+                        dispatch_early,
+                    )
+                    .method(
+                        "client_stream_fail",
+                        fh_rpc::CallMode::ClientStream,
+                        dispatch_early,
+                    )
+                    .method("bidi_fail", fh_rpc::CallMode::Bidi, dispatch_early),
+            )
+            .unwrap();
         let resolver = Arc::new(fh_rpc::StaticResolver::new());
         resolver.insert("ReviewSvc", vec![addr]);
         resolver.insert("Missing", vec![addr]);
+        resolver.insert("Early", vec![addr]);
         let mut ccfg = ClientConfig::default();
         ccfg.transport_mode = TransportMode::Ipc;
         ccfg.ipc.namespace = ns;
@@ -579,6 +708,50 @@ async fn ipc_queue_capacity_one_early_reject_and_concurrency_limit_do_not_deadlo
         .expect("rejected second call hung with queue=1")
         .unwrap_err();
         assert_eq!(err.code(), StatusCode::ResourceExhausted);
+
+        // Rejected streaming calls on a queue=1 channel must not deadlock on
+        // request credit or lose the queued ResourceExhausted STATUS.
+        let req = handle.encode_request(&7i64).unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_server_stream::<i64>(
+                "ReviewSvc/stream_ok",
+                req.clone(),
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("rejected server-stream hung with queue=1");
+        match res {
+            Err(e) => assert_eq!(e.code(), StatusCode::ResourceExhausted),
+            Ok(_) => panic!("rejected server-stream unexpectedly succeeded"),
+        }
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_client_stream::<i64>(
+                "ReviewSvc/stream_ok",
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("rejected client-stream hung with queue=1");
+        match res {
+            Err(e) => assert_eq!(e.code(), StatusCode::ResourceExhausted),
+            Ok(_) => panic!("rejected client-stream unexpectedly succeeded"),
+        }
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_bidi::<i64, i64>(
+                "ReviewSvc/stream_ok",
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("rejected bidi hung with queue=1");
+        match res {
+            Err(e) => assert_eq!(e.code(), StatusCode::ResourceExhausted),
+            Ok(_) => panic!("rejected bidi unexpectedly succeeded"),
+        }
         svc.hold_release.notify_one();
         let first = tokio::time::timeout(Duration::from_secs(5), first)
             .await
@@ -586,11 +759,174 @@ async fn ipc_queue_capacity_one_early_reject_and_concurrency_limit_do_not_deadlo
             .unwrap()
             .unwrap();
         assert_eq!(first, "held");
+
         client.close().await;
         server.shutdown().await;
     })
     .await
     .expect("IPC queue=1 rejection test timed out");
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test]
+async fn ipc_queue_capacity_one_manual_dispatch_early_error_does_not_deadlock() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let ns = format!("review_q1_manual_early_{}", std::process::id());
+        let mut scfg = ServerConfig::default();
+        scfg.ipc.namespace = ns.clone();
+        scfg.ipc.channel_queue_capacity = 1;
+        scfg.ipc.max_concurrent_channels = 64;
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        server
+            .register_descriptor(
+                fh_rpc::ServiceDescriptor::new("Early", Arc::new(()))
+                    .method("fail", fh_rpc::CallMode::Unary, dispatch_early)
+                    .method(
+                        "server_stream_fail",
+                        fh_rpc::CallMode::ServerStream,
+                        dispatch_early,
+                    )
+                    .method(
+                        "client_stream_fail",
+                        fh_rpc::CallMode::ClientStream,
+                        dispatch_early,
+                    )
+                    .method("bidi_fail", fh_rpc::CallMode::Bidi, dispatch_early),
+            )
+            .unwrap();
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("Early", vec![addr]);
+        let mut ccfg = ClientConfig::default();
+        ccfg.transport_mode = TransportMode::Ipc;
+        ccfg.ipc.namespace = ns;
+        ccfg.ipc.channel_queue_capacity = 1;
+        ccfg.ipc.max_concurrent_channels = 64;
+        ccfg.resolver = resolver;
+        let client = Client::new(ccfg).await.unwrap();
+        let handle = client.handle();
+
+        // Manual-dispatch handlers that return an error without reading the
+        // request must still surface FailedPrecondition for every streaming
+        // mode on a queue=1 channel.
+        let mut server_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_server_stream::<String>(
+                "Early/server_stream_fail",
+                handle.encode_request(&"x".to_string()).unwrap(),
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("manual server-stream early error hung")
+        .expect("manual server-stream handle");
+        let err = tokio::time::timeout(Duration::from_secs(5), server_stream.message())
+            .await
+            .expect("manual server-stream status read hung")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::FailedPrecondition);
+
+        let mut client_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_client_stream::<String>(
+                "Early/client_stream_fail",
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("manual client-stream early error hung")
+        .expect("manual client-stream handle");
+        let _ = client_stream.send("a".to_string()).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), client_stream.finish())
+            .await
+            .expect("manual client-stream finish hung")
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::FailedPrecondition);
+
+        let mut bidi = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.start_bidi::<String, String>(
+                "Early/bidi_fail",
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("manual bidi early error hung")
+        .expect("manual bidi handle");
+        let _ = bidi.send("a".to_string()).await;
+        let err = tokio::time::timeout(Duration::from_secs(5), bidi.message())
+            .await
+            .expect("manual bidi status read hung")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::FailedPrecondition);
+
+        client.close().await;
+        server.shutdown().await;
+    })
+    .await
+    .expect("IPC manual early dispatch test timed out");
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test]
+async fn ipc_client_close_cancels_inflight_call_and_handler() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let ns = format!("review_close_inflight_{}", std::process::id());
+        let svc = Arc::new(ReviewImpl {
+            attempts: AtomicUsize::new(0),
+            hold_started: Notify::new(),
+            hold_release: Notify::new(),
+            hold_live: std::sync::atomic::AtomicBool::new(false),
+            hold_dropped: Notify::new(),
+        });
+        let mut scfg = ServerConfig::default();
+        scfg.ipc.namespace = ns.clone();
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        register_review_svc(&mut server, ArcImpl(Arc::clone(&svc))).unwrap();
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("ReviewSvc", vec![addr]);
+        let mut ccfg = ClientConfig::default();
+        ccfg.transport_mode = TransportMode::Ipc;
+        ccfg.ipc.namespace = ns;
+        ccfg.resolver = resolver;
+        let client = Client::new(ccfg).await.unwrap();
+        let stub: ReviewSvcClient = client.stub();
+        let call = tokio::spawn(async move {
+            stub.hold_with(
+                CallOptions::deadline(Duration::from_secs(30)),
+                "held".to_string(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), svc.hold_started.notified())
+            .await
+            .expect("hold handler did not start");
+        assert!(svc.hold_live.load(Ordering::SeqCst));
+        client.close().await;
+        let res = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("in-flight call did not fail after client close")
+            .unwrap();
+        let err = res.expect_err("closed client call must fail");
+        assert!(
+            matches!(err.code(), StatusCode::Unavailable | StatusCode::Cancelled),
+            "unexpected close error: {err:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), svc.hold_dropped.notified())
+            .await
+            .expect("server handler was not cancelled after client close");
+        assert!(!svc.hold_live.load(Ordering::SeqCst));
+        server.shutdown().await;
+    })
+    .await
+    .expect("IPC close in-flight test timed out");
 }
 
 #[tokio::test]
@@ -688,6 +1024,130 @@ async fn malformed_response_preamble_wakes_pending_streaming_call() {
     .expect("malformed response preamble test timed out");
 }
 
+#[tokio::test]
+async fn trailing_frame_after_status_is_detected_across_tcp_segments_and_reset() {
+    use bytes::Bytes;
+    use fh_rpc::mux::{
+        ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
+    };
+    use fh_rpc::proto::{FrameHeader, FrameType, Status, PROTOCOL_VERSION};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for separate_segment in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.set_nodelay(true).unwrap();
+                let mut cp = [0u8; PREFACE_LEN];
+                sock.read_exact(&mut cp).await.unwrap();
+                let sp = ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256)
+                    .encode();
+                sock.write_all(&sp).await.unwrap();
+                // Wait until the client finished sending its unary request.
+                for _ in 0..16 {
+                    let mut hdr = [0u8; MUX_FRAME_HEADER_LEN];
+                    sock.read_exact(&mut hdr).await.unwrap();
+                    let header = MuxFrameHeader::decode(&hdr).unwrap();
+                    header.validate().unwrap();
+                    let mut payload = vec![0u8; header.payload_len as usize];
+                    if !payload.is_empty() {
+                        sock.read_exact(&mut payload).await.unwrap();
+                    }
+                    if let Ok(MuxFrame::StreamFin { stream_id: 2 }) =
+                        MuxFrame::decode_body(&header, &payload)
+                    {
+                        break;
+                    }
+                }
+                let msg = FrameHeader {
+                    ty: FrameType::Message.as_u8(),
+                    flags: 0,
+                    len: 1,
+                }
+                .encode()
+                .into_iter()
+                .chain(std::iter::once(b'x'))
+                .collect::<Vec<u8>>();
+                let status_payload = Status::ok().encode(64 * 1024).unwrap();
+                let status = FrameHeader {
+                    ty: FrameType::Status.as_u8(),
+                    flags: 0,
+                    len: status_payload.len() as u32,
+                }
+                .encode()
+                .into_iter()
+                .chain(status_payload)
+                .collect::<Vec<u8>>();
+                let trailing = msg.clone();
+                let mut first = msg;
+                first.extend_from_slice(&status);
+                if !separate_segment {
+                    first.extend_from_slice(&trailing);
+                    let frame = MuxFrame::StreamData {
+                        stream_id: 2,
+                        data: Bytes::from(first),
+                    };
+                    sock.write_all(&frame.encode().unwrap()).await.unwrap();
+                } else {
+                    let frame = MuxFrame::StreamData {
+                        stream_id: 2,
+                        data: Bytes::from(first),
+                    };
+                    sock.write_all(&frame.encode().unwrap()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::task::yield_now().await;
+                    let frame = MuxFrame::StreamData {
+                        stream_id: 2,
+                        data: Bytes::from(trailing),
+                    };
+                    sock.write_all(&frame.encode().unwrap()).await.unwrap();
+                }
+                let fin = MuxFrame::StreamFin { stream_id: 2 };
+                sock.write_all(&fin.encode().unwrap()).await.unwrap();
+                // Keep socket open until client resets/releases.
+                let mut buf = [0u8; 128];
+                let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+                let _ = StreamKind::Bidi;
+            });
+
+            let resolver = Arc::new(fh_rpc::StaticResolver::new());
+            resolver.insert("ReviewSvc", vec![addr]);
+            let mut cfg = ClientConfig::default();
+            cfg.transport_mode = TransportMode::Tcp;
+            cfg.resolver = resolver;
+            let client = Client::new(cfg).await.unwrap();
+            let handle = client.handle();
+            let req = handle.encode_request(&"x".to_string()).unwrap();
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.call_unary_bytes(
+                    "ReviewSvc/echo",
+                    req,
+                    CallOptions::deadline(Duration::from_secs(2)),
+                ),
+            )
+            .await
+            .expect("trailing frame client hung");
+            let err = match err {
+                Ok(_) => panic!("trailing frame after STATUS was accepted"),
+                Err(e) => e,
+            };
+            assert_eq!(err.code(), StatusCode::Internal);
+            assert!(
+                err.message()
+                    .is_some_and(|m| m.contains("trailing response frame")),
+                "unexpected trailing error: {err:?}"
+            );
+            client.close().await;
+            server_task.abort();
+        }
+    })
+    .await
+    .expect("TCP trailing frame test timed out");
+}
+
 struct PendingResolver;
 impl fh_rpc::Resolver for PendingResolver {
     fn resolve<'a>(
@@ -756,12 +1216,9 @@ async fn resolver_respects_call_deadline_and_cancel() {
 #[tokio::test]
 async fn streaming_start_wait_for_ready_waits_until_server_starts() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let addr = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        let proxy = TestTcpProxy::bind().await;
         let resolver = Arc::new(fh_rpc::StaticResolver::new());
-        resolver.insert("ReviewSvc", vec![addr]);
+        resolver.insert("ReviewSvc", vec![proxy.addr]);
         let mut cfg = ClientConfig::default();
         cfg.transport_mode = TransportMode::Tcp;
         cfg.resolver = resolver;
@@ -777,14 +1234,23 @@ async fn streaming_start_wait_for_ready_waits_until_server_starts() {
             )
             .await
         });
-        // Advance time so at least one attempt sees the unavailable server.
-        let _ = tokio::time::timeout(Duration::from_millis(40), std::future::pending::<()>()).await;
+        // Wait deterministically until at least one connection attempt has
+        // observed the unavailable server, then route the proxy to a freshly
+        // bound server without any ephemeral port bind/drop race.
+        tokio::time::timeout(Duration::from_secs(2), proxy.wait_first_attempt())
+            .await
+            .expect("streaming wait_for_ready made no initial attempt");
         let svc = Arc::new(ReviewImpl {
             attempts: AtomicUsize::new(0),
             hold_started: Notify::new(),
             hold_release: Notify::new(),
+            hold_live: std::sync::atomic::AtomicBool::new(false),
+            hold_dropped: Notify::new(),
         });
-        let mut server = Server::bind(addr, ServerConfig::default()).await.unwrap();
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default())
+            .await
+            .unwrap();
+        proxy.route_to(server.local_addr());
         register_review_svc(&mut server, ArcImpl(svc)).unwrap();
         let mut stream = tokio::time::timeout(Duration::from_secs(5), waiter)
             .await
@@ -795,6 +1261,7 @@ async fn streaming_start_wait_for_ready_waits_until_server_starts() {
         assert_eq!(msg, 14);
         client.close().await;
         server.shutdown().await;
+        proxy.abort();
     })
     .await
     .expect("streaming wait_for_ready test timed out");

@@ -22,6 +22,29 @@ impl<'ast> Visit<'ast> for ElidedLifetimeDetector {
     }
 }
 
+struct InputLifetimeCollector {
+    seen: Vec<Ident>,
+}
+
+impl InputLifetimeCollector {
+    fn new() -> Self {
+        InputLifetimeCollector { seen: Vec::new() }
+    }
+
+    fn push(&mut self, ident: Ident) {
+        if ident != "_" && !self.seen.contains(&ident) {
+            self.seen.push(ident);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for InputLifetimeCollector {
+    fn visit_lifetime(&mut self, l: &'ast syn::Lifetime) {
+        self.push(l.ident.clone());
+        visit::visit_lifetime(self, l);
+    }
+}
+
 struct ReplaceLifetime {
     fresh: Ident,
 }
@@ -376,29 +399,42 @@ fn parse_method(
             elider.visit_type_mut(&mut pat.ty);
         }
     }
+    // Collect only lifetimes that actually occur in the input parameter types;
+    // declared-but-unused lifetimes (e.g. `<'a, 'b>` with only `Doc<'_>`)
+    // must not affect output elision.
+    let mut input_lifetimes = InputLifetimeCollector::new();
+    for arg in &norm.sig.inputs {
+        if let FnArg::Typed(pat) = arg {
+            input_lifetimes.visit_type(&pat.ty);
+        }
+    }
     let mut ret_detector = ElidedLifetimeDetector { found: false };
     ret_detector.visit_type(&orig_ret);
     let mut orig_ret_for_bound = orig_ret;
     if ret_detector.found {
-        let total_input_lifetimes = elider.created.len() + method_lifetimes.len();
-        if total_input_lifetimes == 1 {
-            let ident = if let Some(created) = elider.created.first() {
-                created.ident.clone()
-            } else {
-                method_lifetimes[0].ident.clone()
-            };
+        if input_lifetimes.seen.len() == 1 {
+            let ident = input_lifetimes.seen[0].clone();
             replace_lifetimes_in_type(&mut orig_ret_for_bound, &ident);
         } else {
             elider.visit_type_mut(&mut orig_ret_for_bound);
         }
     }
-    for lt in &elider.created {
-        norm.sig
-            .generics
-            .params
-            .push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(
-                lt.clone(),
-            )));
+    // Rust requires lifetime generic parameters before type/const parameters;
+    // insert synthetic lifetimes after existing lifetime params (if any).
+    if !elider.created.is_empty() {
+        let mut params: Vec<syn::GenericParam> =
+            norm.sig.generics.params.clone().into_iter().collect();
+        let insert_at = params
+            .iter()
+            .take_while(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+            .count();
+        for (idx, lt) in elider.created.iter().enumerate() {
+            params.insert(
+                insert_at + idx,
+                syn::GenericParam::Lifetime(syn::LifetimeParam::new(lt.clone())),
+            );
+        }
+        norm.sig.generics.params = params.into_iter().collect();
     }
     // Ensure the future is Send. RPITIT captures the method's lifetime
     // parameters; adding an artificial `+ 'a` bound here would incorrectly
@@ -942,4 +978,52 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
         #generated_module
     };
     expanded.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::ToTokens;
+    use syn::parse_quote;
+
+    #[test]
+    fn unused_explicit_lifetimes_do_not_change_output_elision() {
+        let method: TraitItemFn = parse_quote! {
+            async fn m<'a, 'b>(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
+        };
+        let parsed = parse_method(&method, "Svc", &[]).unwrap();
+        let text = parsed.normalized.to_token_stream().to_string();
+        assert!(
+            text.contains("req : Doc < '__fh_rpc_a >"),
+            "unexpected normalized signature: {text}"
+        );
+        assert!(
+            text.contains("Result < Doc < '__fh_rpc_a > , RpcError >"),
+            "output must reuse the sole input lifetime: {text}"
+        );
+        // Only one synthetic lifetime is needed; unused 'a/'b are preserved.
+        assert!(!text.contains("__fh_rpc_a1"), "{text}");
+    }
+
+    #[test]
+    fn synthetic_lifetimes_precede_type_and_const_generics() {
+        let type_method: TraitItemFn = parse_quote! {
+            async fn m<T>(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
+        };
+        let parsed = parse_method(&type_method, "Svc", &[]).unwrap();
+        let text = parsed.normalized.to_token_stream().to_string();
+        assert!(
+            text.contains("fn m < '__fh_rpc_a , T >"),
+            "lifetime must precede type generics: {text}"
+        );
+        let const_method: TraitItemFn = parse_quote! {
+            async fn m<const N: usize>(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
+        };
+        let parsed = parse_method(&const_method, "Svc", &[]).unwrap();
+        let text = parsed.normalized.to_token_stream().to_string();
+        assert!(
+            text.contains("fn m < '__fh_rpc_a , const N : usize >"),
+            "lifetime must precede const generics: {text}"
+        );
+    }
 }

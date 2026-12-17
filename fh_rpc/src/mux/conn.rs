@@ -583,20 +583,26 @@ struct DecompressionBudget {
 }
 
 impl DecompressionBudget {
-    fn try_reserve(&self, want: usize) -> Option<usize> {
+    /// Reserve an exact memory charge while keeping `wire_live` (currently
+    /// buffered/parsed-but-uncredited wire bytes) plus all live decompression
+    /// reservations within `conn_recv_window`.
+    fn try_reserve_exact(&self, want: usize, wire_live: usize) -> Option<usize> {
+        if want == 0 || wire_live >= self.limit {
+            return None;
+        }
+        let cap = self.limit - wire_live;
         loop {
             let cur = self.inflight.load(Ordering::Acquire);
-            let avail = self.limit.saturating_sub(cur);
-            if avail == 0 || want == 0 {
+            let next = cur.checked_add(want)?;
+            if next > cap {
                 return None;
             }
-            let reserve = want.min(avail);
             if self
                 .inflight
-                .compare_exchange(cur, cur + reserve, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                return Some(reserve);
+                return Some(want);
             }
         }
     }
@@ -610,6 +616,7 @@ impl DecompressionBudget {
 
 struct DecompressedOwner {
     data: Vec<u8>,
+    charge: usize,
     budget: Arc<DecompressionBudget>,
 }
 
@@ -621,7 +628,7 @@ impl AsRef<[u8]> for DecompressedOwner {
 
 impl Drop for DecompressedOwner {
     fn drop(&mut self) {
-        self.budget.release(self.data.len());
+        self.budget.release(self.charge);
     }
 }
 
@@ -715,6 +722,7 @@ impl MuxConn {
         frame: Frame,
         limits: &FrameLimits,
         max_window_payload: usize,
+        wire_live: usize,
     ) -> Result<Frame, RpcError> {
         if frame.ty != FrameType::Message.as_u8() && frame.ty != FrameType::Status.as_u8() {
             return Ok(frame);
@@ -741,18 +749,32 @@ impl MuxConn {
                     .with_message("decompressed payload exceeds receive window"),
             );
         }
-        // Reserve the maximum possible decompressed size against the
-        // connection-level memory budget before allocating. The reservation is
-        // shrunk to the actual output size (and released when the payload's
-        // Bytes owner is dropped), so live decompressed payloads across all
-        // streams on this connection cannot exceed conn_recv_window.
-        let Some(reserved) = self.decompression_budget.try_reserve(max_output) else {
+        // Reserve the maximum possible output, decoder workspace and the
+        // still-live compressed input against the connection-level memory
+        // budget, additionally accounting for wire bytes already buffered in
+        // the connection window. The reservation is shrunk to the final output
+        // capacity (and released when the payload's Bytes owner is dropped).
+        let workspace = proto::compression::decompression_workspace(algorithm, max_output);
+        let input_len = frame.payload.len();
+        let Some(charge) = max_output
+            .checked_add(workspace)
+            .and_then(|v| v.checked_add(input_len))
+        else {
             return Err(
                 RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
                     .with_message("decompressed payload exceeds connection receive window budget"),
             );
         };
-        let payload = match proto::compression::decompress(algorithm, &frame.payload, reserved) {
+        let Some(reserved) = self
+            .decompression_budget
+            .try_reserve_exact(charge, wire_live)
+        else {
+            return Err(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("decompressed payload exceeds connection receive window budget"),
+            );
+        };
+        let payload = match proto::compression::decompress(algorithm, &frame.payload, max_output) {
             Ok(payload) => payload,
             Err(e) => {
                 self.decompression_budget.release(reserved);
@@ -780,14 +802,24 @@ impl MuxConn {
                     .with_message("decompressed payload exceeds reservation"),
             );
         }
-        let actual = payload.len();
-        self.decompression_budget.release(reserved - actual);
-        if actual == 0 {
-            self.decompression_budget.release(actual);
+        let mut payload = payload;
+        if payload.capacity() > payload.len() {
+            payload.shrink_to_fit();
+        }
+        if payload.is_empty() {
+            self.decompression_budget.release(reserved);
             return Ok(Frame::new(frame.ty, 0, Bytes::new()));
+        }
+        // Charge the actual allocated output capacity; release the rest of
+        // the temporary workspace/input/over-reservation immediately.
+        let held = payload.capacity().min(reserved);
+        let release_now = reserved.saturating_sub(held);
+        if release_now > 0 {
+            self.decompression_budget.release(release_now);
         }
         let owner = DecompressedOwner {
             data: payload,
+            charge: held,
             budget: Arc::clone(&self.decompression_budget),
         };
         Ok(Frame::new(frame.ty, 0, Bytes::from_owner(owner)))
@@ -1393,10 +1425,61 @@ impl MuxConn {
         }
     }
 
-    fn remove_failed_stream(&self, id: u64) {
-        let mut st = lock(&self.state);
-        st.streams.remove(&id);
-        MuxConn::record_completed(&mut st, id);
+    fn remove_failed_stream(self: &Arc<Self>, id: u64) {
+        let mut cancel = None;
+        let mut waker = None;
+        let mut reset = None;
+        let mut buffered = 0u32;
+        {
+            let mut st = lock(&self.state);
+            if let Some(mut stream) = st.streams.remove(&id) {
+                buffered = stream.recv_window.buffered();
+                waker = stream.recv_waker.take();
+                cancel = stream.cancel.take();
+                if stream.opened && !stream.terminal() {
+                    let code = stream
+                        .reset
+                        .or(stream.stop_sending)
+                        .unwrap_or(proto::reset_code::CANCELLED);
+                    stream.reset = Some(code);
+                    reset = Some((code, stream.kind));
+                }
+                stream.recv_window.discard();
+                stream.recv_buf.clear();
+                stream.assembler = FrameAssembler::default();
+                st.conn_recv_available = st
+                    .conn_recv_available
+                    .saturating_add(buffered)
+                    .min(st.local_conn_recv_window);
+            }
+            buffered = buffered.saturating_add(take_conn_credit_locked(&mut st, true));
+            MuxConn::record_completed(&mut st, id);
+        }
+        if let Some(h) = cancel {
+            h.cancel();
+        }
+        if let Some(w) = waker {
+            w.wake();
+        }
+        self.notify.notify_waiters();
+        if let Some((code, kind)) = reset {
+            self.enqueue_control_sync(MuxFrame::StreamReset {
+                stream_id: id,
+                error_code: code,
+            });
+            if kind == StreamKind::Bidi {
+                self.enqueue_control_sync(MuxFrame::StopSending {
+                    stream_id: id,
+                    error_code: code,
+                });
+            }
+        }
+        if buffered > 0 {
+            self.enqueue_control_sync(MuxFrame::WindowUpdate {
+                stream_id: 0,
+                increment: buffered,
+            });
+        }
     }
 
     fn commit_credit(credit: &mut Option<&mut CreditGuard>) {
@@ -1730,7 +1813,8 @@ fn allocate_stream_locked(
     if let Some(last) = st.goaway_last_accepted {
         if chosen > last {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("peer sent GOAWAY; new streams refused"));
+                .with_message("peer sent GOAWAY; new streams refused")
+                .mark_pre_send());
         }
     }
     st.local_next_stream_id = if chosen >= u64::MAX - 2 {
@@ -1957,14 +2041,15 @@ impl MuxConnection {
         drop_deadline: Option<tokio::time::Instant>,
     ) -> Result<Arc<MuxStream>, RpcError> {
         let _open_guard = self.inner.open_lock.lock().await;
-        let id = allocate_stream(&self.inner, kind)?;
+        let id = allocate_stream(&self.inner, kind).map_err(|e| e.mark_pre_send())?;
         let mut open_guard = OpenStreamGuard::new(Arc::clone(&self.inner), id);
         self.inner
             .enqueue_control(MuxFrame::StreamOpen {
                 stream_id: id,
                 kind,
             })
-            .await?;
+            .await
+            .map_err(|e| e.mark_pre_send())?;
         {
             let mut st = lock(&self.inner.state);
             if let Some(s) = st.streams.get_mut(&id) {
@@ -1999,7 +2084,7 @@ impl MuxConnection {
             }
         }
         let open_lock = self.inner.open_lock.lock().await;
-        let id = allocate_stream(&self.inner, kind)?;
+        let id = allocate_stream(&self.inner, kind).map_err(|e| e.mark_pre_send())?;
         let stream = Arc::new(MuxStream {
             conn: self.clone(),
             id,
@@ -2186,12 +2271,13 @@ impl MuxConnection {
         let (id, chunk_limit, mut guard) = {
             let mut st = lock(&self.inner.state);
             if let Some(err) = st.closed.clone() {
-                return Err(err);
+                return Err(err.mark_pre_send());
             }
             if total > st.peer_initial_stream_window.min(st.conn_send_credit) as usize {
                 return Ok(OpenBatch::Fallback(payload_frames));
             }
-            let id = allocate_stream_locked(&mut st, self.inner.is_client, kind)?;
+            let id = allocate_stream_locked(&mut st, self.inner.is_client, kind)
+                .map_err(|e| e.mark_pre_send())?;
             match reserve_stream_credit(&mut st, id, total, finish) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2202,7 +2288,7 @@ impl MuxConnection {
                 Err(err) => {
                     drop(st);
                     self.inner.remove_failed_stream(id);
-                    return Err(err);
+                    return Err(err.mark_pre_send());
                 }
             }
             let chunk_limit = st.max_mux_frame_payload.max(1);
@@ -2263,7 +2349,7 @@ impl MuxConnection {
                 }
                 Err(err) => {
                     self.inner.remove_failed_stream(id);
-                    Err(err)
+                    Err(err.mark_pre_send())
                 }
             };
         }
@@ -2326,7 +2412,7 @@ impl MuxConnection {
             }
             Err(err) => {
                 self.inner.remove_failed_stream(id);
-                Err(err)
+                Err(err.mark_pre_send())
             }
         }
     }
@@ -2587,13 +2673,6 @@ impl MuxStream {
             .unwrap_or(true)
     }
 
-    pub(crate) fn has_pending_inbound(&self) -> bool {
-        let st = lock(&self.conn.inner.state);
-        st.streams.get(&self.id).is_some_and(|s| {
-            !s.recv_buf.is_empty() || s.assembler.queued > 0 || s.assembler.header.is_some()
-        })
-    }
-
     fn is_opened(&self) -> bool {
         let st = lock(&self.conn.inner.state);
         st.streams
@@ -2607,7 +2686,7 @@ impl MuxStream {
         let mut cancel_now = closed;
         if !closed {
             if let Some(stream) = st.streams.get_mut(&self.id) {
-                if stream.reset.is_some() {
+                if stream.reset.is_some() || stream.stop_sending.is_some() {
                     cancel_now = true;
                 } else {
                     stream.cancel = Some(handle.clone());
@@ -3271,7 +3350,7 @@ impl MuxStream {
     /// awaiting. Returns `Ok(Some(Some(frame)))`, `Ok(Some(None))` for EOF,
     /// or `Ok(None)` when more socket data is needed.
     pub fn try_read_frame(&self, limits: &FrameLimits) -> Result<Option<Option<Frame>>, RpcError> {
-        let mut to_decompress: Option<(Frame, usize)> = None;
+        let mut to_decompress: Option<(Frame, usize, usize)> = None;
         let (result, stream_update, conn_update) = {
             let mut st = lock(&self.conn.inner.state);
             let stream_limit = st
@@ -3303,7 +3382,11 @@ impl MuxStream {
                             // tiny compressed frame cannot expand beyond the
                             // receiver's memory budget.
                             let cap = stream_limit.saturating_sub(FrameHeader::LEN);
-                            to_decompress = Some((frame, cap));
+                            let wire_live = st
+                                .local_conn_recv_window
+                                .saturating_sub(st.conn_recv_available)
+                                as usize;
+                            to_decompress = Some((frame, cap, wire_live));
                             (Ok(None), stream_update, conn_update)
                         }
                         ParseStep::Eof => (Ok(Some(None)), None, 0),
@@ -3354,11 +3437,11 @@ impl MuxStream {
                     increment: inc,
                 });
         }
-        if let Some((frame, cap)) = to_decompress {
+        if let Some((frame, cap, wire_live)) = to_decompress {
             let frame = self
                 .conn
                 .inner
-                .decompress_stream_frame(frame, limits, cap)?;
+                .decompress_stream_frame(frame, limits, cap, wire_live)?;
             return Ok(Some(Some(frame)));
         }
         result
@@ -4783,6 +4866,205 @@ mod tests {
         assert_eq!(frame.payload.as_ref(), b"forward");
         inbound.release().await;
         outbound.release().await;
+        drop(client_conn);
+        drop(server_conn);
+    }
+
+    #[test]
+    fn decompression_budget_accounts_wire_floor_and_release() {
+        let budget = DecompressionBudget {
+            limit: 100,
+            inflight: AtomicUsize::new(0),
+        };
+        assert!(budget.try_reserve_exact(80, 30).is_none());
+        assert_eq!(budget.try_reserve_exact(60, 30), Some(60));
+        assert!(budget.try_reserve_exact(11, 30).is_none());
+        assert!(budget.try_reserve_exact(10, 40).is_none());
+        budget.release(60);
+        assert_eq!(budget.try_reserve_exact(100, 0), Some(100));
+        budget.release(100);
+        assert_eq!(budget.inflight.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "compression-gzip")]
+    #[tokio::test]
+    async fn decompression_budget_exhaustion_and_release_with_live_payloads() {
+        use crate::config::{CompressionAlgorithm, CompressionConfig};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let server_sock = accept.await.unwrap();
+        let mut pref =
+            ConnectionPreface::new(PROTOCOL_VERSION, 64 * 1024, 128 * 1024, 256).encode();
+        pref[6..8].copy_from_slice(&crate::mux::PREFACE_FLAG_COMPRESS_GZIP.to_le_bytes());
+        let peer = ConnectionPreface::decode(&pref).unwrap();
+        let cfg = crate::config::MuxConfig {
+            conn_recv_window: 128 * 1024,
+            stream_recv_window: 64 * 1024,
+            compression: CompressionConfig {
+                enabled: true,
+                algorithm: CompressionAlgorithm::Gzip,
+                threshold: 1,
+            },
+            ..Default::default()
+        };
+        let (client_tx, _client_rx) = incoming_stream_channel(16);
+        let (server_tx, _server_rx) = incoming_stream_channel(16);
+        let client_conn = MuxConnection::start(client_sock, &cfg, &peer, true, client_tx, false);
+        let server_conn = MuxConnection::start(server_sock, &cfg, &peer, false, server_tx, false);
+
+        let data = vec![b'a'; 20 * 1024];
+        let compressed = proto::compression::compress(CompressionAlgorithm::Gzip, &data).unwrap();
+        let make_frame = || {
+            Frame::new(
+                FrameType::Message.as_u8(),
+                FRAME_FLAG_COMPRESSED,
+                Bytes::from(compressed.clone()),
+            )
+        };
+        let limits = FrameLimits::new(64 * 1024 * 1024, 64 * 1024);
+        let cap = data.len();
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            live.push(
+                server_conn
+                    .inner
+                    .decompress_stream_frame(make_frame(), &limits, cap, 0)
+                    .expect("live payload should fit budget"),
+            );
+        }
+        let err = server_conn
+            .inner
+            .decompress_stream_frame(make_frame(), &limits, cap, 0)
+            .expect_err("fourth live payload must exhaust connection budget");
+        assert_eq!(err.code(), StatusCode::ResourceExhausted);
+        // Wire bytes already occupying the connection window also reduce the
+        // available decompression budget.
+        drop(live.pop());
+        drop(live.pop());
+        let err = server_conn
+            .inner
+            .decompress_stream_frame(make_frame(), &limits, cap, 100 * 1024)
+            .expect_err("wire floor must reduce available decompression budget");
+        assert_eq!(err.code(), StatusCode::ResourceExhausted);
+        // Dropping remaining payloads releases the reservation.
+        drop(live);
+        let frame = server_conn
+            .inner
+            .decompress_stream_frame(make_frame(), &limits, cap, 0)
+            .expect("budget should be released after drops");
+        assert_eq!(frame.payload.as_ref(), data.as_slice());
+        drop(frame);
+        drop(client_conn);
+        drop(server_conn);
+    }
+
+    #[tokio::test]
+    async fn attach_cancel_observes_already_received_stop_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let server_sock = accept.await.unwrap();
+        let peer = ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256);
+        let cfg = crate::config::MuxConfig::default();
+        let (client_tx, _client_rx) = incoming_stream_channel(256);
+        let (server_tx, mut server_rx) = incoming_stream_channel(256);
+        let client_conn = MuxConnection::start(client_sock, &cfg, &peer, true, client_tx, false);
+        let server_conn = MuxConnection::start(server_sock, &cfg, &peer, false, server_tx, false);
+
+        let outbound = client_conn.open_stream(StreamKind::Bidi).await.unwrap();
+        let inbound = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .expect("inbound stream open timed out")
+            .expect("inbound stream missing");
+        outbound
+            .stop_sending(proto::reset_code::UNIMPLEMENTED)
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if inbound.stop_sending_code().is_some() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("STOP_SENDING not received");
+
+        let (handle, token) = crate::cancel::CancelToken::new();
+        inbound.attach_cancel(handle);
+        tokio::time::timeout(Duration::from_secs(2), token.cancelled())
+            .await
+            .expect("attach_cancel ignored prior STOP_SENDING");
+        drop(outbound);
+        drop(inbound);
+        drop(client_conn);
+        drop(server_conn);
+    }
+
+    #[tokio::test]
+    async fn remove_failed_stream_returns_buffered_and_pending_credit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client_sock = TcpStream::connect(addr).await.unwrap();
+        let server_sock = accept.await.unwrap();
+        let peer = ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256);
+        let cfg = crate::config::MuxConfig::default();
+        let (client_tx, _client_rx) = incoming_stream_channel(256);
+        let (server_tx, mut server_rx) = incoming_stream_channel(256);
+        let client_conn = MuxConnection::start(client_sock, &cfg, &peer, true, client_tx, false);
+        let server_conn = MuxConnection::start(server_sock, &cfg, &peer, false, server_tx, false);
+
+        let outbound = client_conn.open_stream(StreamKind::Bidi).await.unwrap();
+        let inbound = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .expect("inbound stream open timed out")
+            .expect("inbound stream missing");
+        let window = cfg.conn_recv_window;
+        let credit_before = client_conn.inner.state.lock().unwrap().conn_send_credit;
+        outbound
+            .send_bytes(Bytes::from(vec![0u8; 100]))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let buffered = {
+                    let st = server_conn.inner.state.lock().unwrap();
+                    st.streams
+                        .get(&inbound.id)
+                        .is_some_and(|s| s.recv_window.buffered() == 100)
+                };
+                if buffered {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("data not buffered");
+        server_conn.inner.remove_failed_stream(inbound.id);
+        {
+            let st = server_conn.inner.state.lock().unwrap();
+            assert!(!st.streams.contains_key(&inbound.id));
+            assert!(st.completed.contains_key(&inbound.id));
+            assert_eq!(st.conn_recv_available, window);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client_conn.inner.state.lock().unwrap().conn_send_credit == credit_before {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection credit not returned after failed stream removal");
+        drop(outbound);
+        drop(inbound);
         drop(client_conn);
         drop(server_conn);
     }

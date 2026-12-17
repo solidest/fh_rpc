@@ -508,7 +508,11 @@ async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear
         let drained: Vec<_> = {
             let current = entry.pending();
             let mut pending = lock(&current);
-            pending.drain().map(|(_, item)| item.tx).collect()
+            pending
+                .drain_pending()
+                .into_iter()
+                .map(|item| item.tx)
+                .collect()
         };
         for tx in drained {
             let _ = tx.send(Err(RpcError::new(
@@ -862,6 +866,31 @@ impl ClientHandle {
             }
         };
         let suppress_span = !record_health;
+        // If the caller drops this future (timeout/select/abort) while the
+        // selected attempt is in flight, release any half-open probe slot tied
+        // to this pick token instead of leaking it until its lease expires.
+        struct UnaryPickGuard<'a> {
+            inner: &'a ClientInner,
+            entry: Arc<EndpointEntry>,
+            token: u64,
+            armed: bool,
+        }
+        impl Drop for UnaryPickGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&self.entry, self.token);
+                }
+            }
+        }
+        let mut pick_guard = UnaryPickGuard {
+            inner: &self.inner,
+            entry: Arc::clone(&entry),
+            token: pick_token,
+            armed: record_health,
+        };
         let result = match kind {
             TransportKind::Tcp => {
                 call::unary_tcp(&self.inner, &entry, route, req, opts, suppress_span).await
@@ -878,6 +907,7 @@ impl ClientHandle {
                 }
             }
         };
+        pick_guard.armed = false;
         if record_health {
             let outcome = result.as_ref().map(|_| ()).map_err(|e| e.clone());
             self.inner

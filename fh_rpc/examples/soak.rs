@@ -134,16 +134,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(which.as_str(), "tcp" | "ipc" | "both") {
         return Err(format!("unsupported --transport value: {which}").into());
     }
+    #[cfg(not(feature = "ipc"))]
+    if which == "ipc" || which == "both" {
+        return Err(format!("--transport {which} requires the `ipc` feature").into());
+    }
     if which == "tcp" || which == "both" {
         run_transport("tcp", TransportMode::Tcp, iterations).await?;
     }
     #[cfg(feature = "ipc")]
     if which == "ipc" || which == "both" {
         run_transport("ipc", TransportMode::Ipc, iterations).await?;
-    }
-    #[cfg(not(feature = "ipc"))]
-    if which == "ipc" || which == "both" {
-        return Err(format!("--transport {which} requires the `ipc` feature").into());
     }
     Ok(())
 }

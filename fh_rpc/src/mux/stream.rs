@@ -110,14 +110,17 @@ impl StreamLifecycle {
         prev
     }
 
-    /// Apply STOP_SENDING, which halts local sending.
+    /// Apply STOP_SENDING, which halts local sending only. The receive
+    /// direction remains readable until FIN/RESET (DESIGN 6.9.1).
     pub fn on_stop_sending(&mut self, code: u32) {
         if self.stop_sending.is_none() {
             self.stop_sending = Some(code);
         }
-        if self.reset.is_none() {
-            self.reset = Some(code);
-        }
+    }
+
+    /// Error code received via STOP_SENDING, if any.
+    pub fn stop_sending_code(&self) -> Option<u32> {
+        self.stop_sending
     }
 
     /// Whether the stream is fully terminated (both directions closed or reset).
@@ -183,11 +186,19 @@ mod tests {
     }
 
     #[test]
-    fn stop_sending_stops_send_and_resets() {
+    fn stop_sending_stops_send_and_keeps_receiving() {
         let mut s = StreamLifecycle::new(StreamKind::Bidi);
         s.on_stop_sending(0x02);
-        assert_eq!(s.reset_code(), Some(0x02));
+        assert_eq!(s.stop_sending_code(), Some(0x02));
+        assert_eq!(s.reset_code(), None);
+        assert!(!s.is_reset());
+        assert_eq!(s.phase(), StreamPhase::Open);
         assert!(!s.can_send_data());
+        assert!(s.can_recv_data());
+        assert!(!s.is_terminal());
+        assert!(s.on_remote_fin());
+        assert_eq!(s.phase(), StreamPhase::HalfClosedRemote);
+        assert!(!s.can_recv_data());
     }
 
     #[test]

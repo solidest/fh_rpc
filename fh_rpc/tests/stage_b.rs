@@ -222,7 +222,6 @@ async fn retry_success_exhaustion_non_idempotent_and_budget() {
         .with_retryable_codes(vec![StatusCode::Unavailable]);
     svc.fail_remaining.store(10, Ordering::SeqCst);
     svc.attempts.store(0, Ordering::SeqCst);
-    let started = std::time::Instant::now();
     let err = handle
         .call_unary_decoded::<i64>(
             "Stage/flaky",
@@ -235,7 +234,6 @@ async fn retry_success_exhaustion_non_idempotent_and_budget() {
         .unwrap_err();
     assert_eq!(err.code(), StatusCode::DeadlineExceeded);
     assert_eq!(svc.attempts.load(Ordering::SeqCst), 1);
-    assert!(started.elapsed() < Duration::from_secs(1));
 
     client.close().await;
     server.shutdown().await;

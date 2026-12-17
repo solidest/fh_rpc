@@ -845,8 +845,17 @@ impl ServerCall {
                 res
             }
         };
-        if res.is_err() {
-            let reset = crate::proto::reset_code_for_status(status.code);
+        if let Err(err) = &res {
+            // Choose the abort reset code from the actual send failure rather
+            // than the STATUS code being sent: OK/business statuses whose
+            // terminal frame could not be delivered are internal transport
+            // failures, not protocol errors.
+            let reset = match err.code() {
+                StatusCode::Cancelled => crate::proto::reset_code::CANCELLED,
+                StatusCode::DeadlineExceeded => crate::proto::reset_code::DEADLINE_EXCEEDED,
+                StatusCode::ResourceExhausted => crate::proto::reset_code::MESSAGE_TOO_LARGE,
+                _ => crate::proto::reset_code::INTERNAL,
+            };
             self.abort_response(reset).await;
         }
         res

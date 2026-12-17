@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.17（2026-12-17，第六轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
-| 对应需求 | PRD v1.27 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.26（4.5、6.10、6.11、12.1、12.4、18、19） |
+| 报告版本 | 6.18（2026-12-17，第七轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
+| 对应需求 | PRD v1.28 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.27（4.5、6.10、6.11、12.1、12.4、18、19） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -45,7 +45,7 @@ cargo run --release --example alloc_probe --all-features
 `scripts/bench_gate.py` 的固定预算：
 
 - 空闲端点（`server_idle_bytes + client_idle_bytes`）< 256 KiB（262144 B）；
-- 稳态每调用总堆分配：TCP ≤ 15 次，IPC ≤ 20 次（框架调用状态口径 ≤ 2 次见 §4.4；当前实测 ~14.63 / ~16.04）；
+- 稳态每调用总堆分配：TCP ≤ 15 次，IPC ≤ 20 次（框架调用状态口径 ≤ 2 次见 §4.4；当前实测 ~14.63 / ~16.09）；
 - IPC 活跃 slot 内存（客户端+服务端，每新增并发槽位）≤ 4 MiB；
 - 空闲 CPU（建立连接/通道并预热后 1.5 s 采样窗口）≤ 2.0%；
 - 回归容差：默认重复 3 次取各项中位数；基线 1–100 µs 的微基准：延迟使用 25% 相对容差或 8 µs 绝对抖动下限（绝对部分封顶 40%），吞吐仅使用 25% 相对容差；<1 µs（codec）与 ≥100 µs 指标使用 15%；硬预算不因噪声容差放宽。
@@ -56,7 +56,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 ## 3. 实测结果与判定（当前口径：阶段 C 复测，3 次中位数；历史轮次记录见 §3.2–§3.5）
 
-| 指标 | PRD 6.1 达标线 | 实测（6.17 当前口径，p50/3 次中位数） | 判定 |
+| 指标 | PRD 6.1 达标线 | 实测（6.18 当前口径，p50/3 次中位数） | 判定 |
 |---|---|---|---|
 | 一元热路径延迟（回环 TCP，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~31.7 µs | 达标 |
 | 一元热路径延迟（同主机 IPC，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~14.7 µs | 达标 |
@@ -81,21 +81,21 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 | 流式吞吐（IPC 客户端流 8×4 KiB，预编码） | ≥ 500 MB/s | ~2.08 GB/s（~1.94 GiB/s） | 达标 |
 | 流式吞吐（IPC 客户端流 8×64 KiB） | ≥ 500 MB/s | ~7.81 GB/s（~7.27 GiB/s） | 达标 |
 | 编解码开销（FhBin enc+dec vs fh_data） | ≥ 80% 自身基准 | `codec/rpc_encode` ~102.7% / `codec/rpc_decode` ~97.4%（相对直接 fh_data 路径） | 达标 |
-| 空闲端点内存（TCP-only，计数分配器存活字节） | < 256 KB | Server ~2.38 KB + Client ~12.36 KB ≈ 14.74 KB（14.39 KiB） | 达标 |
-| 空闲端点内存（启用 IPC，服务端+客户端） | < 256 KB | Server ~162.3 KB + Client ~9.2 KB ≈ 171.5 KB（171,520 B；`max_inbox_publishers=32`） | 达标 |
-| IPC 活跃 slot 内存（每新增并发调用 slot，客户端+服务端） | ≤ 4 MiB（阶段门禁） | ~4.149 MB（4,149,429 B ≈ 3.96 MiB；阶段 C 目标 ≤3 MB 未达，见 §3.6/§4.2） | 达标（门禁内） |
+| 空闲端点内存（TCP-only，计数分配器存活字节） | < 256 KB | Server ~2.38 KB + Client ~12.46 KB ≈ 14.84 KB（14.50 KiB） | 达标 |
+| 空闲端点内存（启用 IPC，服务端+客户端） | < 256 KB | Server ~162.3 KB + Client ~9.35 KB ≈ 171.6 KB（171,624 B；`max_inbox_publishers=32`） | 达标 |
+| IPC 活跃 slot 内存（每新增并发调用 slot，客户端+服务端） | ≤ 4 MiB（阶段门禁） | ~4.150 MB（4,149,702 B ≈ 3.96 MiB；阶段 C 目标 ≤3 MB 未达，见 §3.6/§4.2） | 达标（门禁内） |
 | 空闲 CPU（TCP / IPC，1.5 s 采样窗口） | ≤ 2.0%（阶段门禁） | ~0.00% / ~0.00–0.66% | 达标 |
 | 每在途调用额外分配（框架调用状态口径） | ≤ 2 次 | `Box::pin` 分发 future 1 次；流式路径额外 `Arc<CallState>` 1 次 | 设计满足 |
-| 每在途调用总堆分配（`alloc_probe`，阶段门禁） | TCP ≤ 15 / IPC ≤ 20 次 | TCP ~14.63 次（净 ~181.7 B）；IPC ~16.04 次（净 ~4.8 B；含第五/六轮整改新增调用状态与 IPC 借用上限自适应复制路径） | 达标 |
+| 每在途调用总堆分配（`alloc_probe`，阶段门禁） | TCP ≤ 15 / IPC ≤ 20 次 | TCP ~14.63 次（净 ~181.7 B）；IPC ~16.09 次（净 ~73.5 B；含第五/六轮及七轮整改新增调用状态与 IPC 借用上限自适应复制路径） | 达标 |
 
 ### 3.1 分配尺寸分桶（`alloc_probe`，次/调用）
 
 | 传输 | ≤32 B | ≤64 B | ≤128 B | ≤256 B | ≤512 B | ≤1 KiB | ≤4 KiB | ≤16 KiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | TCP | 4.00 | 4.23 | 1.04 | 2.04 | 1.24 | 0.04 | 0.02 | 2.02 |
-| IPC | 5.00 | 0.01 | 7.01 | 2.01 | 1.01 | 0.00 | 0.00 | 1.00 |
+| IPC | 5.00 | 0.02 | 7.02 | 2.02 | 1.02 | 0.01 | 0.00 | 1.00 |
 
-分桶行合计与主表一致（TCP 14.63、IPC 16.04 次/调用）；IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B）加客户端 `CallState`/`IpcClientResources`、服务端 `CallShared`、用户分发 future `Box::pin`（约 8 KiB）与借用上限触发的自适应复制缓冲；`ServerCallControl` 已按 slot 复用不再计入每调用分配。
+分桶行合计与主表一致（TCP 14.63、IPC 16.09 次/调用）；IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B）加客户端 `CallState`/`IpcClientResources`、服务端 `CallShared`、用户分发 future `Box::pin`（约 8 KiB）与借用上限触发的自适应复制缓冲；`ServerCallControl` 已按 slot 复用不再计入每调用分配。
 
 ### 3.2 历史对比（v5.0 与 6.11，非当前基线；当前数值见 §3 主表与 §3.6）
 
@@ -139,7 +139,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 - **C2 TCP 热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），并保留既有单帧快写/分散写/批量写；TCP 顺序一元当前 ~31–34 µs（bare tokio 回环 ping-pong 约 19.4 µs，偏差仍记录于 §4.1，PRD 保留显式 waiver）；流式验收按评审裁决采用 `send_batch`/预编码批量口径（均 ≥500 MB/s）。
 - **C3 IPC 空闲 CPU**：采用分层指数退避（控制循环上限 256 ms、槽位接受循环上限 128 ms、接受循环上限 32/100 ms）并保留短活跃窗口；`alloc_probe` 空闲 CPU 实测 **0.00%**（≤0.2% 阶段目标），IPC 现有集成测试全部通过。
-- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.63** / IPC **14.04**（阶段 C 值，第六轮当前 IPC 为 16.04，见 §3 主表；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
+- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.63** / IPC **14.04**（阶段 C 值，第七轮当前 IPC 为 16.09，见 §3 主表；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
 - **C5 跨平台基线**：`scripts/bench_gate.py` 支持按平台标签解析 `target/bench_baseline.json` / `FH_BENCH_BASELINE` / 受控 `benchmarks/baselines/<platform>.json`（当前仅实测的 `darwin-arm64.json` 与 `README.md` 环境快照模板；`--save-baseline` 默认写入 `target/`，不覆盖受控基线），CI 按 runner 缓存并首次在非 PR 运行测量生成 Linux 基线，PR 运行使用 `--soft` 输出相对回归告警，主干/定时任务保持硬门禁；绝对目标/预算/编解码比例在所有运行中保持硬失败。
 - **第五轮评审整改后复测（2026-12-17）**：`python3 scripts/bench_gate.py --runs 3` **OK**（相对基线全部在容差内）；`alloc_probe` TCP 每调用 14.63 次、IPC 14.04 次（硬预算 TCP≤15/IPC≤20，IPC +2 来自取消码共享状态；并发准入门控与 STOP_SENDING 修正未引入回归）；空闲端点 TCP 14.7 KB / IPC 171.5 KB（Server 162.3 + Client 9.2 KB）；活跃 slot ~4.149 MB（≤4 MiB 门禁）；空闲 CPU TCP 0.00%、IPC 0.00–0.66%。
 
@@ -153,21 +153,21 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 ### 4.2 IPC 热路径、活跃 slot 内存与控制环
 
-- 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 32）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.149 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
-- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，使 IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（当前复测为 **~16.04**（第六轮整改后复测），含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
-- 流式与延迟：IPC 小帧分段在栈上组装后单次 `write_from_slice`（第 4–6 轮）与复用控制对象后，IPC 服务端流 32×1 KiB 逐消息 ~1.27 GiB/s、`send_batch` ~1.28 GiB/s、预编码 ~1.58 GiB/s（8×16 KiB ~6.25 GiB/s），客户端流 ~1.47–1.57 GiB/s、8×64 KiB ~7.87 GiB/s。IPC 一元 ~14.7 µs（~68k 次/秒）满足 50k/s 与 0.5 ms 目标。
-- 空闲 CPU：IPC 接受/控制循环与槽位接受/控制任务采用 1 ms 短活跃轮询窗口后指数退避空闲睡眠，空闲 1.5 s 采样窗口内约 0.0–1.33%（`ps` 10 ms 粒度与运行波动），低于 2% 门禁。
+- 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 32）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.150 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
+- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，使 IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（当前复测为 **~16.09**（第七轮整改后复测），含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
+- 流式与延迟：IPC 小帧分段在栈上组装后单次 `write_from_slice`（第 4–6 轮）与复用控制对象后，IPC 服务端流 32×1 KiB 逐消息 ~1.30 GB/s（~1.21 GiB/s）、`send_batch` ~1.29 GB/s（~1.20 GiB/s）、预编码 ~1.53 GB/s（~1.42 GiB/s），8×16 KiB ~4.94 GB/s（~4.60 GiB/s）；客户端流 8×4 KiB ~1.35–2.08 GB/s（~1.26–1.94 GiB/s）、8×64 KiB ~7.81 GB/s（~7.27 GiB/s）。IPC 一元 ~14.7 µs（~68k 次/秒）满足 50k/s 与 0.5 ms 目标（与 §3 主表口径一致）。
+- 空闲 CPU：IPC 接受/控制循环与槽位接受/控制任务采用 1 ms 短活跃轮询窗口后指数退避空闲睡眠，空闲 1.5 s 采样窗口内约 0.00–0.66%（`ps` 10 ms 粒度与运行波动），低于 2% 门禁（与 §3 主表口径一致）。
 
 ### 4.3 IPC 空闲端点内存
 
 - 测量拆分：裸 iceoryx2 `Node` 约 11 KB；主要占用来自 inbox 订阅者连接表（`Receiver.connections` 按 `max_publishers` 分配，`to_be_removed_connections` 按 `max(subscriber_expired_connection_buffer, subscriber_max_borrowed_samples)` 分配）。
-- 配置约束：节点 `subscriber_expired_connection_buffer = 4`，inbox 服务 `subscriber_max_borrowed_samples = 4`，inbox `max_publishers = ipc.max_inbox_publishers`（默认 32，范围 1..=256）。实测（默认 32，当前 `alloc_probe` 复测）：Server ~162.3 KB + Client ~9.2 KB ≈ **171.5 KB**（< 200 KiB 阶段目标且 < 256 KiB 硬上限）。
+- 配置约束：节点 `subscriber_expired_connection_buffer = 4`，inbox 服务 `subscriber_max_borrowed_samples = 4`，inbox `max_publishers = ipc.max_inbox_publishers`（默认 32，范围 1..=256）。实测（默认 32，当前 `alloc_probe` 复测）：Server ~162.3 KB + Client ~9.35 KB ≈ **171.6 KB**（< 200 KiB 阶段目标且 < 256 KiB 硬上限）。
 - 权衡：默认最多 32 个并发客户端运行时向同一服务端发布发现消息（单客户端仍可使用全部 `max_concurrent_channels` 个通道）；需要更多独立客户端进程时可调大 `max_inbox_publishers`（代价为线性增加连接表内存）。
 
 ### 4.4 分配预算口径
 
 - PRD 6.1 的“每条在途调用额外堆分配 ≤ 2 次”按 DESIGN 12.1 定义为**框架调用状态口径**：分发 future `Box::pin` 1 次（流式路径额外 `Arc<CallState>` 1 次），已满足；其中不包含传输帧缓冲、编码缓冲、Tokio 任务/异步原语与 iceoryx2 样本 loan 元数据等运行期分配。
-- 为可量化比较，`alloc_probe` 统计**总堆分配次数**并设定门禁（TCP ≤ 15、IPC ≤ 20，当前实测 ~14.63 / ~16.04）。剩余分配下限包括：用户分发 future `Box::pin`、服务端 `CallShared`、客户端 `CallState`/`IpcClientResources`、IPC 每调用 6 个样本 loan（iceoryx2 每个 loan 约 104 B 元数据分配）等。服务端 IPC 控制对象已按 slot 池复用，不再每调用分配。
+- 为可量化比较，`alloc_probe` 统计**总堆分配次数**并设定门禁（TCP ≤ 15、IPC ≤ 20，当前实测 ~14.63 / ~16.09）。剩余分配下限包括：用户分发 future `Box::pin`、服务端 `CallShared`、客户端 `CallState`/`IpcClientResources`、IPC 每调用 6 个样本 loan（iceoryx2 每个 loan 约 104 B 元数据分配）等。服务端 IPC 控制对象已按 slot 池复用，不再每调用分配。
 - 结论：总分配口径在保留 tokio 独立任务与公开 `DispatchFn` 返回 `Pin<Box<dyn Future>>` 契约下结构上无法降到 ≤2 次，因此 PRD/DESIGN 将其明确拆分为“调用状态 ≤2 次（结构性）”与“总分配阶段目标（函数/门禁约束）”；分配计数仍有回归风险时由 `bench_gate.py` 阻断。
 
 ### 4.5 编解码

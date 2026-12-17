@@ -255,6 +255,23 @@ impl LocalityAware {
     }
 }
 
+impl LocalityAware {
+    fn scoped_candidates(&self, endpoints: &[Arc<EndpointEntry>]) -> Vec<Arc<EndpointEntry>> {
+        let local: Vec<Arc<EndpointEntry>> = endpoints
+            .iter()
+            .filter(|entry| {
+                endpoint_scope(entry.addr(), self.local_ips.as_deref()) == EndpointScope::Local
+            })
+            .cloned()
+            .collect();
+        if local.is_empty() {
+            endpoints.to_vec()
+        } else {
+            local
+        }
+    }
+}
+
 impl LoadBalancer for LocalityAware {
     fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
         self.pick_keyed(endpoints, None)
@@ -265,22 +282,33 @@ impl LoadBalancer for LocalityAware {
         endpoints: &[Arc<EndpointEntry>],
         key: Option<&str>,
     ) -> Option<Arc<EndpointEntry>> {
-        let local: Vec<Arc<EndpointEntry>> = endpoints
-            .iter()
-            .filter(|entry| {
-                endpoint_scope(entry.addr(), self.local_ips.as_deref()) == EndpointScope::Local
-            })
-            .cloned()
-            .collect();
-        if !local.is_empty() {
-            self.inner.pick_keyed(&local, key)
-        } else {
-            self.inner.pick_keyed(endpoints, key)
-        }
+        let candidates = self.scoped_candidates(endpoints);
+        self.inner.pick_keyed(&candidates, key)
+    }
+
+    fn pick_keyed_with_token(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<(Arc<EndpointEntry>, u64)> {
+        let candidates = self.scoped_candidates(endpoints);
+        self.inner.pick_keyed_with_token(&candidates, key)
     }
 
     fn on_result(&self, endpoint: &EndpointEntry, result: &CallOutcome) {
         self.inner.on_result(endpoint, result);
+    }
+
+    fn on_result_with_token(&self, endpoint: &EndpointEntry, result: &CallOutcome, token: u64) {
+        self.inner.on_result_with_token(endpoint, result, token);
+    }
+
+    fn on_endpoint_removed(&self, addr: SocketAddr) {
+        self.inner.on_endpoint_removed(addr);
+    }
+
+    fn on_local_error(&self, endpoint: &EndpointEntry, token: u64) {
+        self.inner.on_local_error(endpoint, token);
     }
 }
 
@@ -339,6 +367,9 @@ pub struct OutlierEjection {
     config: OutlierEjectionConfig,
     inner: Arc<dyn LoadBalancer>,
     state: Mutex<HashMap<SocketAddr, EjectState>>,
+    /// Endpoints removed by the resolver; late results for them must not
+    /// recreate state until a fresh pick selects the address again.
+    removed: Mutex<std::collections::HashSet<SocketAddr>>,
     next_token: AtomicU64,
 }
 
@@ -348,6 +379,7 @@ impl OutlierEjection {
             config,
             inner,
             state: Mutex::new(HashMap::new()),
+            removed: Mutex::new(std::collections::HashSet::new()),
             next_token: AtomicU64::new(1),
         }
     }
@@ -401,6 +433,14 @@ impl OutlierEjection {
         now: Instant,
     ) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&endpoint.addr())
+        {
+            return;
+        }
         let state = guard.entry(endpoint.addr()).or_default();
         let lease = self.probe_lease();
         if state
@@ -537,6 +577,10 @@ impl OutlierEjection {
         } else {
             self.next_token()
         };
+        self.removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&picked.addr());
         let state = guard.entry(picked.addr()).or_default();
         if state.ejected_until.is_some_and(|until| now >= until)
             && !Self::probe_active(state, now, lease)
@@ -584,6 +628,11 @@ impl LoadBalancer for OutlierEjection {
     fn on_endpoint_removed(&self, addr: SocketAddr) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&addr);
+        self.removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr);
+        drop(guard);
         self.inner.on_endpoint_removed(addr);
     }
 
@@ -804,6 +853,92 @@ mod tests {
         assert_eq!(
             lb.pick_keyed_at(&eps, None, t2).unwrap().addr(),
             eps[0].addr()
+        );
+    }
+
+    #[test]
+    fn removed_endpoint_late_result_does_not_recreate_state() {
+        let lb = OutlierEjection::new(
+            Arc::new(PickFirst::new()),
+            OutlierEjectionConfig {
+                consecutive_failures: 1,
+                base_ejection: Duration::from_secs(10),
+                max_ejection: Duration::from_secs(10),
+            },
+        );
+        let eps = entries(1);
+        let t0 = Instant::now();
+        lb.pick_keyed_token_at(&eps, None, t0, false).unwrap();
+        lb.on_result_token_at(&eps[0], &CallOutcome::success(), 0, t0);
+        lb.on_endpoint_removed(eps[0].addr());
+        assert!(lb.state.lock().unwrap().get(&eps[0].addr()).is_none());
+        lb.on_result_token_at(
+            &eps[0],
+            &CallOutcome::failure(StatusCode::Unavailable),
+            1u64,
+            t0,
+        );
+        assert!(
+            lb.state.lock().unwrap().get(&eps[0].addr()).is_none(),
+            "late result recreated removed endpoint state"
+        );
+        assert!(!lb.is_ejected_at(eps[0].addr(), t0));
+    }
+
+    #[test]
+    fn locality_aware_forwards_tokens_results_and_cleanup() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Default)]
+        struct RecordingLb {
+            calls: StdMutex<Vec<String>>,
+        }
+        impl LoadBalancer for RecordingLb {
+            fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+                endpoints.first().cloned()
+            }
+            fn pick_keyed_with_token(
+                &self,
+                endpoints: &[Arc<EndpointEntry>],
+                _key: Option<&str>,
+            ) -> Option<(Arc<EndpointEntry>, u64)> {
+                self.calls.lock().unwrap().push("pick_token".into());
+                endpoints.first().cloned().map(|e| (e, 77))
+            }
+            fn on_result_with_token(
+                &self,
+                _endpoint: &EndpointEntry,
+                _result: &CallOutcome,
+                token: u64,
+            ) {
+                self.calls.lock().unwrap().push(format!("result:{token}"));
+            }
+            fn on_endpoint_removed(&self, addr: SocketAddr) {
+                self.calls.lock().unwrap().push(format!("removed:{addr}"));
+            }
+            fn on_local_error(&self, _endpoint: &EndpointEntry, token: u64) {
+                self.calls.lock().unwrap().push(format!("local:{token}"));
+            }
+        }
+
+        let recording = Arc::new(RecordingLb::default());
+        let lb = LocalityAware::new(recording.clone());
+        let eps = entries(2);
+        let (picked, token) = lb.pick_keyed_with_token(&eps, Some("k")).unwrap();
+        assert_eq!(picked.addr(), eps[0].addr());
+        assert_eq!(token, 77);
+        lb.on_result_with_token(&picked, &CallOutcome::success(), token);
+        lb.on_local_error(&picked, token);
+        lb.on_endpoint_removed(eps[0].addr());
+        let calls = recording.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                "pick_token".to_string(),
+                "result:77".to_string(),
+                "local:77".to_string(),
+                format!("removed:{}", eps[0].addr()),
+            ]
         );
     }
 }

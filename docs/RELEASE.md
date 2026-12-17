@@ -84,7 +84,7 @@ cargo publish --dry-run -p fh_rpc
 ```
 
 > **fh_data 依赖说明**：按用户要求 `fh_rpc` 使用 `fh_data = { path = "../../fh_data", version = "0.2.0" }` 指向本地项目库。Cargo 在 `cargo package` / `cargo publish --dry-run` 阶段即会向 registry 解析该版本约束，因此在 `fh_data 0.2.0` 尚未发布时（包括 `--no-verify`）核心 crate 无法直接生成 registry `.crate`；这是本地路径依赖约束的已知发布前置条件。`scripts/package_rc.sh` 生成包含 `fh_rpc` 与 `fh_data` 同级目录的 `dist/fh_rpc-<version>-src.tar.gz`（源码包内路径调整为 `../fh_data`）作为 1.0.0-rc.1 本地可发布包；`fh_rpc_macros` 无此外部依赖，可完整打包与 `cargo publish --dry-run`。发布到 crates.io 前须先发布 `fh_data 0.2.0`。
-- 覆盖率：按 `docs/COVERAGE.md` 的 CI 命令生成并记录基线（`scripts/coverage.sh`，与 CI 一致启用 `--doctests`）。
+- 覆盖率：按 `docs/COVERAGE.md` 的 CI 命令生成并记录基线（`scripts/coverage.sh`，与 CI 一致使用 nightly + `--doctests`）。
 - 打 tag 并推送：`git tag -a v<version> -m "fh_rpc v<version>"`；发布公告见 `docs/release/`。
 - 发布后验证：从发布包/新目录构建 quickstart 示例，确认 `cargo doc` 与版本号一致。
 

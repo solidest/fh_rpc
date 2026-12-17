@@ -71,6 +71,8 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+const BREAKER_MAX_WINDOW_SAMPLES: usize = 4096;
+
 impl CircuitBreakerConfig {
     /// Validate configuration bounds.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -81,6 +83,11 @@ impl CircuitBreakerConfig {
         }
         if self.minimum_calls == 0 {
             return Err(ConfigError("minimum_calls must be >= 1".into()));
+        }
+        if self.minimum_calls as usize > BREAKER_MAX_WINDOW_SAMPLES {
+            return Err(ConfigError(format!(
+                "minimum_calls must be <= {BREAKER_MAX_WINDOW_SAMPLES}"
+            )));
         }
         if self.consecutive_failure_threshold == 0 {
             return Err(ConfigError(
@@ -185,57 +192,90 @@ impl fmt::Debug for CircuitBreaker {
     }
 }
 
-/// RAII permit representing one admitted call. Dropping without an outcome
-/// records a failure (cancellation/timeout counts against the breaker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BreakerOutcome {
+    Success,
+    Failure,
+    Neutral,
+}
+
+/// RAII permit representing one admitted call. Dropping an active permit
+/// without an outcome records a failure; a permit still in the admission
+/// phase records a neutral outcome and only releases any half-open slot.
 #[derive(Debug)]
 pub struct BreakerPermit<'a> {
     breaker: &'a CircuitBreaker,
     half_open: bool,
     epoch: u64,
     finished: bool,
+    armed: bool,
 }
 
 impl<'a> BreakerPermit<'a> {
+    pub(crate) fn activate(&mut self) {
+        self.armed = true;
+    }
+
     /// Record a successful call outcome.
     pub fn success(mut self) {
         self.finished = true;
-        self.breaker
-            .record_permit_at(self.epoch, self.half_open, true, Instant::now());
+        self.breaker.record_permit_at(
+            self.epoch,
+            self.half_open,
+            BreakerOutcome::Success,
+            Instant::now(),
+        );
     }
 
     /// Record a failed call outcome.
     pub fn failure(mut self) {
         self.finished = true;
-        self.breaker
-            .record_permit_at(self.epoch, self.half_open, false, Instant::now());
+        self.breaker.record_permit_at(
+            self.epoch,
+            self.half_open,
+            BreakerOutcome::Failure,
+            Instant::now(),
+        );
     }
 
     /// Release the permit without recording a backend success or failure
-    /// (used for local/admission/cancellation outcomes).
+    /// (used for local/admission/cancellation outcomes), while still freeing
+    /// any half-open probe slot held by this permit.
     pub fn neutral(mut self) {
         self.finished = true;
+        self.breaker.record_permit_at(
+            self.epoch,
+            self.half_open,
+            BreakerOutcome::Neutral,
+            Instant::now(),
+        );
     }
 
     /// Record a successful call outcome at an explicit timestamp.
     pub fn success_at(mut self, now: Instant) {
         self.finished = true;
         self.breaker
-            .record_permit_at(self.epoch, self.half_open, true, now);
+            .record_permit_at(self.epoch, self.half_open, BreakerOutcome::Success, now);
     }
 
     /// Record a failed call outcome at an explicit timestamp.
     pub fn failure_at(mut self, now: Instant) {
         self.finished = true;
         self.breaker
-            .record_permit_at(self.epoch, self.half_open, false, now);
+            .record_permit_at(self.epoch, self.half_open, BreakerOutcome::Failure, now);
     }
 }
 
 impl Drop for BreakerPermit<'_> {
     fn drop(&mut self) {
         if !self.finished {
+            let outcome = if self.armed {
+                BreakerOutcome::Failure
+            } else {
+                BreakerOutcome::Neutral
+            };
             self.breaker
-                .record_permit_at(self.epoch, self.half_open, false, Instant::now());
+                .record_permit_at(self.epoch, self.half_open, outcome, Instant::now());
         }
     }
 }
@@ -273,6 +313,18 @@ impl CircuitBreaker {
 
     /// Acquire an admission permit at an explicit timestamp (deterministic tests).
     pub fn try_acquire_at(&self, now: Instant) -> Result<BreakerPermit<'_>, BreakerError> {
+        self.try_acquire_at_armed(now, true)
+    }
+
+    fn try_acquire_at_deferred(&self, now: Instant) -> Result<BreakerPermit<'_>, BreakerError> {
+        self.try_acquire_at_armed(now, false)
+    }
+
+    fn try_acquire_at_armed(
+        &self,
+        now: Instant,
+        armed: bool,
+    ) -> Result<BreakerPermit<'_>, BreakerError> {
         let mut inner = self.lock();
         match inner.state {
             BreakerState::Closed => Ok(BreakerPermit {
@@ -280,6 +332,7 @@ impl CircuitBreaker {
                 half_open: false,
                 epoch: inner.epoch,
                 finished: false,
+                armed,
             }),
             BreakerState::Open => {
                 let elapsed = now.saturating_duration_since(inner.opened_at);
@@ -293,6 +346,7 @@ impl CircuitBreaker {
                         half_open: true,
                         epoch: inner.epoch,
                         finished: false,
+                        armed,
                     })
                 } else {
                     Err(BreakerError::Open {
@@ -312,34 +366,45 @@ impl CircuitBreaker {
                         half_open: true,
                         epoch: inner.epoch,
                         finished: false,
+                        armed,
                     })
                 }
             }
         }
     }
 
-    fn record_permit_at(&self, epoch: u64, half_open: bool, ok: bool, now: Instant) {
+    fn record_permit_at(&self, epoch: u64, half_open: bool, outcome: BreakerOutcome, now: Instant) {
         let mut inner = self.lock();
         if inner.epoch != epoch {
             // Stale permit from an earlier state epoch; ignore its outcome.
             return;
         }
         match (inner.state, half_open) {
-            (BreakerState::Closed, false) => {
-                self.observe_closed_locked(&mut inner, ok, now);
+            (BreakerState::Closed, false) if outcome != BreakerOutcome::Neutral => {
+                self.observe_closed_locked(&mut inner, outcome == BreakerOutcome::Success, now);
             }
             (BreakerState::HalfOpen, true) => {
                 inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
-                if ok {
-                    inner.half_open_successes = inner.half_open_successes.saturating_add(1);
-                    if inner.half_open_successes >= self.config.half_open_success_threshold
-                        && inner.half_open_in_flight == 0
-                    {
-                        inner.close();
+                match outcome {
+                    BreakerOutcome::Neutral => {
+                        if inner.half_open_successes >= self.config.half_open_success_threshold
+                            && inner.half_open_in_flight == 0
+                        {
+                            inner.close();
+                        }
                     }
-                } else {
-                    let open_duration = self.config.open_duration;
-                    inner.trip_open(now, open_duration);
+                    BreakerOutcome::Success => {
+                        inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                        if inner.half_open_successes >= self.config.half_open_success_threshold
+                            && inner.half_open_in_flight == 0
+                        {
+                            inner.close();
+                        }
+                    }
+                    BreakerOutcome::Failure => {
+                        let open_duration = self.config.open_duration;
+                        inner.trip_open(now, open_duration);
+                    }
                 }
             }
             _ => {
@@ -350,12 +415,11 @@ impl CircuitBreaker {
     }
 
     fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
-        const MAX_WINDOW_SAMPLES: usize = 4096;
         inner.window.push_back((now, ok));
         if !ok {
             inner.window_failures = inner.window_failures.saturating_add(1);
         }
-        while inner.window.len() > MAX_WINDOW_SAMPLES {
+        while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
             if let Some((_, was_fail)) = inner.window.pop_front() {
                 if was_fail {
                     inner.window_failures = inner.window_failures.saturating_sub(1);
@@ -395,7 +459,19 @@ impl CircuitBreaker {
     /// RAII permit returned by [`Self::try_acquire`] in production paths.
     pub fn record_at(&self, now: Instant, half_open: bool, ok: bool) {
         let mut inner = self.lock();
-        if half_open || inner.state == BreakerState::HalfOpen {
+        if half_open {
+            // Lazily evaluate an expired Open state as HalfOpen so a direct
+            // probe outcome is not discarded.
+            if inner.state == BreakerState::Open {
+                if now.saturating_duration_since(inner.opened_at) >= self.config.open_duration {
+                    inner.state = BreakerState::HalfOpen;
+                    inner.epoch = inner.epoch.wrapping_add(1);
+                    inner.half_open_in_flight = 0;
+                    inner.half_open_successes = 0;
+                } else {
+                    return;
+                }
+            }
             if inner.state != BreakerState::HalfOpen {
                 return;
             }
@@ -413,9 +489,10 @@ impl CircuitBreaker {
             }
             return;
         }
-        match inner.state {
-            BreakerState::Closed => self.observe_closed_locked(&mut inner, ok, now),
-            BreakerState::Open | BreakerState::HalfOpen => {}
+        // A closed-state observation is only valid while actually Closed; a
+        // half_open=false call against HalfOpen must not consume probe slots.
+        if inner.state == BreakerState::Closed {
+            self.observe_closed_locked(&mut inner, ok, now);
         }
     }
 
@@ -871,7 +948,7 @@ impl ResilientClient {
 
         // Admission: breaker → rate limit → concurrency. Admission/cancel
         // outcomes are neutral for the breaker.
-        let permit = match self.breaker.try_acquire_at(now) {
+        let mut permit = match self.breaker.try_acquire_at_deferred(now) {
             Ok(p) => p,
             Err(e) => {
                 return Err(RpcError::local_message(
@@ -902,23 +979,53 @@ impl ResilientClient {
         } else {
             None
         };
+        // Admission succeeded; from here on a dropped attempt counts as a
+        // backend failure (unless explicitly neutralized).
+        permit.activate();
 
         let mut attempt: u32 = 1;
         let mut last_err: Option<RpcError> = None;
+        let mut retry_token_due = false;
+        let mut retry_token_err: Option<RpcError> = None;
         loop {
             if self.handle.is_closed() {
                 permit.neutral();
                 return Err(client_closed_error());
+            }
+            if opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                permit.neutral();
+                return Err(RpcError::local_message(
+                    StatusCode::Cancelled,
+                    "call cancelled",
+                ));
             }
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
                 if now >= limit {
                     let err = last_err
                         .take()
+                        .or_else(|| retry_token_err.clone())
                         .filter(|e| e.code() == StatusCode::DeadlineExceeded)
                         .unwrap_or_else(RpcError::deadline_exceeded);
                     finish_breaker(permit, &Err(err.clone()));
                     return Err(err);
+                }
+            }
+            // Only consume the retry budget token once the retry is actually
+            // about to start; close/cancel/deadline exits above never deduct.
+            if std::mem::take(&mut retry_token_due) {
+                let prior_err = retry_token_err.take();
+                if let Some(budget) = &self.retry_budget {
+                    if !budget.try_acquire_retry() {
+                        let err = prior_err.unwrap_or_else(|| {
+                            RpcError::local_message(
+                                StatusCode::ResourceExhausted,
+                                "retry budget exhausted",
+                            )
+                        });
+                        finish_breaker(permit, &Err(err.clone()));
+                        return Err(err);
+                    }
                 }
             }
             let mut inner_opts = opts.clone();
@@ -998,12 +1105,8 @@ impl ResilientClient {
                 finish_breaker(permit, &Err(wait_err.clone()));
                 return Err(wait_err);
             }
-            if let Some(budget) = &self.retry_budget {
-                if !budget.try_acquire_retry() {
-                    finish_breaker(permit, &Err(err.clone()));
-                    return Err(err);
-                }
-            }
+            retry_token_due = true;
+            retry_token_err = Some(err);
         }
     }
 
@@ -1107,9 +1210,9 @@ where
     tokio::select! {
         biased;
         _ = handle.closed() => Err(client_closed_error()),
-        res = &mut fut => Ok(res),
         _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
         _ = deadline_sleep => Err(RpcError::deadline_exceeded()),
+        res = &mut fut => Ok(res),
     }
 }
 
@@ -1539,7 +1642,116 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         let permit = b.try_acquire_at(t1).unwrap();
         std::mem::forget(permit);
+        // half_open=false must not consume/close a HalfOpen probe.
+        b.record_at(t1, false, true);
+        assert_eq!(b.state_at(t1), BreakerState::HalfOpen);
         b.record_at(t1, true, true);
         assert_eq!(b.state_at(t1), BreakerState::Closed);
+    }
+
+    #[test]
+    fn record_at_lazy_half_open_accepts_probe_result() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 1,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0, false, false);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(b.state_at(t1), BreakerState::HalfOpen);
+        // Internal state was lazily Open; a half_open=true outcome must apply.
+        b.record_at(t1, true, true);
+        assert_eq!(b.state_at(t1), BreakerState::Closed);
+    }
+
+    #[test]
+    fn neutral_permit_releases_half_open_probe_slot() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 1,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0, false, false);
+        let t1 = t0 + Duration::from_secs(1);
+        let p = b.try_acquire_at(t1).unwrap();
+        p.neutral();
+        assert_eq!(b.state_at(t1), BreakerState::HalfOpen);
+        let p2 = b.try_acquire_at(t1).unwrap();
+        p2.success_at(t1);
+        assert_eq!(b.state_at(t1), BreakerState::Closed);
+    }
+
+    #[test]
+    fn deferred_permit_drop_is_neutral_during_admission() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 1,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        let deferred = b.try_acquire_at_deferred(t0).unwrap();
+        drop(deferred);
+        assert_eq!(b.state_at(t0), BreakerState::Closed);
+        // Half-open deferred probe also releases its slot on neutral drop.
+        b.record_at(t0, false, false);
+        let t1 = t0 + Duration::from_secs(1);
+        let probe = b.try_acquire_at_deferred(t1).unwrap();
+        drop(probe);
+        assert_eq!(b.state_at(t1), BreakerState::HalfOpen);
+        let p = b.try_acquire_at(t1).unwrap();
+        p.success_at(t1);
+        assert_eq!(b.state_at(t1), BreakerState::Closed);
+    }
+
+    #[test]
+    fn minimum_calls_above_window_bound_is_rejected() {
+        let cfg = CircuitBreakerConfig {
+            minimum_calls: 4097,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let ok = CircuitBreakerConfig {
+            minimum_calls: 4096,
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_checks_cancel_and_deadline_before_admission() {
+        let mut cfg = fh_rpc::ClientConfig {
+            transport_mode: fh_rpc::TransportMode::Tcp,
+            ..Default::default()
+        };
+        cfg.ipc.enabled = false;
+        let client = fh_rpc::Client::new(cfg).await.unwrap();
+        let handle = client.handle();
+        let limiter = ConcurrencyLimiter::new(1).unwrap();
+        let (cancel, token) = fh_rpc::CancelToken::new();
+        cancel.cancel();
+        let res = wait_until_ready(limiter.acquire(), None, Some(&token), &handle).await;
+        assert!(res.is_err());
+        // Canceled admission must not consume the permit/token.
+        let permit = limiter
+            .try_acquire()
+            .expect("canceled wait consumed permit");
+        drop(permit);
+        let past = tokio::time::Instant::now() - Duration::from_millis(1);
+        let res = wait_until_ready(limiter.acquire(), Some(past), None, &handle).await;
+        assert!(res.is_err());
+        let permit = limiter.try_acquire().expect("expired wait consumed permit");
+        drop(permit);
+        client.close().await;
     }
 }

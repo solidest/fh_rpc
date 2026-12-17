@@ -1,6 +1,6 @@
 //! Endpoint entries shared by the client pool, load balancer and health checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,48 @@ pub(crate) struct PendingResponse {
     pub tx: oneshot::Sender<Result<Arc<MuxStream>, RpcError>>,
 }
 
-pub(crate) type PendingStreamMap = Arc<Mutex<HashMap<u64, PendingResponse>>>;
+pub(crate) const MAX_CANCELLED_PENDING_HISTORY: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct PendingStreams {
+    pending: HashMap<u64, PendingResponse>,
+    cancelled: VecDeque<u64>,
+}
+
+impl PendingStreams {
+    pub(crate) fn insert(&mut self, call_id: u64, response: PendingResponse) {
+        self.cancelled.retain(|id| *id != call_id);
+        self.pending.insert(call_id, response);
+    }
+
+    pub(crate) fn take_response(&mut self, call_id: u64) -> Option<PendingResponse> {
+        self.pending.remove(&call_id)
+    }
+
+    pub(crate) fn cancel(&mut self, call_id: u64) {
+        self.pending.remove(&call_id);
+        if !self.cancelled.contains(&call_id) {
+            self.cancelled.push_back(call_id);
+            while self.cancelled.len() > MAX_CANCELLED_PENDING_HISTORY {
+                self.cancelled.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn remove_silent(&mut self, call_id: u64) {
+        self.pending.remove(&call_id);
+    }
+
+    pub(crate) fn was_cancelled(&self, call_id: u64) -> bool {
+        self.cancelled.contains(&call_id)
+    }
+
+    pub(crate) fn drain_pending(&mut self) -> Vec<PendingResponse> {
+        self.pending.drain().map(|(_, item)| item).collect()
+    }
+}
+
+pub(crate) type PendingStreamMap = Arc<Mutex<PendingStreams>>;
 
 /// Health status of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +114,7 @@ impl EndpointEntry {
             active_failures: AtomicU32::new(0),
             active_successes: AtomicU32::new(0),
             tcp_conn: tokio::sync::Mutex::new(EndpointConnState::Idle),
-            pending_streams: Mutex::new(Arc::new(Mutex::new(HashMap::new()))),
+            pending_streams: Mutex::new(Arc::new(Mutex::new(PendingStreams::default()))),
             service_status: Mutex::new(HashMap::new()),
             retired: std::sync::atomic::AtomicBool::new(false),
         }
@@ -219,7 +260,7 @@ impl EndpointEntry {
     }
 
     pub(crate) fn reset_pending(&self) -> PendingStreamMap {
-        let fresh: PendingStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let fresh: PendingStreamMap = Arc::new(Mutex::new(PendingStreams::default()));
         let mut guard = self
             .pending_streams
             .lock()

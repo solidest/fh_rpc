@@ -670,6 +670,8 @@ pub fn validate_client_config(cfg: &ClientConfig) -> Result<(), ConfigError> {
             "backoff.base and backoff.max must be > 0 and base <= max",
         ));
     }
+    check_duration("backoff.base", cfg.backoff.base)?;
+    check_duration("backoff.max", cfg.backoff.max)?;
     if !cfg.backoff.jitter.is_finite() || cfg.backoff.jitter < 0.0 || cfg.backoff.jitter > 1.0 {
         return Err(ConfigError::new("backoff.jitter must be in 0.0..=1.0"));
     }

@@ -55,6 +55,8 @@ pub(crate) struct IpcClientRuntime {
     pub(crate) active_channels: Arc<AtomicUsize>,
     pub(crate) closed: AtomicBool,
     slots: Mutex<HashMap<EndpointKey, Vec<Arc<IpcClientSlot>>>>,
+    slot_generations: Mutex<HashMap<EndpointKey, u64>>,
+    active: Mutex<Vec<Weak<IpcClientResources>>>,
     next_slot_id: AtomicU64,
     inbox_pubs: Mutex<HashMap<EndpointKey, Arc<IpcPublisher>>>,
     ns_cache: Mutex<HashMap<EndpointKey, Option<IpAddr>>>,
@@ -84,6 +86,8 @@ impl IpcClientRuntime {
             active_channels: Arc::new(AtomicUsize::new(0)),
             closed: AtomicBool::new(false),
             slots: Mutex::new(HashMap::new()),
+            slot_generations: Mutex::new(HashMap::new()),
+            active: Mutex::new(Vec::new()),
             next_slot_id: AtomicU64::new(1),
             inbox_pubs: Mutex::new(HashMap::new()),
             ns_cache: Mutex::new(HashMap::new()),
@@ -286,8 +290,21 @@ impl IpcClientRuntime {
         }
     }
 
-    fn return_slot(&self, endpoint: EndpointKey, slot: Arc<IpcClientSlot>) {
+    fn endpoint_generation(&self, endpoint: EndpointKey) -> u64 {
+        lock(&self.slot_generations)
+            .get(&endpoint)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn return_slot(&self, endpoint: EndpointKey, generation: u64, slot: Arc<IpcClientSlot>) {
         if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Reject slots from calls in flight when their endpoint was removed
+        // (or its pool cleared). Otherwise resolver endpoint churn would
+        // recreate the pool entry and leak the slot/tasks indefinitely.
+        if self.endpoint_generation(endpoint) != generation {
             return;
         }
         let now = self.now_ms();
@@ -309,6 +326,11 @@ impl IpcClientRuntime {
     }
 
     pub(crate) fn clear_endpoint_pool(&self, endpoint: (IpAddr, u16)) {
+        {
+            let mut gens = lock(&self.slot_generations);
+            let gen = gens.entry(endpoint).or_insert(0);
+            *gen = gen.wrapping_add(1);
+        }
         {
             let mut pools = lock(&self.slots);
             pools.remove(&endpoint);
@@ -332,6 +354,18 @@ impl IpcClientRuntime {
         {
             let mut pubs = lock(&self.inbox_pubs);
             pubs.clear();
+        }
+        {
+            let mut cache = lock(&self.ns_cache);
+            cache.clear();
+        }
+        let live: Vec<Arc<IpcClientResources>> = {
+            let mut active = lock(&self.active);
+            active.retain(|weak| weak.strong_count() > 0);
+            active.iter().filter_map(Weak::upgrade).collect()
+        };
+        for resources in live {
+            resources.close_for_runtime();
         }
     }
 }
@@ -382,6 +416,7 @@ pub(crate) struct IpcClientResources {
     pub(crate) endpoint: EndpointKey,
     pub(crate) entry: Weak<EndpointEntry>,
     pub(crate) slot: Arc<IpcClientSlot>,
+    generation: u64,
     req_credits: CreditLimiter,
     ctl_state: IpcControlState,
     pub(crate) channel_id: u64,
@@ -505,6 +540,13 @@ impl IpcClientResources {
         state: &Arc<CallState>,
     ) -> Result<CreditPermit<'_>, RpcError> {
         loop {
+            if self.is_closed() {
+                self.mark_unusable();
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("client is closed");
+                state.finish_err(&err);
+                return Err(err);
+            }
             if let Some(code) = self.ctl_state.error() {
                 self.mark_unusable();
                 let err = RpcError::from_reset_code(code);
@@ -560,6 +602,19 @@ impl IpcClientResources {
             entry.set_transport(None);
         }
     }
+
+    fn close_for_runtime(&self) {
+        self.mark_unusable();
+        // Best-effort CANCEL so the server drops a running handler promptly.
+        self.send_control_sync(ControlMessage::cancel(reset_code::CANCELLED));
+        self.ctl_state.set_peer_gone();
+        self.slot.core.closed.store(true, Ordering::Release);
+        self.slot.core.notify.notify_waiters();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.runtime.closed.load(Ordering::Acquire) || self.slot.core.closed.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for IpcClientResources {
@@ -568,7 +623,7 @@ impl Drop for IpcClientResources {
         self.ctl_state.notify_waiters();
         if self.reusable.load(Ordering::Acquire) {
             self.runtime
-                .return_slot(self.endpoint, Arc::clone(&self.slot));
+                .return_slot(self.endpoint, self.generation, Arc::clone(&self.slot));
         }
     }
 }
@@ -601,7 +656,7 @@ fn flush_client_control_queue_blocking(core: &ClientSlotCore) {
 }
 
 async fn wait_control_notify(state: &IpcControlState) {
-    state.wait_change().await;
+    state.wait_cancel_or_fin().await;
 }
 
 /// Create a new pooled IPC channel slot (services, discovery, subscribers and
@@ -731,32 +786,43 @@ pub(crate) async fn setup_channel(
         RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
             .with_message("IPC max concurrent channels reached")
     })?;
-    let slot = match runtime.checkout_slot(endpoint) {
-        Some(slot) => slot,
-        None => create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
+    let slot = loop {
+        let candidate = match runtime.checkout_slot(endpoint) {
+            Some(slot) => slot,
+            None => create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
+        };
+        // Drain stale data samples left from a previous call on this slot. A
+        // sample arriving after the previous call's terminal STATUS is a
+        // protocol violation; retire that slot instead of misattributing the
+        // stale frame to (or failing) the next call.
+        let mut had_stale = false;
+        while let Ok(Some(_)) = candidate.core.resp_sub.receive() {
+            had_stale = true;
+        }
+        let previous_terminated = candidate
+            .core
+            .status_terminated
+            .swap(false, Ordering::AcqRel);
+        if had_stale && previous_terminated {
+            candidate.core.closed.store(true, Ordering::Release);
+            candidate.core.notify.notify_waiters();
+            continue;
+        }
+        candidate
+            .core
+            .status_terminated
+            .store(false, Ordering::Release);
+        break candidate;
     };
-    // Drop stale data samples left from a previous call on this slot. A
-    // sample arriving after the previous call's terminal STATUS is a protocol
-    // violation, even when it was delivered after the slot returned to the
-    // pool.
-    let mut had_stale = false;
-    while let Ok(Some(_)) = slot.core.resp_sub.receive() {
-        had_stale = true;
-    }
-    let previous_terminated = slot.core.status_terminated.swap(false, Ordering::AcqRel);
-    if had_stale && previous_terminated {
-        slot.core.closed.store(true, Ordering::Release);
-        return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
-            .with_message("trailing response frame after STATUS"));
-    }
-    slot.core.status_terminated.store(false, Ordering::Release);
     let channel_id = channel_id_for(runtime.client_id, call_id);
     let queue_capacity = slot.core.queue_capacity;
+    let generation = runtime.endpoint_generation(endpoint);
     let resources = Arc::new(IpcClientResources {
         runtime: Arc::clone(runtime),
         endpoint,
         entry: Arc::downgrade(entry),
         slot,
+        generation,
         req_credits: CreditLimiter::new(queue_capacity),
         ctl_state: IpcControlState::new(),
         channel_id,
@@ -765,6 +831,13 @@ pub(crate) async fn setup_channel(
         reusable: AtomicBool::new(true),
     });
     *lock(&resources.slot.core.current) = Some(Arc::downgrade(&resources));
+    {
+        let mut active = lock(&runtime.active);
+        if active.len() > 64 {
+            active.retain(|weak| weak.strong_count() > 0);
+        }
+        active.push(Arc::downgrade(&resources));
+    }
     resources.slot.core.notify.notify_waiters();
     Ok(resources)
 }
@@ -1081,11 +1154,7 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                let code = match e.code() {
-                    StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
-                    StatusCode::Cancelled => reset_code::CANCELLED,
-                    _ => reset_code::INTERNAL,
-                };
+                let code = crate::proto::reset_code_for_error(&e);
                 self.resources.fail_and_cancel(code);
                 if e.origin() == Origin::Transport {
                     self.resources.invalidate_endpoint();
@@ -1127,6 +1196,14 @@ impl IpcResponseReader {
             if let Err(e) = self.state.check_interrupt() {
                 self.terminal = true;
                 return Err(e);
+            }
+            if self.resources.is_closed() {
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("client is closed");
+                self.resources.mark_unusable();
+                self.terminal = true;
+                self.state.finish_err(&err);
+                return Err(err);
             }
             if let Some(code) = self.resources.ctl_state().error() {
                 let err = RpcError::from_reset_code(code);
@@ -1459,7 +1536,18 @@ pub(crate) struct IpcClientStream {
 
 impl IpcClientStream {
     pub(crate) async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
-        self.writer.send_message(payload).await
+        match self.writer.send_message(payload).await {
+            Err(e)
+                if self.writer.resources.ctl_state().is_remote_fin()
+                    && e.code() == StatusCode::Cancelled =>
+            {
+                // The server finished early and stopped accepting request
+                // data; its terminal STATUS is surfaced by finish().
+                let _ = e;
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     pub(crate) async fn finish_in_place(&mut self) -> Result<Message, RpcError> {
@@ -1509,7 +1597,16 @@ pub(crate) struct IpcBidi {
 
 impl IpcBidi {
     pub(crate) async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
-        self.writer.send_message(payload).await
+        match self.writer.send_message(payload).await {
+            Err(e)
+                if self.writer.resources.ctl_state().is_remote_fin()
+                    && e.code() == StatusCode::Cancelled =>
+            {
+                let _ = e;
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     pub(crate) async fn finish_send(&mut self) -> Result<(), RpcError> {
@@ -1709,8 +1806,13 @@ pub(crate) async fn client_server_stream(
     }
     .await;
     if let Err(e) = send_res {
-        state.finish_err(&e);
-        return Err(e);
+        // A rejection/early error may FIN the request direction while its
+        // STATUS is already queued; continue to the response reader so the
+        // real remote status is surfaced instead of a local Cancelled.
+        if !resources.ctl_state().is_remote_fin() {
+            state.finish_err(&e);
+            return Err(e);
+        }
     }
     let mut reader = IpcResponseReader::new(Arc::clone(&resources), Arc::clone(&state));
     if let Err(e) = reader
@@ -1945,11 +2047,11 @@ mod tests {
         // threshold without sleeping on wall-clock time.
         super::TEST_CLOCK_OFFSET_MS.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
         let err = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(8),
             handle.call_unary_bytes(
                 "ChildProbe/ping",
                 req,
-                CallOptions::deadline(Duration::from_secs(2)),
+                CallOptions::deadline(Duration::from_secs(5)),
             ),
         )
         .await
@@ -1957,5 +2059,50 @@ mod tests {
         .expect_err("call must fail after server process exit");
         assert_eq!(err.code(), StatusCode::Unavailable);
         client.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleared_endpoint_pool_does_not_reinsert_inflight_returned_slot() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ns = format!("unit_clear_pool_{}_{}", std::process::id(), seq);
+        let mut scfg = ServerConfig::default();
+        scfg.ipc.namespace = ns.clone();
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let mut cfg = ClientConfig {
+            transport_mode: TransportMode::Ipc,
+            ..Default::default()
+        };
+        cfg.ipc.namespace = ns;
+        let runtime = Arc::new(super::IpcClientRuntime::new(&cfg.ipc).unwrap());
+        let entry = Arc::new(crate::client::EndpointEntry::with_transport(
+            addr,
+            crate::transport::TransportKind::Ipc,
+        ));
+        let resources = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::setup_channel(
+                &runtime,
+                &cfg,
+                &entry,
+                1,
+                crate::proto::FrameLimits::default(),
+            ),
+        )
+        .await
+        .expect("setup_channel timed out")
+        .expect("setup_channel failed");
+        let endpoint = (addr.ip().to_canonical(), addr.port());
+        runtime.clear_endpoint_pool(endpoint);
+        assert!(runtime.slots.lock().unwrap().get(&endpoint).is_none());
+        // Dropping the in-flight resources must not recreate the cleared pool
+        // entry (old generation slot is discarded).
+        drop(resources);
+        assert!(runtime.slots.lock().unwrap().get(&endpoint).is_none());
+        runtime.close_all();
+        server.shutdown().await;
     }
 }

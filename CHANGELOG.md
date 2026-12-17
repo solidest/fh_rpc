@@ -10,6 +10,15 @@
 
 ## [1.0.0-rc.1] - 2026-12-17
 
+### 第七轮全量评审 22 项整改（PRD v1.28、DESIGN v1.27，2026-12-17）
+
+- **IPC 信用/拒绝/关闭**：`IpcControlState::wait_cancel_or_fin` 使远端 FIN 唤醒被请求信用阻塞的发送者；server-stream 发送失败且收到 FIN 时继续读取已排队 STATUS，client-stream/bidi 遇到 early FIN 将发送错误延迟到终态读取；拒绝等待队列有界且不丢弃 discovery、排空在客户端发布者退出后立即结束；`Client::close` 通过活跃调用表取消在途 IPC 调用、发送 CANCEL 并唤醒等待；IPC slot 携带端点代际，resolver 移除/清理后 in-flight 调用不再把 slot 写回池；STATUS 后迟到样本会退休旧 slot 而不是误报下一次调用。
+- **LB/重试与挂起唤醒**：一元选端点增加 drop 守卫，future 被外部丢弃时释放半开探针；`PendingStreams` 记录有界已取消 call_id，响应前导前 RESET/未知 call_id 唤醒挂起等待者且不误伤后续调用；`LocalityAware` 转发 token 选取/结果/本地错误/端点移除；`OutlierEjection` 对已移除端点的迟到结果不重建状态。
+- **解压与 zstd**：解压预算按连接窗口同时计入已缓冲线上字节、最大输出、解码 workspace 与压缩输入；输出按实际容量持有并在 drop 时归还；zstd 解码改用 `DCtx::decompress_stream` 并按原始错误码判断窗口超限（不依赖英文错误文本，thin 构建一致归类 `TooLarge`）。
+- **协议/宏/配置**：`ProtoError::reset_code` 将 `PreambleTooLarge` 归为协议错误；终态 STATUS 发送失败按实际失败原因选择重置码；IPC `finish_send` 使用集中映射；backoff base/max 纳入 24h 配置校验；宏只按输入类型实际出现的生命周期决定输出 `'_` 复用，并将合成生命周期插入类型/const 泛型之前；`StreamLifecycle::on_stop_sending` 仅停止发送方向；服务端响应流打开在 select 前记录 peer reset/deadline 码供 drop 使用。
+- **扩展韧性层（`fh_rpc_ext`）**：`BreakerPermit::neutral` 释放半开探测槽；准入等待阶段 permit 为未激活状态，drop 记录中性结果；`record_at` 尊重 `half_open` 参数并支持 Open 惰性半开结果；`minimum_calls` 校验 ≤4096；重试预算令牌在真正发起下一次尝试前扣除；`wait_until_ready` 优先检查关闭/取消/截止时间再 poll 准入 future。
+- **工程/测试/文档**：API 快照使用 `--document-hidden-items` 纳入 `LoadBalancer` 隐藏 token 方法与 `RpcError::is_pre_send`；CI 增加扩展 crate clippy；`soak --transport both` 无 `ipc` feature 在运行前报错；测试以持端口代理/拒绝监听替代 bind-drop 端口竞态，移除墙钟断言与 stage_d 真实 sleep；COOKBOOK/DESIGN/PRD 更新 wait_for_ready pre-send、半开探针等待全部 in-flight、STOP_SENDING 语义；BENCHMARKS §4.2 与主表统一 IPC 吞吐/空闲 CPU 口径；CLAUDE 分配数值与当前实测对齐；覆盖率基线重新采集。
+
 ### 第六轮全量评审 17 项整改（PRD v1.27、DESIGN v1.26，2026-12-17）
 
 - **IPC 流式借用与信用**：IPC 解码按实际打开服务的静态 `subscriber_max_borrowed_samples` 取有效借用上限，达到上限时自适应复制为自有 `Bytes` 并立即释放共享内存样本，流式持有 `DocBuf`/`Message` 超过 `max_borrowed_samples`（含默认 16、配置不一致）不再阻塞/失败；STATUS 后尾帧检测在借用预算耗尽时失败安全（先释放帧再校验）；客户端 `acquire_req_credit` 观察远端 FIN，一元早退/拒绝（含 `channel_queue_capacity=1` 与并发超限）不因信用等待死锁；服务端退出路径归还请求信用并发送 FIN。

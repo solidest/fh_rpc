@@ -35,6 +35,7 @@ def run_rustdoc(crate: str) -> dict:
         "--all-features",
         "--lib",
         "--",
+        "--document-hidden-items",
         "-Z",
         "unstable-options",
         "--output-format",

@@ -143,7 +143,14 @@ impl TcpCancelAction {
     fn remove_pending(&self) {
         if let Some((map, call_id)) = &self.pending {
             let mut guard = lock(map);
-            guard.remove(call_id);
+            guard.cancel(*call_id);
+        }
+    }
+
+    fn clear_pending_silent(&self) {
+        if let Some((map, call_id)) = &self.pending {
+            let mut guard = lock(map);
+            guard.remove_silent(*call_id);
         }
     }
 
@@ -179,7 +186,7 @@ impl TcpCancelAction {
 
     fn mark_done(&self) {
         self.done.store(true, Ordering::Release);
-        self.remove_pending();
+        self.clear_pending_silent();
     }
 }
 
@@ -627,12 +634,23 @@ fn fail_unidentified_pending(
     let err = RpcError::new(StatusCode::Internal, Origin::Transport).with_message(message);
     let drained: Vec<_> = {
         let mut map = lock(pending);
-        map.drain().map(|(_, item)| item.tx).collect()
+        map.drain_pending()
+            .into_iter()
+            .map(|item| item.tx)
+            .collect()
     };
     for tx in drained {
         let _ = tx.send(Err(err.clone()));
     }
     conn.close(err);
+}
+
+fn take_or_note_cancelled(pending: &PendingStreamMap, call_id: u64) -> Option<PendingResponse> {
+    lock(pending).take_response(call_id)
+}
+
+fn preamble_unmatched_is_stale(pending: &PendingStreamMap, call_id: u64) -> bool {
+    lock(pending).was_cancelled(call_id)
 }
 
 async fn tcp_incoming_loop(
@@ -669,11 +687,23 @@ async fn tcp_incoming_loop(
                                 }
                                 Err(e) => {
                                     if e.code() == StatusCode::Cancelled {
-                                        // A response stream abandoned by a
-                                        // cancelled/timed-out call is reset
-                                        // locally; never poison unrelated
-                                        // pending calls on this connection.
-                                        let _ = stream.release().await;
+                                        if stream.peer_reset_code().is_some() {
+                                            // The server reset its response
+                                            // stream before PREAMBLE; wake any
+                                            // pending waiter rather than hang.
+                                            let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                            fail_unidentified_pending(
+                                                &pending,
+                                                &stream_conn,
+                                                "response stream reset before preamble",
+                                            );
+                                        } else {
+                                            // A response stream abandoned by a
+                                            // cancelled/timed-out call is reset
+                                            // locally; do not poison unrelated
+                                            // pending calls on this connection.
+                                            let _ = stream.release().await;
+                                        }
                                         return;
                                     }
                                     if e.code() == StatusCode::ResourceExhausted {
@@ -717,13 +747,21 @@ async fn tcp_incoming_loop(
                             };
                             if stream.kind() != StreamKind::Uni {
                                 let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                let sender = { lock(&pending).remove(&pre.call_id) };
+                                let sender = take_or_note_cancelled(&pending, pre.call_id);
                                 if let Some(item) = sender {
                                     let _ = item.tx.send(Err(RpcError::new(
                                         StatusCode::Internal,
                                         Origin::Remote,
                                     )
                                     .with_message("server response stream must be unidirectional")));
+                                } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
+                                    let _ = stream.reset(reset_code::CANCELLED).await;
+                                } else {
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "malformed response stream preamble",
+                                    );
                                 }
                                 return;
                             }
@@ -731,34 +769,47 @@ async fn tcp_incoming_loop(
                                 Some(mode) => mode,
                                 None => {
                                     let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
-                                    let sender = { lock(&pending).remove(&pre.call_id) };
+                                    let sender = take_or_note_cancelled(&pending, pre.call_id);
                                     if let Some(item) = sender {
                                         let _ = item.tx.send(Err(RpcError::new(
                                             StatusCode::Unimplemented,
                                             Origin::Remote,
                                         )
                                         .with_message("unsupported response preamble mode")));
+                                    } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
+                                        let _ = stream.reset(reset_code::CANCELLED).await;
+                                    } else {
+                                        fail_unidentified_pending(
+                                            &pending,
+                                            &stream_conn,
+                                            "invalid response preamble",
+                                        );
                                     }
                                     return;
                                 }
                             };
                             if pre.proto_version != PROTOCOL_VERSION {
                                 let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
-                                let sender = { lock(&pending).remove(&pre.call_id) };
+                                let sender = take_or_note_cancelled(&pending, pre.call_id);
                                 if let Some(item) = sender {
                                     let _ = item.tx.send(Err(RpcError::new(
                                         StatusCode::Unimplemented,
                                         Origin::Remote,
                                     )
                                     .with_message("unsupported response preamble version")));
+                                } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
+                                    let _ = stream.reset(reset_code::CANCELLED).await;
+                                } else {
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "invalid response preamble",
+                                    );
                                 }
                                 return;
                             }
                             let _ = max_detail;
-                            let sender = {
-                                let mut map = lock(&pending);
-                                map.remove(&pre.call_id)
-                            };
+                            let sender = take_or_note_cancelled(&pending, pre.call_id);
                             match sender {
                                 Some(item) if item.mode == expected_mode => {
                                     let _ = item.tx.send(Ok(stream));
@@ -772,7 +823,21 @@ async fn tcp_incoming_loop(
                                     .with_message("response preamble call mode mismatch")));
                                 }
                                 None => {
-                                    let _ = stream.reset(reset_code::CANCELLED).await;
+                                    let stale = preamble_unmatched_is_stale(&pending, pre.call_id);
+                                    let _ = stream
+                                        .reset(if stale {
+                                            reset_code::CANCELLED
+                                        } else {
+                                            reset_code::PROTOCOL_ERROR
+                                        })
+                                        .await;
+                                    if !stale {
+                                        fail_unidentified_pending(
+                                            &pending,
+                                            &stream_conn,
+                                            "unmatched response preamble",
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -810,7 +875,7 @@ impl PendingStreamGuard {
 impl Drop for PendingStreamGuard {
     fn drop(&mut self) {
         if self.armed {
-            lock(&self.pending).remove(&self.call_id);
+            lock(&self.pending).cancel(self.call_id);
         }
     }
 }
@@ -818,7 +883,10 @@ impl Drop for PendingStreamGuard {
 fn wake_pending_unavailable(pending: &PendingStreamMap) {
     let drained: Vec<_> = {
         let mut map = lock(pending);
-        map.drain().map(|(_, item)| item.tx).collect()
+        map.drain_pending()
+            .into_iter()
+            .map(|item| item.tx)
+            .collect()
     };
     for tx in drained {
         let _ = tx.send(Err(RpcError::new(
@@ -921,43 +989,82 @@ impl TcpResponseReader {
                         return Err(err);
                     }
                 };
-                match self.stream.try_read_frame(&self.limits) {
-                    Ok(Some(Some(_))) => {
-                        let err = RpcError::local_message(
-                            StatusCode::Internal,
-                            "trailing response frame after STATUS",
-                        );
-                        let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
-                        self.state.cancel_now(reset_code::PROTOCOL_ERROR);
-                        self.state.finish_err(&err);
-                        self.stream.release().await;
-                        return Err(err);
-                    }
-                    Err(e) => {
-                        // DESIGN 6.3: a STREAM_RESET arriving after a parsed
-                        // STATUS is ignored; the parsed status is authoritative.
-                        if self.stream.peer_reset_code().is_some()
-                            || self.stream.reset_code().is_some()
-                        {
-                            // fall through with parsed status
-                        } else {
+                // Wait for the response stream's FIN while checking that no
+                // frame follows STATUS. Checking only currently-buffered bytes
+                // races with a trailing frame that arrives in a later TCP
+                // segment; consuming until EOF catches both cases identically.
+                'trailing: {
+                    match self.stream.try_read_frame(&self.limits) {
+                        Ok(Some(Some(_))) => {
+                            let err = RpcError::local_message(
+                                StatusCode::Internal,
+                                "trailing response frame after STATUS",
+                            );
+                            let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
+                            self.state.cancel_now(reset_code::PROTOCOL_ERROR);
+                            self.state.finish_err(&err);
+                            self.stream.release().await;
+                            return Err(err);
+                        }
+                        Ok(Some(None)) => break 'trailing,
+                        Ok(None) => {
+                            let read = self.stream.read_frame(&self.limits);
+                            tokio::pin!(read);
+                            let next = tokio::select! {
+                                biased;
+                                res = &mut read => res,
+                                err = self.state.wait_interrupt() => {
+                                    self.state.finish_err(&err);
+                                    self.stream.release().await;
+                                    return Err(err);
+                                }
+                            };
+                            match next {
+                                Ok(Some(_)) => {
+                                    let err = RpcError::local_message(
+                                        StatusCode::Internal,
+                                        "trailing response frame after STATUS",
+                                    );
+                                    let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                    self.state.cancel_now(reset_code::PROTOCOL_ERROR);
+                                    self.state.finish_err(&err);
+                                    self.stream.release().await;
+                                    return Err(err);
+                                }
+                                Ok(None) => break 'trailing,
+                                Err(e) => {
+                                    // DESIGN 6.3: a STREAM_RESET arriving after
+                                    // a parsed STATUS is ignored; the parsed
+                                    // status is authoritative. Malformed
+                                    // trailing frames still reset the stream.
+                                    if self.stream.peer_reset_code().is_some()
+                                        || self.stream.reset_code().is_some()
+                                    {
+                                        break 'trailing;
+                                    }
+                                    let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                    self.state.finish_err(&e);
+                                    self.stream.release().await;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // DESIGN 6.3: a STREAM_RESET arriving after a parsed
+                            // STATUS is ignored; the parsed status is authoritative.
+                            if self.stream.peer_reset_code().is_some()
+                                || self.stream.reset_code().is_some()
+                            {
+                                break 'trailing;
+                            }
+                            // Malformed trailing frame: tell the peer via RESET
+                            // before surfacing the protocol error.
+                            let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
                             self.state.finish_err(&e);
                             self.stream.release().await;
                             return Err(e);
                         }
                     }
-                    _ => {}
-                }
-                if self.stream.has_pending_inbound() {
-                    let err = RpcError::local_message(
-                        StatusCode::Internal,
-                        "trailing response frame after STATUS",
-                    );
-                    let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
-                    self.state.cancel_now(reset_code::PROTOCOL_ERROR);
-                    self.state.finish_err(&err);
-                    self.stream.release().await;
-                    return Err(err);
                 }
                 if status.code == StatusCode::Ok {
                     self.stream.release().await;
@@ -2211,7 +2318,7 @@ async fn open_streaming_tcp_request(
             .await;
             if let Err(e) = ack_res {
                 state.finish_err(&e);
-                lock(&pending_map).remove(&call_id);
+                lock(&pending_map).cancel(call_id);
                 let _ = stream.release().await;
                 return Err(e);
             }
@@ -2227,7 +2334,7 @@ async fn open_streaming_tcp_request(
                 Ok(s) => s,
                 Err(e) => {
                     state.finish_err(&e);
-                    lock(&pending_map).remove(&call_id);
+                    lock(&pending_map).cancel(call_id);
                     return Err(e);
                 }
             };
@@ -2241,7 +2348,7 @@ async fn open_streaming_tcp_request(
             if !pre.is_empty() {
                 if let Err(e) = interruptible(&state, stream.send_bytes(pre)).await {
                     state.finish_err(&e);
-                    lock(&pending_map).remove(&call_id);
+                    lock(&pending_map).cancel(call_id);
                     let _ = stream.release().await;
                     return Err(e);
                 }
@@ -2250,7 +2357,7 @@ async fn open_streaming_tcp_request(
         }
         Err(e) => {
             state.finish_err(&e);
-            lock(&pending_map).remove(&call_id);
+            lock(&pending_map).cancel(call_id);
             return Err(e);
         }
     };

@@ -48,7 +48,11 @@ impl AttrService for AttrImpl {
     }
 
     async fn slow(&self, req: i64) -> Result<i64, RpcError> {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        if req == 1 {
+            // First call relies on the attribute's default deadline (50 ms);
+            // never completes so the call must time out deterministically.
+            std::future::pending::<()>().await;
+        }
         Ok(req)
     }
 

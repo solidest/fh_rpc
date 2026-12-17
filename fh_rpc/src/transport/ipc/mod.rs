@@ -1003,6 +1003,21 @@ impl IpcControlState {
         }
     }
 
+    /// Wait for cancellation/close or the peer's request-direction FIN.
+    /// Used by request writers blocked on credit: an early response/rejection
+    /// sends FIN without returning further request credit.
+    pub(crate) async fn wait_cancel_or_fin(&self) {
+        loop {
+            let notified = ipc_control_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.error().is_some() || self.is_peer_gone() || self.is_remote_fin() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) fn is_remote_fin(&self) -> bool {
         self.remote_fin.load(Ordering::Acquire)
     }

@@ -122,9 +122,10 @@ impl ProtoError {
     /// Reset error code to use when this protocol error aborts a logical stream.
     pub fn reset_code(&self) -> u32 {
         match self {
-            ProtoError::TooLarge { .. } | ProtoError::PreambleTooLarge { .. } => {
-                reset_code::MESSAGE_TOO_LARGE
-            }
+            ProtoError::TooLarge { .. } => reset_code::MESSAGE_TOO_LARGE,
+            // A structurally oversized PREAMBLE is a framing/protocol error,
+            // not an oversized application message.
+            ProtoError::PreambleTooLarge { .. } => reset_code::PROTOCOL_ERROR,
             ProtoError::UnsupportedVersion(_) | ProtoError::UnknownMode(_) => {
                 reset_code::UNIMPLEMENTED
             }
@@ -133,22 +134,18 @@ impl ProtoError {
     }
 }
 
-/// Single centralized status-code -> reset-code mapping (DESIGN 6.6).
-pub fn reset_code_for_status(code: crate::error::StatusCode) -> u32 {
+/// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
+/// or abort a stream.
+pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
     use crate::error::StatusCode;
-    match code {
+    match err.code() {
         StatusCode::Cancelled => reset_code::CANCELLED,
         StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
         StatusCode::ResourceExhausted => reset_code::REFUSED,
         StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
-        StatusCode::Internal => reset_code::INTERNAL,
-        StatusCode::Unavailable => reset_code::INTERNAL,
-        _ => reset_code::PROTOCOL_ERROR,
+        StatusCode::Internal | StatusCode::Unavailable => reset_code::INTERNAL,
+        // Unknown/application statuses are not stream-framing errors; when
+        // used as an abort reason treat them as an internal failure.
+        _ => reset_code::INTERNAL,
     }
-}
-
-/// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
-/// or abort a stream.
-pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
-    reset_code_for_status(err.code())
 }

@@ -33,12 +33,79 @@ impl CompressionError {
 }
 
 #[cfg(feature = "compression-zstd")]
-fn zstd_window_log_for(len: usize) -> u32 {
+pub(crate) fn zstd_window_log_for(len: usize) -> u32 {
     if len <= 1 {
         10
     } else {
         (usize::BITS - (len - 1).leading_zeros()).clamp(10, 27)
     }
+}
+
+/// Conservative decoder workspace/output overhead (in bytes) charged against
+/// the connection receive memory budget while decompressing a payload of at
+/// most `max_output` bytes.
+pub(crate) fn decompression_workspace(algorithm: CompressionAlgorithm, max_output: usize) -> usize {
+    match algorithm {
+        CompressionAlgorithm::Gzip => {
+            #[cfg(feature = "compression-gzip")]
+            {
+                64usize.saturating_mul(1024).max(max_output / 8)
+            }
+            #[cfg(not(feature = "compression-gzip"))]
+            {
+                let _ = max_output;
+                0
+            }
+        }
+        CompressionAlgorithm::Zstd => {
+            #[cfg(feature = "compression-zstd")]
+            {
+                let log = zstd_window_log_for(max_output);
+                1usize.checked_shl(log).unwrap_or(usize::MAX)
+            }
+            #[cfg(not(feature = "compression-zstd"))]
+            {
+                let _ = max_output;
+                0
+            }
+        }
+    }
+}
+
+/// Push decompressed bytes while keeping output length bounded and avoiding
+/// over-allocation beyond the caller's limit.
+#[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
+fn push_bounded(
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+    max_output: usize,
+) -> Result<(), CompressionError> {
+    let Some(new_len) = out.len().checked_add(chunk.len()) else {
+        return Err(CompressionError::TooLarge {
+            len: usize::MAX,
+            max: max_output,
+        });
+    };
+    if new_len > max_output {
+        return Err(CompressionError::TooLarge {
+            len: new_len,
+            max: max_output,
+        });
+    }
+    out.try_reserve_exact(chunk.len())
+        .map_err(|_| CompressionError::Decompress("output allocation failed".into()))?;
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+#[cfg(feature = "compression-zstd")]
+fn zstd_window_too_large(code: usize) -> bool {
+    use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
+    let window_too_large =
+        (ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge as usize).wrapping_neg();
+    let window_unsupported =
+        (ZSTD_ErrorCode::ZSTD_error_frameParameter_unsupported as usize).wrapping_neg();
+    code == window_too_large || code == window_unsupported
 }
 
 pub(crate) fn compress(
@@ -99,17 +166,17 @@ pub(crate) fn decompress(
             #[cfg(feature = "compression-gzip")]
             {
                 use std::io::Read;
-                let decoder = flate2::read::GzDecoder::new(input);
-                let mut limited = decoder.take(max_output.saturating_add(1) as u64);
+                let mut decoder = flate2::read::GzDecoder::new(input);
                 let mut out = Vec::new();
-                limited
-                    .read_to_end(&mut out)
-                    .map_err(|e| CompressionError::Decompress(e.to_string()))?;
-                if out.len() > max_output {
-                    return Err(CompressionError::TooLarge {
-                        len: out.len(),
-                        max: max_output,
-                    });
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = decoder
+                        .read(&mut buf)
+                        .map_err(|e| CompressionError::Decompress(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    push_bounded(&mut out, &buf[..n], max_output)?;
                 }
                 Ok(out)
             }
@@ -122,41 +189,73 @@ pub(crate) fn decompress(
         CompressionAlgorithm::Zstd => {
             #[cfg(feature = "compression-zstd")]
             {
-                use std::io::{BufReader, Read};
+                use zstd::zstd_safe::{
+                    zstd_sys::ZSTD_ErrorCode, DCtx, DParameter, InBuffer, OutBuffer,
+                };
                 // Bound the zstd window allocation to the configured output
                 // limit (clamped to the format's 10..=27 range) instead of
                 // accepting the decoder default of up to 128 MiB.
                 let window_log = zstd_window_log_for(max_output);
-                let mut dctx = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                let mut dctx = DCtx::try_create().ok_or_else(|| {
                     CompressionError::Decompress("zstd context allocation failed".into())
                 })?;
-                dctx.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(window_log))
-                    .map_err(|e| {
-                        CompressionError::Decompress(format!("zstd window limit failed: {e:?}"))
+                dctx.set_parameter(DParameter::WindowLogMax(window_log))
+                    .map_err(|code| {
+                        CompressionError::Decompress(format!(
+                            "zstd window limit failed: {}",
+                            zstd::zstd_safe::get_error_name(code)
+                        ))
                     })?;
-                let reader = BufReader::new(input);
-                let decoder = zstd::stream::read::Decoder::with_context(reader, &mut dctx);
-                let mut limited = decoder.take(max_output.saturating_add(1) as u64);
+                let mut in_buf = InBuffer::around(input);
                 let mut out = Vec::new();
-                limited.read_to_end(&mut out).map_err(|e| {
-                    let msg = e.to_string();
-                    if msg.contains("too much memory")
-                        || msg.contains("windowTooLarge")
-                        || msg.contains("Window")
-                    {
-                        CompressionError::TooLarge {
-                            len: max_output.saturating_add(1),
-                            max: max_output,
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    let mut out_buf = OutBuffer::around(&mut chunk[..]);
+                    let before_in = in_buf.pos;
+                    match dctx.decompress_stream(&mut out_buf, &mut in_buf) {
+                        Ok(hint) => {
+                            let produced = out_buf.pos();
+                            if produced > 0 {
+                                push_bounded(&mut out, &chunk[..produced], max_output)?;
+                            }
+                            if hint == 0 {
+                                // Frame decoded. Reject unread trailing data
+                                // (a single stream frame carries one zstd frame).
+                                if in_buf.pos < input.len() {
+                                    return Err(CompressionError::Decompress(
+                                        "trailing data after zstd frame".into(),
+                                    ));
+                                }
+                                break;
+                            }
+                            if produced == 0 && in_buf.pos == before_in {
+                                return Err(CompressionError::Decompress(
+                                    "truncated zstd frame".into(),
+                                ));
+                            }
                         }
-                    } else {
-                        CompressionError::Decompress(msg)
+                        Err(code) => {
+                            if zstd_window_too_large(code) {
+                                return Err(CompressionError::TooLarge {
+                                    len: max_output.saturating_add(1),
+                                    max: max_output,
+                                });
+                            }
+                            if code
+                                == (ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize)
+                                    .wrapping_neg()
+                            {
+                                return Err(CompressionError::TooLarge {
+                                    len: max_output.saturating_add(1),
+                                    max: max_output,
+                                });
+                            }
+                            return Err(CompressionError::Decompress(format!(
+                                "zstd error code {code} ({})",
+                                zstd::zstd_safe::get_error_name(code)
+                            )));
+                        }
                     }
-                })?;
-                if out.len() > max_output {
-                    return Err(CompressionError::TooLarge {
-                        len: out.len(),
-                        max: max_output,
-                    });
                 }
                 Ok(out)
             }
@@ -204,6 +303,29 @@ mod tests {
             let _ = roundtrip;
         }
     }
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn zstd_window_limit_uses_structured_error_code() {
+        // A frame advertising a 1 MiB window must be rejected as TooLarge when
+        // the configured output limit only allows a 64 KiB window, regardless
+        // of whether error strings are compiled into libzstd (thin builds).
+        let data = vec![b'a'; 1024 * 1024];
+        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        compressor
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(20))
+            .unwrap();
+        let compressed = compressor.compress(&data).unwrap();
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &compressed, 64 * 1024),
+            Err(CompressionError::TooLarge { .. })
+        ));
+        // Malformed input remains a plain Decompress error (not TooLarge).
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, b"not a zstd frame", 64 * 1024),
+            Err(CompressionError::Decompress(_))
+        ));
+    }
+
     #[test]
     fn decompression_bounds_highly_expanding_payloads() {
         #[cfg(feature = "compression-gzip")]

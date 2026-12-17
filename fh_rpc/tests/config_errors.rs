@@ -137,6 +137,17 @@ async fn timeout_configs_reject_overflowing_or_unbounded_values() {
     assert!(Client::new(ccfg).await.is_err());
 
     let mut ccfg = ClientConfig::default();
+    ccfg.backoff.base = std::time::Duration::MAX;
+    assert!(Client::new(ccfg).await.is_err());
+    let mut ccfg = ClientConfig::default();
+    ccfg.backoff.max = std::time::Duration::MAX;
+    assert!(Client::new(ccfg).await.is_err());
+    let mut ccfg = ClientConfig::default();
+    ccfg.backoff.max = std::time::Duration::from_secs(25 * 60 * 60);
+    ccfg.backoff.base = std::time::Duration::from_millis(10);
+    assert!(Client::new(ccfg).await.is_err());
+
+    let mut ccfg = ClientConfig::default();
     ccfg.mux.write_timeout = Some(std::time::Duration::MAX);
     assert!(Client::new(ccfg).await.is_err());
 }
