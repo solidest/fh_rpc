@@ -40,13 +40,6 @@ pub(crate) async fn handle_connection(stream: TcpStream, shared: Arc<ServerShare
     let handler_shared = Arc::clone(&shared);
     let handler_sem = Arc::clone(&conn_sem);
     let handler = Arc::new(move |stream: Arc<MuxStream>| {
-        if handler_shared.is_shutdown() {
-            tokio::spawn(async move {
-                stream.reset(reset_code::CANCELLED).await;
-                stream.release().await;
-            });
-            return;
-        }
         let shared2 = Arc::clone(&handler_shared);
         let sem2 = Arc::clone(&handler_sem);
         tokio::spawn(async move {
@@ -256,6 +249,8 @@ async fn handle_incoming_stream(
     let deadline = deadline_from_remaining(preamble.deadline_remaining_ms);
     let trace_context = preamble.trace_context;
     let route = RouteString::from_str(preamble.method_name.unwrap_or(""));
+    let health_route = crate::server::health_route_service(route.as_str());
+    let is_health_route = health_route.is_some();
 
     // For streaming modes, open the response unidirectional logical stream and
     // write its PREAMBLE before authorization/handler execution.
@@ -348,7 +343,6 @@ async fn handle_incoming_stream(
             true,
         ),
     };
-    let is_health_route = route.as_str() == "__fh_rpc/health";
     let event_level = if is_health_route {
         EventLevel::Off
     } else {
@@ -371,6 +365,33 @@ async fn handle_incoming_stream(
     };
     let started = std::time::Instant::now();
     trace::emit_call_start(&span, event_level, call_id, route.as_str());
+
+    if shared.is_shutdown() && !is_health_route {
+        let _ = send_status_and_fin(
+            response_for_frames,
+            StatusCode::Unavailable,
+            "server shutting down",
+            &limits,
+        )
+        .await;
+        response_for_frames.release().await;
+        stream.release().await;
+        trace::finish_span(
+            &span,
+            event_level,
+            trace::FinishInfo {
+                code: StatusCode::Unavailable,
+                raw_code: StatusCode::Unavailable.as_u32(),
+                success: false,
+                duration_ms: trace::elapsed_ms(started),
+                messages_sent: 0,
+                messages_received: 0,
+                reason: Some("server shutting down".into()),
+                cancelled: false,
+            },
+        );
+        return;
+    }
 
     // Concurrency limits and rate limiting (DESIGN 9.3).
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
@@ -462,7 +483,7 @@ async fn handle_incoming_stream(
         }
     };
 
-    let is_health = route.as_str() == "__fh_rpc/health";
+    let is_health = is_health_route;
     let entry = if is_health {
         None
     } else {
@@ -551,7 +572,7 @@ async fn handle_incoming_stream(
     let _call_guard = CallGuard::new(Arc::clone(&shared), endpoint_permit, conn_permit);
 
     let created: Result<Pin<Box<dyn Future<Output = ()> + Send + 'static>>, ()> = if is_health {
-        Ok(Box::pin(run_health(call.clone())))
+        Ok(Box::pin(run_health(call.clone(), Arc::clone(&shared))))
     } else {
         let entry = match entry {
             Some(e) => e,
@@ -685,10 +706,19 @@ fn empty_doc_fhbin() -> Result<Vec<u8>, RpcError> {
     Ok(out)
 }
 
-async fn run_health(call: ServerCall) {
+async fn run_health(call: ServerCall, shared: Arc<ServerShared>) {
     let result: Result<(), RpcError> = async {
         let _req = call.recv_unary_message().await?;
-        let bytes = empty_doc_fhbin()?;
+        let bytes = match crate::server::health_route_service(call.route()) {
+            Some(Some(service)) => {
+                let status = shared.serving_status(service);
+                let mut out = Vec::new();
+                crate::message::Encode::encode(&status, &mut out)
+                    .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+                out
+            }
+            _ => empty_doc_fhbin()?,
+        };
         call.send_encoded(Bytes::from(bytes)).await?;
         call.finish_ok().await?;
         Ok(())

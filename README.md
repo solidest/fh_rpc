@@ -9,7 +9,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 > 跨主机线协议帧（含方法名、调用元信息与业务载荷）在网络上以明文传输，任何能访问网络路径的一方都可读取或篡改；同主机内具有相应权限的进程可能读取共享内存段。需要安全保障时，请在部署层使用 TLS 终止代理/服务网格/VPN 提供加密与认证，或自行在应用层实现鉴权。请勿在不可信网络上直接暴露默认端点。
 
 > [!NOTE]
-> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.21、DESIGN v1.20）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
+> 项目已按路线图完成 M0～M6 实现（对应 PRD v1.22、DESIGN v1.21）：`fh_rpc` 核心库、`fh_rpc_macros` 过程宏、双传输（iceoryx2 IPC / TCP 多路复用）、测试套件、模糊测试目标、基准脚本与示例均已落地。API 细节以 [`docs/DESIGN.md`](docs/DESIGN.md) 与 `cargo doc` 为准；实测性能与偏差见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)。
 
 ---
 
@@ -41,7 +41,7 @@ fh_rpc 采用**自适应双传输**：同主机进程间通信自动使用 **ice
 | 高效编解码 | 复用 fh_data 的 FhBin v2 二进制格式，支持零拷贝文档视图与确定性输出 |
 | 四种调用模式 | 一元、服务端流式、客户端流式、双向流 |
 | 超时与取消 | 调用级截止时间传播；重置逻辑流（`STREAM_RESET`/`STOP_SENDING`）即取消信号 |
-| 负载均衡 | 内置轮询与随机策略，可插拔扩展点；不健康端点自动摘除并可恢复 |
+| 负载均衡 | 内置轮询、随机、首端点、一致性哈希、局域感知与异常端点剔除策略；可选轻量 DNS Resolver；不健康/非 Serving 端点自动摘除并可恢复 |
 | 原生 tracing | 自动为每次调用创建 Span（客户端与服务端可关联）、输出关键事件与日志，无需业务埋点 |
 | 安全 Rust | 核心库为安全 Rust，畸形输入不 panic、不越界；解码入口覆盖模糊测试 |
 
@@ -198,10 +198,17 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 | InvalidArgument | 3 | 请求参数不合法（由业务或解码校验产生） |
 | DeadlineExceeded | 4 | 调用超过截止时间 |
 | NotFound | 5 | 目标方法或资源不存在 |
+| AlreadyExists | 6 | 目标资源已存在 |
+| PermissionDenied | 7 | 权限不足 |
 | ResourceExhausted | 8 | 超出配额或并发上限 |
+| FailedPrecondition | 9 | 系统状态不满足操作前提 |
+| Aborted | 10 | 事务/并发冲突中止 |
+| OutOfRange | 11 | 参数超出允许范围 |
 | Unimplemented | 12 | 方法未注册或对端不支持 |
 | Internal | 13 | 服务端内部错误（业务 panic 的兜底） |
 | Unavailable | 14 | 连接不可用、对端不可达或被关闭 |
+| DataLoss | 15 | 数据丢失或不可恢复 |
+| Unauthenticated | 16 | 未认证（由应用层校验产生） |
 
 - 调用错误区分**调用层错误**（超时、取消、连接不可用、状态码）与**应用层错误**（状态码 + fh_data 详情文档）。
 - 错误类型轻量、可克隆；常见调用层错误不产生堆分配，远端消息与应用详情以共享引用携带，克隆只增加引用计数。
@@ -223,8 +230,10 @@ let resp = stub.ping_with(CallOptions::deadline(Duration::from_millis(500)), req
 
 - 客户端可同时维护到多个服务端地址的连接，按需建立、失败后退避重连。
 - 提供可选的主/被动健康探测，不通过的目标自动移出候选集合，恢复后回归。
-- 内置 **轮询（Round-Robin）** 与 **随机（Random）** 两种负载均衡策略，预留策略扩展点（如一致性哈希、按路由规则）。
-- 地址解析接口：静态配置或自定义 Resolver 产出端点列表供负载均衡消费。
+- 内置 **轮询（Round-Robin）**、**随机（Random）**、**首端点（PickFirst）**、**一致性哈希（ConsistentHash）**、**局域感知（LocalityAware）** 与 **异常端点剔除（OutlierEjection）** 策略，预留策略扩展点。
+- 地址解析接口：静态配置或自定义 Resolver 产出端点列表供负载均衡消费；启用 `dns-resolver` feature 提供基于 Tokio `lookup_host` 的 `DnsResolver`。
+- 健康检查保留 `__fh_rpc/health` 并扩展 `__fh_rpc/health/<service>` 按服务返回 `Serving`/`NotServing`/`Unknown`；优雅关闭先置 `NotServing` 再排空在途调用。
+- 可选调用级重试（`RetryPolicy` + `CallOptions::idempotent`/`wait_for_ready`，仅一元幂等调用重试，支持总预算与 Span `rpc.attempts`）；可选 TCP gzip/zstd 载荷压缩（feature `compression-gzip`/`compression-zstd`，默认关闭，连接前导协商）。
 - 本期不提供独立注册中心或 DNS-SD 实现；负载均衡粒度为“到目标端点的连接”。
 
 ---
@@ -267,7 +276,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 ## 性能目标
 
-以下为 PRD v1.21（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
+以下为 PRD v1.22（6.1 节）性能目标。基准脚本、`alloc_probe` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差说明见 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)（release 构建、同机同网络、多次测量取中位数）：
 
 | 指标 | 条件 | 达标线 |
 |---|---|---|
@@ -298,8 +307,8 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 文档 | 内容 |
 |---|---|
 | [`README.md`](README.md)（本文） | 产品概览、安装、最小示例与不包含项声明 |
-| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.21） |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.20） |
+| [`docs/PRD.md`](docs/PRD.md) | 产品需求、功能需求、行为规格与验收标准（v1.22） |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 技术设计：trait 宏、调用协议与流帧格式、状态消息、iceoryx2 IPC / TCP 双传输与自动选择（v1.21） |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | 基准环境、复现命令、实测结果与偏差说明 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
@@ -309,7 +318,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.20](docs/DESIGN.md)） |
+| M0 | 服务契约与内部协议设计，形成 DESIGN 初稿 | 已完成（[DESIGN v1.21](docs/DESIGN.md)） |
 | M1 | 一元调用、编解码与双传输闭环（同主机 IPC + 跨主机/回环 TCP、自动选择与回退）；基准脚本校准性能目标 | 已完成 |
 | M2 | 三种流式调用（背压、提前结束与取消语义） | 已完成 |
 | M3 | 错误、超时与连接管理 | 已完成 |

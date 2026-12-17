@@ -555,10 +555,7 @@ async fn accept_channel(
     let mut last_call_id = 0u64;
     let mut slot_seen_publisher = false;
     loop {
-        if shutdown.load(Ordering::Acquire)
-            || shared.is_shutdown()
-            || core.closed.load(Ordering::Acquire)
-        {
+        if shutdown.load(Ordering::Acquire) || core.closed.load(Ordering::Acquire) {
             break;
         }
         let Some((first_frame, channel_id)) = wait_next_first_frame(
@@ -676,10 +673,8 @@ async fn wait_next_first_frame(
     let mut waiter = PollWaiter::new();
     let mut idle_backoff = Duration::from_micros(50);
     loop {
-        if shutdown.load(Ordering::Acquire)
-            || shared.is_shutdown()
-            || core.closed.load(Ordering::Acquire)
-        {
+        let _ = shared;
+        if shutdown.load(Ordering::Acquire) || core.closed.load(Ordering::Acquire) {
             return None;
         }
         match core.req_sub.receive() {
@@ -1609,6 +1604,8 @@ async fn run_ipc_pipeline(
         None => return,
     };
     let route = RouteString::from_str(preamble.method_name.unwrap_or(""));
+    let health_route = crate::server::health_route_service(route.as_str());
+    let is_health_route = health_route.is_some();
 
     let (trace_id, span_id, parent_span_id, sampled) = match trace_context {
         Some(tc) => (
@@ -1624,7 +1621,6 @@ async fn run_ipc_pipeline(
             true,
         ),
     };
-    let is_health_route = route.as_str() == "__fh_rpc/health";
     let event_level = if is_health_route {
         EventLevel::Off
     } else {
@@ -1647,6 +1643,34 @@ async fn run_ipc_pipeline(
     };
     let started = Instant::now();
     trace::emit_call_start(&span, event_level, call_id, route.as_str());
+
+    if shared.is_shutdown() && !is_health_route {
+        send_error_response(
+            &backend,
+            mode,
+            call_id,
+            deadline,
+            StatusCode::Unavailable,
+            "server shutting down",
+            &limits,
+        )
+        .await;
+        trace::finish_span(
+            &span,
+            event_level,
+            trace::FinishInfo {
+                code: StatusCode::Unavailable,
+                raw_code: StatusCode::Unavailable.as_u32(),
+                success: false,
+                duration_ms: trace::elapsed_ms(started),
+                messages_sent: 0,
+                messages_received: 0,
+                reason: Some("server shutting down".into()),
+                cancelled: false,
+            },
+        );
+        return;
+    }
 
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -1709,7 +1733,7 @@ async fn run_ipc_pipeline(
         }
     }
 
-    let is_health = route.as_str() == "__fh_rpc/health";
+    let is_health = is_health_route;
     let entry = if is_health {
         None
     } else {
@@ -1825,7 +1849,7 @@ async fn run_ipc_pipeline(
     let _call_guard = CallGuard::new_ipc(Arc::clone(&shared), endpoint_permit);
 
     let created: Result<Pin<Box<dyn Future<Output = ()> + Send + 'static>>, ()> = if is_health {
-        Ok(Box::pin(run_health(call.clone())))
+        Ok(Box::pin(run_health(call.clone(), Arc::clone(&shared))))
     } else {
         let entry = match entry {
             Some(e) => e,
@@ -1942,11 +1966,20 @@ async fn run_ipc_pipeline(
     drop(_call_guard);
 }
 
-async fn run_health(call: ServerCall) {
+async fn run_health(call: ServerCall, shared: Arc<ServerShared>) {
     let result: Result<(), RpcError> = async {
         let _req = call.recv_unary_message().await?;
-        let bytes = crate::message::encode_empty_doc()
-            .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+        let bytes = match crate::server::health_route_service(call.route()) {
+            Some(Some(service)) => {
+                let status = shared.serving_status(service);
+                let mut out = Vec::new();
+                crate::message::Encode::encode(&status, &mut out)
+                    .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+                out
+            }
+            _ => crate::message::encode_empty_doc()
+                .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?,
+        };
         call.send_encoded(Bytes::from(bytes)).await?;
         call.finish_ok().await?;
         Ok(())

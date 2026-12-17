@@ -81,22 +81,26 @@ pub fn apply_socket_options(socket: &tokio::net::TcpSocket, cfg: &TcpConfig) {
 
 /// Build this side's client connection preface.
 pub fn client_preface(cfg: &ClientConfig) -> ConnectionPreface {
-    ConnectionPreface::new(
+    let mut preface = ConnectionPreface::new(
         PROTOCOL_VERSION,
         cfg.mux.stream_recv_window,
         cfg.mux.conn_recv_window,
         cfg.mux.max_incoming_streams,
-    )
+    );
+    preface.flags |= crate::mux::compression_flags_for(&cfg.mux.compression);
+    preface
 }
 
 /// Build this side's server connection preface.
 pub fn server_preface(cfg: &ServerConfig) -> ConnectionPreface {
-    ConnectionPreface::new(
+    let mut preface = ConnectionPreface::new(
         PROTOCOL_VERSION,
         cfg.mux.stream_recv_window,
         cfg.mux.conn_recv_window,
         cfg.mux.max_incoming_streams,
-    )
+    );
+    preface.flags |= crate::mux::compression_flags_for(&cfg.mux.compression);
+    preface
 }
 
 /// Validate an incoming peer preface against protocol rules and configured

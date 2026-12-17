@@ -26,6 +26,77 @@ use crate::mux::MuxConnection;
 use crate::proto::CallMode;
 use crate::transport::tcp::handshake::apply_socket_options;
 
+/// Per-service health/serving state returned by the reserved health route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ServingStatus {
+    Serving = 0,
+    NotServing = 1,
+    #[default]
+    Unknown = 2,
+}
+
+impl ServingStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ServingStatus::Serving => "SERVING",
+            ServingStatus::NotServing => "NOT_SERVING",
+            ServingStatus::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "SERVING" => Some(ServingStatus::Serving),
+            "NOT_SERVING" => Some(ServingStatus::NotServing),
+            "UNKNOWN" => Some(ServingStatus::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ServingStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl crate::message::Encode for ServingStatus {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), crate::message::EncodeError> {
+        let text = self.as_str().to_string();
+        crate::message::Encode::encode(&text, out)
+    }
+}
+
+impl crate::message::Decode<'_> for ServingStatus {
+    fn decode(src: &[u8]) -> Result<Self, crate::message::DecodeError> {
+        let text = <String as crate::message::Decode>::decode(src)?;
+        ServingStatus::parse(&text)
+            .ok_or_else(|| crate::message::DecodeError::Other("invalid ServingStatus".into()))
+    }
+}
+
+impl crate::message::DecodeOwned for ServingStatus {
+    fn decode_owned(src: bytes::Bytes) -> Result<Self, crate::message::DecodeError> {
+        let text = <String as crate::message::DecodeOwned>::decode_owned(src)?;
+        ServingStatus::parse(&text)
+            .ok_or_else(|| crate::message::DecodeError::Other("invalid ServingStatus".into()))
+    }
+}
+
+/// Parse a reserved health route: `__fh_rpc/health` (generic) or
+/// `__fh_rpc/health/<service>` (per-service status).
+pub(crate) fn health_route_service(route: &str) -> Option<Option<&str>> {
+    if route == "__fh_rpc/health" {
+        Some(None)
+    } else {
+        route
+            .strip_prefix("__fh_rpc/health/")
+            .filter(|service| !service.is_empty() && !service.contains('/'))
+            .map(Some)
+    }
+}
+
 /// Error returned by `Server::bind`.
 #[derive(Debug)]
 pub enum BindError {
@@ -114,6 +185,7 @@ pub(crate) struct ServerShared {
     pub shutdown_notify: Notify,
     pub connections: Mutex<Vec<(u64, MuxConnection)>>,
     pub next_conn_id: AtomicU64,
+    pub service_status: RwLock<HashMap<String, ServingStatus>>,
     #[cfg(feature = "ipc")]
     pub ipc: Mutex<Option<Arc<crate::transport::ipc::IpcServerRuntime>>>,
 }
@@ -147,6 +219,51 @@ impl ServerShared {
             Err(p) => p.into_inner(),
         };
         guard.get(route).cloned()
+    }
+
+    pub fn set_service_status(&self, service: &str, status: ServingStatus) {
+        let mut guard = match self.service_status.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.insert(service.to_owned(), status);
+    }
+
+    pub fn serving_status(&self, service: &str) -> ServingStatus {
+        if let Ok(guard) = self.service_status.read() {
+            if let Some(status) = guard.get(service) {
+                return *status;
+            }
+        }
+        let registered = {
+            let prefix = format!("{service}/");
+            match self.registry.read() {
+                Ok(guard) => guard.keys().any(|route| route.starts_with(&prefix)),
+                Err(p) => p
+                    .into_inner()
+                    .keys()
+                    .any(|route| route.starts_with(&prefix)),
+            }
+        };
+        if registered {
+            if self.is_shutdown() {
+                ServingStatus::NotServing
+            } else {
+                ServingStatus::Serving
+            }
+        } else {
+            ServingStatus::Unknown
+        }
+    }
+
+    pub fn mark_all_not_serving(&self) {
+        let mut guard = match self.service_status.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for status in guard.values_mut() {
+            *status = ServingStatus::NotServing;
+        }
     }
 }
 
@@ -226,6 +343,7 @@ impl Server {
             shutdown_notify: Notify::new(),
             connections: Mutex::new(Vec::new()),
             next_conn_id: AtomicU64::new(1),
+            service_status: RwLock::new(HashMap::new()),
             config,
             #[cfg(feature = "ipc")]
             ipc: Mutex::new(None),
@@ -298,6 +416,16 @@ impl Server {
         &self.shared.config
     }
 
+    /// Set the serving status for one registered service.
+    pub fn set_service_status(&self, service: impl Into<String>, status: ServingStatus) {
+        self.shared.set_service_status(&service.into(), status);
+    }
+
+    /// Current serving status for one service.
+    pub fn service_status(&self, service: &str) -> ServingStatus {
+        self.shared.serving_status(service)
+    }
+
     /// Register a service set (macro-generated or manual).
     pub fn register<S: ServiceSet>(&mut self, svc: S) -> Result<(), RegisterError> {
         svc.register_into(self)
@@ -342,6 +470,9 @@ impl Server {
         for entry in entries {
             guard.insert(entry.route.clone(), Arc::new(entry));
         }
+        drop(guard);
+        self.shared
+            .set_service_status(&descriptor.service_name, ServingStatus::Serving);
         Ok(())
     }
 
@@ -371,10 +502,12 @@ impl Server {
             return;
         }
         self.shutdown_done = true;
+        // Graceful drain: advertise NotServing first so health probes and load
+        // balancers move new calls away before connections are closed.
+        self.shared.mark_all_not_serving();
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.shutdown_notify.notify_waiters();
 
-        // Tell every connection we will not accept new streams.
         let conns: Vec<(u64, MuxConnection)> = {
             let guard = match self.shared.connections.lock() {
                 Ok(g) => g,
@@ -382,16 +515,10 @@ impl Server {
             };
             guard.clone()
         };
-        for (_, conn) in &conns {
-            conn.send_goaway_current().await;
-        }
 
-        #[cfg(feature = "ipc")]
-        if let Some(rt) = &self.ipc_runtime {
-            rt.shutdown();
-        }
-
-        // Wait for active calls bounded by graceful_timeout.
+        // Drain active calls first while connections remain open and answer
+        // per-service health probes with NotServing; non-health new calls are
+        // rejected with Unavailable by the pipeline.
         let grace = self.shared.config.graceful_timeout;
         let wait = async {
             loop {
@@ -406,6 +533,10 @@ impl Server {
         };
         let _ = tokio::time::timeout(grace, wait).await;
 
+        // Tell every connection we will not accept new streams, then close.
+        for (_, conn) in &conns {
+            conn.send_goaway_current().await;
+        }
         for (_, conn) in conns {
             conn.close(
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)

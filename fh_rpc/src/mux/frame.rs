@@ -425,6 +425,40 @@ pub struct ConnectionPreface {
 pub const PREFACE_LEN: usize = 22;
 pub const PREFACE_MAGIC: [u8; 4] = *b"FHRP";
 pub const PREFACE_FLAG_REJECT: u16 = 0x0001;
+/// Capability flags advertising optional payload compression algorithms.
+pub const PREFACE_FLAG_COMPRESS_GZIP: u16 = 0x0002;
+pub const PREFACE_FLAG_COMPRESS_ZSTD: u16 = 0x0004;
+pub const PREFACE_FLAG_COMPRESSION_MASK: u16 =
+    PREFACE_FLAG_COMPRESS_GZIP | PREFACE_FLAG_COMPRESS_ZSTD;
+
+/// Local compression capability bits for this build/config.
+pub fn compression_flags_for(config: &crate::config::CompressionConfig) -> u16 {
+    if !config.enabled || !config.algorithm.feature_enabled() {
+        return 0;
+    }
+    match config.algorithm {
+        crate::config::CompressionAlgorithm::Gzip => PREFACE_FLAG_COMPRESS_GZIP,
+        crate::config::CompressionAlgorithm::Zstd => PREFACE_FLAG_COMPRESS_ZSTD,
+    }
+}
+
+/// Negotiate the compression algorithm from the peer's advertised flags and
+/// the locally enabled algorithm. Returns None when compression is disabled
+/// or unsupported by the peer (downgrade to uncompressed).
+pub fn negotiated_compression(
+    local: &crate::config::CompressionConfig,
+    peer_flags: u16,
+) -> Option<crate::config::CompressionAlgorithm> {
+    if !local.enabled || !local.algorithm.feature_enabled() {
+        return None;
+    }
+    let needed = compression_flags_for(local);
+    if needed != 0 && peer_flags & needed != 0 {
+        Some(local.algorithm)
+    } else {
+        None
+    }
+}
 
 /// Reject reason values in the connection preface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,7 +541,9 @@ impl ConnectionPreface {
         }
         let proto_version = u16::from_le_bytes([src[4], src[5]]);
         let flags = u16::from_le_bytes([src[6], src[7]]);
-        if flags & !PREFACE_FLAG_REJECT != 0 {
+        if flags & !(PREFACE_FLAG_REJECT | PREFACE_FLAG_COMPRESSION_MASK) != 0
+            || (flags & PREFACE_FLAG_REJECT != 0 && flags & PREFACE_FLAG_COMPRESSION_MASK != 0)
+        {
             return Err(MuxError::InvalidFlagsValue(flags));
         }
         let reject_reason = u16::from_le_bytes([src[8], src[9]]);
@@ -700,7 +736,7 @@ mod tests {
         assert!(dec.is_reject());
         assert_eq!(dec.reject_reason, 1);
         let mut bad_flags = rb;
-        bad_flags[6] = 0x02;
+        bad_flags[6] = 0x08;
         assert!(matches!(
             ConnectionPreface::decode(&bad_flags),
             Err(MuxError::InvalidFlagsValue(_))

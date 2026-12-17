@@ -62,13 +62,17 @@ pub mod trace;
 pub mod transport;
 
 pub use cancel::{CancelHandle, CancelToken};
+#[cfg(feature = "dns-resolver")]
+pub use client::DnsResolver;
 pub use client::{
-    CallOptions, CallOutcome, Client, ClientError, ClientHandle, EndpointEntry, LoadBalancer,
-    Random, Resolver, RoundRobin, StaticResolver,
+    CallOptions, CallOutcome, Client, ClientError, ClientHandle, ConsistentHash, EndpointEntry,
+    LoadBalancer, LocalityAware, OutlierEjection, OutlierEjectionConfig, PickFirst, Random,
+    Resolver, RoundRobin, StaticResolver,
 };
 pub use config::{
-    BackoffConfig, ClientConfig, ConfigError, EventLevel, HealthCheckConfig, IpcConfig, MuxConfig,
-    RateLimit, ServerConfig, TcpConfig, TransportMode,
+    BackoffConfig, ClientConfig, CompressionAlgorithm, CompressionConfig, ConfigError, EventLevel,
+    HealthCheckConfig, IpcConfig, MuxConfig, RateLimit, RetryPolicy, ServerConfig, TcpConfig,
+    TransportMode,
 };
 pub use error::{Origin, RpcError, StatusCode};
 #[cfg(feature = "serde-adapter")]
@@ -80,7 +84,7 @@ pub use message::{
 pub use proto::{CallMode, Frame, FrameLimits, Status};
 pub use server::{
     BindError, DispatchFn, MethodDef, MethodEntry, RegisterError, Server, ServerCall,
-    ServiceDescriptor, ServiceSet,
+    ServiceDescriptor, ServiceSet, ServingStatus,
 };
 pub use transport::EndpointScope;
 pub use transport::{TransportKind, TransportSelector};

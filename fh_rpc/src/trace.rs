@@ -108,6 +108,7 @@ pub(crate) fn make_span(
                 rpc.duration_ms = Empty,
                 rpc.messages_sent = Empty,
                 rpc.messages_received = Empty,
+                rpc.attempts = Empty,
                 fh.trace_id = trace_id.as_str(),
                 fh.span_id = span_id.as_str(),
                 fh.parent_span_id = Empty,
@@ -125,6 +126,12 @@ pub(crate) fn make_span(
         span.record("fh.parent_span_id", parent.as_str());
     }
     span
+}
+
+pub(crate) fn record_attempts(span: &Span, attempts: u32) {
+    if !span.is_disabled() {
+        span.record("rpc.attempts", attempts);
+    }
 }
 
 pub(crate) fn emit_call_start(span: &Span, level: EventLevel, call_id: u64, route: &str) {

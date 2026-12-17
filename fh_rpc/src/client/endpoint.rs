@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 use crate::error::RpcError;
 use crate::mux::{MuxConnection, MuxStream};
 use crate::proto::CallMode;
+use crate::server::ServingStatus;
 use crate::transport::TransportKind;
 
 /// Cached connection state for a TCP endpoint.
@@ -57,6 +58,7 @@ pub struct EndpointEntry {
     active_successes: AtomicU32,
     pub(crate) tcp_conn: tokio::sync::Mutex<EndpointConnState>,
     pub(crate) pending_streams: Mutex<PendingStreamMap>,
+    service_status: Mutex<HashMap<String, ServingStatus>>,
 }
 
 impl EndpointEntry {
@@ -71,6 +73,7 @@ impl EndpointEntry {
             active_successes: AtomicU32::new(0),
             tcp_conn: tokio::sync::Mutex::new(EndpointConnState::Idle),
             pending_streams: Mutex::new(Arc::new(Mutex::new(HashMap::new()))),
+            service_status: Mutex::new(HashMap::new()),
         }
     }
 
@@ -116,6 +119,31 @@ impl EndpointEntry {
 
     pub fn mark_unhealthy(&self) {
         self.set_health(HealthStatus::Unhealthy);
+    }
+
+    /// Set the last observed serving status for one service on this endpoint.
+    pub fn set_service_status(&self, service: &str, status: ServingStatus) {
+        let mut guard = self
+            .service_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(service.to_owned(), status);
+    }
+
+    /// Last observed serving status for one service on this endpoint.
+    pub fn service_status(&self, service: &str) -> Option<ServingStatus> {
+        let guard = self
+            .service_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(service).copied()
+    }
+
+    pub(crate) fn accepts_service(&self, service: &str) -> bool {
+        !matches!(
+            self.service_status(service),
+            Some(ServingStatus::NotServing) | Some(ServingStatus::Unknown)
+        )
     }
 
     pub(crate) fn record_passive_failure(&self, threshold: u32) -> bool {

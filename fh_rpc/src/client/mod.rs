@@ -7,7 +7,12 @@ pub mod lb;
 pub mod resolver;
 
 pub use endpoint::{EndpointEntry, HealthStatus};
-pub use lb::{CallOutcome, LoadBalancer, Random, RoundRobin};
+pub use lb::{
+    CallOutcome, ConsistentHash, LoadBalancer, LocalityAware, OutlierEjection,
+    OutlierEjectionConfig, PickFirst, Random, RoundRobin,
+};
+#[cfg(feature = "dns-resolver")]
+pub use resolver::DnsResolver;
 pub use resolver::{Resolver, StaticResolver};
 
 use std::collections::HashMap;
@@ -19,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
-use crate::config::{validate_client_config, ClientConfig, ConfigError, TransportMode};
+use crate::config::{
+    validate_client_config, validate_retry_policy, ClientConfig, ConfigError, RetryPolicy,
+    TransportMode,
+};
 use crate::error::{Origin, RpcError, StatusCode};
 use crate::message::stream::{BidiCall, ClientStreamCall, ResponseStream};
 use crate::message::{encode_message, DecodeOwned, Encode, Message};
@@ -59,10 +67,21 @@ impl From<ConfigError> for ClientError {
 }
 
 /// Per-call options.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CallOptions {
     pub deadline: Option<Duration>,
     pub cancel_token: Option<crate::cancel::CancelToken>,
+    /// Explicitly marks this unary call as idempotent, enabling configured
+    /// retries. Non-idempotent calls are never retried.
+    pub idempotent: bool,
+    /// Wait for transport readiness on `Unavailable` until the deadline/budget
+    /// instead of failing fast.
+    pub wait_for_ready: bool,
+    /// Optional per-call retry policy overriding `ClientConfig::retry`.
+    pub retry: Option<RetryPolicy>,
+    /// Internal 1-based attempt number recorded on the call Span.
+    #[doc(hidden)]
+    pub attempt: u32,
 }
 
 impl CallOptions {
@@ -74,7 +93,7 @@ impl CallOptions {
     pub fn deadline(duration: Duration) -> Self {
         CallOptions {
             deadline: Some(duration),
-            cancel_token: None,
+            ..CallOptions::default()
         }
     }
 
@@ -90,11 +109,49 @@ impl CallOptions {
         self
     }
 
+    /// Mark the call as idempotent (eligible for configured retry).
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+
+    /// Convenience idempotent marker.
+    pub fn idempotent(mut self) -> Self {
+        self.idempotent = true;
+        self
+    }
+
+    /// Enable/disable wait-for-ready semantics.
+    pub fn with_wait_for_ready(mut self, wait_for_ready: bool) -> Self {
+        self.wait_for_ready = wait_for_ready;
+        self
+    }
+
+    /// Override the retry policy for this call.
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry = Some(policy);
+        self
+    }
+
     /// Create options with a cancellation token.
     pub fn cancel_token(token: crate::cancel::CancelToken) -> Self {
         CallOptions {
             deadline: None,
             cancel_token: Some(token),
+            ..CallOptions::default()
+        }
+    }
+}
+
+impl Default for CallOptions {
+    fn default() -> Self {
+        CallOptions {
+            deadline: None,
+            cancel_token: None,
+            idempotent: false,
+            wait_for_ready: false,
+            retry: None,
+            attempt: 1,
         }
     }
 }
@@ -238,20 +295,40 @@ impl ClientInner {
         Ok(entries)
     }
 
-    pub(crate) async fn pick_endpoint(&self, name: &str) -> Result<Arc<EndpointEntry>, RpcError> {
+    pub(crate) async fn pick_endpoint_keyed(
+        &self,
+        name: &str,
+        key: &str,
+    ) -> Result<Arc<EndpointEntry>, RpcError> {
         let entries = self.resolve_entries(name).await?;
-        if entries.len() == 1 {
-            let only = &entries[0];
-            if only.is_healthy() || self.config.fallback_to_all_endpoints {
-                return Ok(Arc::clone(only));
+        let all_serving = entries.iter().all(|e| e.accepts_service(name));
+        let mut filtered_serving: Vec<Arc<EndpointEntry>> = Vec::new();
+        let serving: &[Arc<EndpointEntry>] = if all_serving {
+            entries.as_slice()
+        } else {
+            filtered_serving.extend(entries.iter().filter(|e| e.accepts_service(name)).cloned());
+            &filtered_serving
+        };
+        if serving.is_empty() {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message(format!("no available endpoints for '{name}'")));
+        }
+        let all_healthy = serving.iter().all(|e| e.is_healthy());
+        let picked = if all_healthy {
+            self.config.load_balancer.pick_keyed(serving, Some(key))
+        } else {
+            let mut candidates: Vec<Arc<EndpointEntry>> =
+                serving.iter().filter(|e| e.is_healthy()).cloned().collect();
+            if candidates.is_empty() && self.config.fallback_to_all_endpoints {
+                candidates.extend(serving.iter().cloned());
+            }
+            if candidates.is_empty() {
+                None
+            } else {
+                self.config.load_balancer.pick_keyed(&candidates, Some(key))
             }
         }
-        let mut candidates: Vec<Arc<EndpointEntry>> =
-            entries.iter().filter(|e| e.is_healthy()).cloned().collect();
-        if candidates.is_empty() && self.config.fallback_to_all_endpoints {
-            candidates = entries.iter().cloned().collect();
-        }
-        let picked = self.config.load_balancer.pick(&candidates).ok_or_else(|| {
+        .ok_or_else(|| {
             RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message(format!("no available endpoints for '{name}'"))
         })?;
@@ -308,6 +385,17 @@ impl ClientInner {
         let mut out = Vec::new();
         for cached in cache.values() {
             out.extend(cached.entries.iter().cloned());
+        }
+        out
+    }
+
+    pub(crate) fn all_service_entries(&self) -> Vec<(String, Arc<EndpointEntry>)> {
+        let cache = lock(&self.cache);
+        let mut out = Vec::new();
+        for (service, cached) in cache.iter() {
+            for entry in cached.entries.iter() {
+                out.push((service.clone(), Arc::clone(entry)));
+            }
         }
         out
     }
@@ -550,6 +638,94 @@ impl ClientHandle {
         result
     }
 
+    async fn dispatch_unary_with_retry(
+        &self,
+        route: &str,
+        req: Vec<u8>,
+        opts: CallOptions,
+    ) -> Result<(Message, Arc<crate::client::call::CallState>), RpcError> {
+        let policy = opts
+            .retry
+            .clone()
+            .or_else(|| self.inner.config.retry.clone());
+        if let Some(p) = &opts.retry {
+            validate_retry_policy(p)
+                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+        }
+        let retry_marked = opts.idempotent && policy.is_some();
+        let wait_ready = opts.wait_for_ready;
+        if !retry_marked && !wait_ready {
+            let entry = self
+                .inner
+                .pick_endpoint_keyed(service_for_route(route), route)
+                .await?;
+            return self.dispatch_unary(entry, route, req, opts, true).await;
+        }
+        let start = tokio::time::Instant::now();
+        let call_deadline = opts.deadline.and_then(|d| start.checked_add(d));
+        let budget_deadline = policy
+            .as_ref()
+            .and_then(|p| p.total_budget)
+            .and_then(|b| start.checked_add(b));
+        let deadline = match (call_deadline, budget_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mut attempt: u32 = 1;
+        let mut last_err: Option<RpcError> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if let Some(limit) = deadline {
+                if now >= limit {
+                    return Err(last_err
+                        .filter(|e| e.code() == StatusCode::DeadlineExceeded)
+                        .unwrap_or_else(RpcError::deadline_exceeded));
+                }
+            }
+            let mut attempt_opts = opts.clone();
+            attempt_opts.attempt = attempt;
+            if let Some(limit) = deadline {
+                attempt_opts.deadline = Some(limit.saturating_duration_since(now));
+            }
+            let result = match self
+                .inner
+                .pick_endpoint_keyed(service_for_route(route), route)
+                .await
+            {
+                Ok(entry) => {
+                    self.dispatch_unary(entry, route, req.clone(), attempt_opts, true)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            let err = match result {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            let policy_retry =
+                retry_marked && policy.as_ref().is_some_and(|p| p.should_retry(&err));
+            let wait_retry = wait_ready && err.code() == StatusCode::Unavailable;
+            let attempts_left = policy.as_ref().is_none_or(|p| attempt < p.max_attempts);
+            let can_retry = (policy_retry && attempts_left) || wait_retry;
+            if !can_retry || self.inner.closed.load(Ordering::Acquire) {
+                return Err(err);
+            }
+            let delay = if let Some(p) = &policy {
+                p.backoff(attempt.saturating_sub(1), backoff_jitter_sample())
+            } else {
+                self.inner
+                    .config
+                    .backoff
+                    .delay(attempt, backoff_jitter_sample())
+            };
+            last_err = Some(err);
+            attempt = attempt.saturating_add(1);
+            wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await?;
+        }
+    }
+
     /// Unary raw call returning the decoded response message container.
     pub async fn call_unary_bytes(
         &self,
@@ -566,8 +742,7 @@ impl ClientHandle {
                 "route must have the form Service/method",
             ));
         }
-        let entry = self.inner.pick_endpoint(route_service(route)).await?;
-        let (msg, state) = self.dispatch_unary(entry, route, req, opts, true).await?;
+        let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         state.finish_ok();
         Ok(msg)
     }
@@ -591,8 +766,7 @@ impl ClientHandle {
                 "route must have the form Service/method",
             ));
         }
-        let entry = self.inner.pick_endpoint(route_service(route)).await?;
-        let (msg, state) = self.dispatch_unary(entry, route, req, opts, true).await?;
+        let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         match crate::message::decode_owned_message::<T>(msg.into_payload()) {
             Ok(value) => {
                 state.finish_ok();
@@ -615,7 +789,10 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
-        let entry = self.inner.pick_endpoint(route_service(route)).await?;
+        let entry = self
+            .inner
+            .pick_endpoint_keyed(service_for_route(route), route)
+            .await?;
         let kind = self.inner.select_transport(&entry)?;
         let result = match kind {
             TransportKind::Tcp => {
@@ -655,7 +832,10 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
-        let entry = self.inner.pick_endpoint(route_service(route)).await?;
+        let entry = self
+            .inner
+            .pick_endpoint_keyed(service_for_route(route), route)
+            .await?;
         let kind = self.inner.select_transport(&entry)?;
         let result = match kind {
             TransportKind::Tcp => {
@@ -695,7 +875,10 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
-        let entry = self.inner.pick_endpoint(route_service(route)).await?;
+        let entry = self
+            .inner
+            .pick_endpoint_keyed(service_for_route(route), route)
+            .await?;
         let kind = self.inner.select_transport(&entry)?;
         let result = match kind {
             TransportKind::Tcp => call::start_bidi_tcp(&self.inner, &entry, route, opts).await,
@@ -738,6 +921,45 @@ impl ClientHandle {
         state.finish_ok();
         Ok(msg)
     }
+}
+
+fn backoff_jitter_sample() -> f64 {
+    let mut buf = [0u8; 8];
+    match getrandom::fill(&mut buf) {
+        Ok(()) => (u64::from_le_bytes(buf) as f64) / (u64::MAX as f64 + 1.0),
+        Err(_) => 0.5,
+    }
+}
+
+async fn wait_retry_delay(
+    delay: Duration,
+    deadline: Option<tokio::time::Instant>,
+    cancel: Option<&crate::cancel::CancelToken>,
+) -> Result<(), RpcError> {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    tokio::select! {
+        biased;
+        _ = async {
+            match deadline {
+                Some(limit) => tokio::time::sleep_until(limit).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(RpcError::deadline_exceeded()),
+        _ = async {
+            match cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err(RpcError::cancelled()),
+        _ = &mut sleep => Ok(()),
+    }
+}
+
+pub(crate) fn service_for_route(route: &str) -> &str {
+    route
+        .strip_prefix("__fh_rpc/health/")
+        .unwrap_or_else(|| route_service(route))
 }
 
 pub(crate) fn route_service(route: &str) -> &str {

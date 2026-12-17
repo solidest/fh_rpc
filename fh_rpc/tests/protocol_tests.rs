@@ -22,7 +22,7 @@ use fh_rpc::mux::frame::MAX_MUX_FRAME_PAYLOAD;
 use fh_rpc::mux::{
     ConnectionPreface, MuxFrame, RejectReason, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
 };
-use fh_rpc::proto::{FrameHeader, FrameType, PROTOCOL_VERSION};
+use fh_rpc::proto::{CallMode, FrameHeader, FrameType, FRAME_FLAG_COMPRESSED, PROTOCOL_VERSION};
 use fh_rpc::{Server, ServerConfig, ServiceDescriptor, Status, StatusCode};
 
 fn test_server_config() -> ServerConfig {
@@ -44,11 +44,17 @@ fn valid_client_preface() -> [u8; PREFACE_LEN] {
 }
 
 async fn raw_handshake(addr: std::net::SocketAddr) -> TcpStream {
+    raw_handshake_flags(addr, 0).await
+}
+
+async fn raw_handshake_flags(addr: std::net::SocketAddr, flags: u16) -> TcpStream {
     let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
         .await
         .unwrap()
         .unwrap();
-    stream.write_all(&valid_client_preface()).await.unwrap();
+    let mut preface = valid_client_preface();
+    preface[6..8].copy_from_slice(&flags.to_le_bytes());
+    stream.write_all(&preface).await.unwrap();
     let mut buf = [0u8; PREFACE_LEN];
     tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut buf))
         .await
@@ -720,5 +726,111 @@ async fn goaway_last_accepted_excludes_refused_streams() {
         }
     }
     assert_eq!(goaway, Some(2), "GOAWAY must not include refused stream id");
+}
+}
+
+#[cfg(feature = "compression-gzip")]
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_compressed_stream_is_rejected_without_panic() {
+    use fh_rpc::mux::PREFACE_FLAG_COMPRESS_GZIP;
+    use fh_rpc::{CompressionAlgorithm, CompressionConfig};
+
+    async fn run(flags: u16, server_enabled: bool) -> Option<StatusCode> {
+        let mut cfg = test_server_config();
+        cfg.mux.compression = CompressionConfig {
+            enabled: server_enabled,
+            algorithm: CompressionAlgorithm::Gzip,
+            threshold: 1,
+        };
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), cfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        server
+            .register_descriptor(
+                fh_rpc::ServiceDescriptor::new(
+                    "TestSvc",
+                    std::sync::Arc::new(()),
+                )
+                .method("add", fh_rpc::CallMode::Unary, dispatch_add),
+            )
+            .unwrap();
+        let mut s = raw_handshake_flags(addr, flags).await;
+        let preamble = encode_preamble(PROTOCOL_VERSION, CallMode::Unary as u8, 1, "TestSvc/add");
+        let corrupt = b"not a valid gzip payload".to_vec();
+        let header = FrameHeader {
+            ty: FrameType::Message.as_u8(),
+            flags: FRAME_FLAG_COMPRESSED,
+            len: corrupt.len() as u32,
+        };
+        let mut msg_frame = header.encode().to_vec();
+        msg_frame.extend_from_slice(&corrupt);
+        let mut stream_bytes = preamble;
+        stream_bytes.extend_from_slice(&msg_frame);
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+        )
+        .await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(stream_bytes),
+            },
+        )
+        .await;
+        send_mux(&mut s, &MuxFrame::StreamFin { stream_id: 2 }).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                let frame = match read_mux_frame(&mut s).await {
+                    Some(f) => f,
+                    None => return StatusCode::Unavailable,
+                };
+                match frame {
+                    MuxFrame::StreamData { stream_id: 2, data } => {
+                        buf.extend_from_slice(&data);
+                        while buf.len() >= 6 {
+                            let header = match FrameHeader::decode(&buf) {
+                                Ok(h) => h,
+                                Err(_) => break,
+                            };
+                            let total = 6 + header.len as usize;
+                            if buf.len() < total {
+                                break;
+                            }
+                            let payload = buf[6..total].to_vec();
+                            buf.drain(..total);
+                            if header.ty == FrameType::Status.as_u8() {
+                                if let Ok(status) = Status::decode(&payload, 64 * 1024) {
+                                    return status.code;
+                                }
+                            }
+                        }
+                    }
+                    MuxFrame::StreamReset { stream_id: 2, error_code } => {
+                        return fh_rpc::RpcError::from_reset_code(error_code).code();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(StatusCode::DeadlineExceeded);
+        server.shutdown().await;
+        Some(outcome)
+    }
+
+    // Negotiated compression: malformed compressed payload -> Internal error.
+    let negotiated = run(PREFACE_FLAG_COMPRESS_GZIP, true).await;
+    assert_eq!(negotiated, Some(StatusCode::Internal));
+    // Compressed flag without negotiation -> clear Internal error, no panic.
+    let unnegotiated = run(0, true).await;
+    assert_eq!(unnegotiated, Some(StatusCode::Internal));
 }
 }

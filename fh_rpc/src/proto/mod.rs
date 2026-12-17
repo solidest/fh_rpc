@@ -4,11 +4,12 @@
 //! bounds-checked and returns a `Result`; malformed input never panics and
 //! never produces a partial result.
 
+pub(crate) mod compression;
 pub mod frame;
 pub(crate) mod preamble;
 pub mod status;
 
-pub use frame::{Frame, FrameHeader, FrameLimits, FrameType};
+pub use frame::{Frame, FrameHeader, FrameLimits, FrameType, FRAME_FLAG_COMPRESSED};
 pub use preamble::CallMode;
 pub(crate) use preamble::{Preamble, TraceContext};
 pub use status::Status;

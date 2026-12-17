@@ -8,10 +8,10 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 
 ## 权威文档与同步规则
 
-- `docs/PRD.md`（v1.21）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
-- `docs/DESIGN.md`（v1.20）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
+- `docs/PRD.md`（v1.22）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
+- `docs/DESIGN.md`（v1.21）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
 - `README.md` 面向用户（概览、示例、不包含项声明、安全警示）；`CHANGELOG.md` 记录版本与文档变更。
-- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.21 ↔ DESIGN v1.20）。
+- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.22 ↔ DESIGN v1.21）。
 - 实现新能力前先查 DESIGN 对应章节与 PRD 追溯矩阵，不要自行发明与设计冲突的 API 或线格式。
 
 ## 公共 API 边界（不可越线）
@@ -19,7 +19,7 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 - **不提供**：元数据（Header/Trailer）、拦截器、TLS 证书校验/鉴权/授权/证书管理、IDL 与代码生成工具链、跨语言 SDK、浏览器端调用、内置注册中心、其他传输协议栈（QUIC/UDP/HTTP/2 等）。公共 API 中不得出现对应接口（AC-10）；同主机 IPC 不可用时的 IPC→TCP 回退属于自适应选择能力（AC-13），不属于被禁止的额外传输协议。
 - **安全模型**：跨主机默认明文 TCP，同主机 IPC 数据位于共享内存（隔离依赖操作系统用户权限与 iceoryx2 访问控制）；不内置 TLS/证书校验/鉴权/加密，也不提供 `CryptoConfig` 之类开关；文档必须显眼声明，不得将其描述为"安全传输"。安全由部署层（TLS 终止代理/服务网格/VPN）或应用层承担。
 - 协议帧中除固定字段（方法名、模式、截止时间、框架私有 `trace_context`）外无用户可读写扩展位；`trace_context` 只由框架读写，不得暴露给业务，也不得用于传递业务参数（BR-12）。
-- 核心运行时依赖仅限 DESIGN 2.4 清单（iceoryx2、tokio、fh_data、bytes、tracing、getrandom、if-addrs）；不引入 HTTP/2、QUIC 等额外传输协议栈，也不引入 `tracing-subscriber`。Cargo features：默认 `["macros", "ipc"]`；`macros` 启用可选依赖 `fh_rpc_macros`；`ipc` 启用可选依赖 `iceoryx2`/`if-addrs`；`ipc.sample_payload_limit` 必须至少容纳最大 PREAMBLE 与 STATUS 固定开销（522 字节）（关闭或不支持平台时 Auto 自动仅用 TCP、`TransportMode::Ipc` 报错）；`serde-adapter` 非默认、启用可选 `serde`。
+- 核心运行时依赖仅限 DESIGN 2.4 清单（iceoryx2、tokio、fh_data、bytes、tracing、getrandom、if-addrs；可选非默认 feature `dns-resolver` 不增依赖，`compression-gzip`/`compression-zstd` 分别引入可选 `flate2`/`zstd`）；不引入 HTTP/2、QUIC 等额外传输协议栈，也不引入 `tracing-subscriber`。Cargo features：默认 `["macros", "ipc"]`；`macros` 启用可选依赖 `fh_rpc_macros`；`ipc` 启用可选依赖 `iceoryx2`/`if-addrs`；`ipc.sample_payload_limit` 必须至少容纳最大 PREAMBLE 与 STATUS 固定开销（522 字节）（关闭或不支持平台时 Auto 自动仅用 TCP、`TransportMode::Ipc` 报错）；`serde-adapter` 非默认、启用可选 `serde`。
 
 ## 健壮性策略（显式要求，必须贯穿实现）
 

@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.21 |
+| 文档版本 | v1.22 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.20）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.21）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -39,6 +39,7 @@
 | v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
 | v1.20 | 2026-12-17 | 第三轮全量评审修复同步：TCP 读任务控制帧响应改非阻塞入队并在转交流前唤醒数据 waker，消除队列满背压死锁；服务端终态 STATUS 失败/超时后自动 reset/abort 且 Done Span 以实际 terminal_sent 判定成功；服务端早退/拒绝释放入站流发送 `STOP_SENDING`；流式 `finish` 在请求流保持 reset 可观测性并容忍对端 `STOP_SENDING`；IPC 信用/接收队列在空闲时冲刷挂起信用解决两端容量不一致死锁，请求队列拒绝等待有界且随关闭退出；客户端流式 IPC 失败收敛 slot/transport 缓存并区分远端与传输 `Unavailable`；Macro raw 方法路由与 `ServerMessage::Owned` 映射、`&self` 校验；基准门禁强化损坏 baseline、并发延迟阈值、PR 基线策略，codec 增加实际消息路径基准；宏生成 unary 调用改为传输成功后在解码完成时再结束调用状态/Span；集成/协议/宏测试统一加入 30 秒外层超时；文档与实现同步。 |
 | v1.21 | 2026-12-17 | 第四轮全量评审修复同步：TCP 服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，客户端 `finish`/响应等待容忍对端 `STOP_SENDING` 并保留远端 STATUS；`wait_reset` 覆盖 STOP_SENDING/本地 reset 且首个 reset 码生效，重复 `STREAM_RESET` 不覆盖；TCP 响应解码失败不再记录成功 Span，响应流在 PREAMBLE 前结束/失败时唤醒或按连接协议错误关闭；GOAWAY 仅统计已接受入站流、单调不增、原子快照并在立即关闭前有界刷新；DATA-after-FIN 在归还信用前校验连接窗口；并发 `finish` 以提交标记 + 通知避免 FIN 丢失；`open_stream_with_frames` 早于信用等待释放 open 锁；小 STREAM_DATA 复制到紧凑连接 slab 限制共享读缓冲放大；控制帧溢出改为有界 FIFO 队列 + 单冲刷任务；连接 reader/writer/keepalive 任务增加 panic 兜底关闭；读任务不再 await 入站流 channel；连接/握手/IPC 超时配置上限 24h 并做 `checked_add` 校验；IPC `channel_queue_capacity` 两端按服务上限协商为 min(local, peer)；服务端未知控制版本映射 `Unimplemented` 且终态 STATUS 不被 FIN 超时回滚；IPC 控制队列有界有序、拒绝等待改用异步信号量 + 关闭通知、响应前导版本/模式映射对齐 TCP、非 OK STATUS 与非终止尾部样本检查、本地错误不失效端点缓存、deadline 取消码不被覆盖；TCP 响应 PREAMBLE 校验期望调用模式；服务端终态后拒绝继续发送 MESSAGE/额外 unary 消息并保留编码 `ResourceExhausted`；宏自定义生命周期 `ServerMessage::Owned` 省略生命周期参数；门禁要求当前指标与基线键集合一致且字段合法（codec 仅时间合法），测试移除固定 sleep/轮询并新增加容错/早期响应/终态/生命周期/超时越界回归测试。 对应 DESIGN v1.20。 |
+| v1.22 | 2026-12-17 | 阶段 B（gRPC 能力 Tier-1）同步：补齐 gRPC 1–16 全部标准状态码（AlreadyExists/PermissionDenied/FailedPrecondition/Aborted/OutOfRange/DataLoss/Unauthenticated）；新增调用级重试 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总预算）与 `CallOptions` 幂等/`wait_for_ready` 选项，仅一元幂等调用重试，Span 记录 `rpc.attempts` 与最终状态，对冲暂不默认启用；负载均衡新增 `PickFirst`、`ConsistentHash`、`LocalityAware` 与 `OutlierEjection`（连续失败指数冷却恢复），新增 feature `dns-resolver` 的 `DnsResolver`；健康检查新增按服务 `ServingStatus`（`__fh_rpc/health/<service>`，保留 `__fh_rpc/health`），优雅关闭先置 `NotServing` 再排空并使 LB 过滤非 Serving 端点；新增可选 TCP 载荷压缩（feature `compression-gzip`/`compression-zstd`，默认关闭，连接前导能力协商，仅压缩 MESSAGE/STATUS，失败/超限明确报错，IPC 默认不启用）。对应 DESIGN v1.21。 |
 
 ---
 
@@ -286,13 +287,20 @@ pub trait DeviceControl {
 | InvalidArgument | 3 | 请求参数不合法（由业务或解码校验产生） |
 | DeadlineExceeded | 4 | 调用超过截止时间 |
 | NotFound | 5 | 目标方法或资源不存在 |
+| AlreadyExists | 6 | 目标资源已存在 |
+| PermissionDenied | 7 | 权限不足 |
 | ResourceExhausted | 8 | 超出配额或并发上限 |
+| FailedPrecondition | 9 | 系统状态不满足操作前提 |
+| Aborted | 10 | 事务/并发冲突中止 |
+| OutOfRange | 11 | 参数超出允许范围 |
 | Unimplemented | 12 | 方法未注册或对端不支持 |
 | Internal | 13 | 服务端内部错误（业务 panic 的兜底） |
 | Unavailable | 14 | 连接不可用、对端不可达或被关闭 |
+| DataLoss | 15 | 数据丢失或不可恢复 |
+| Unauthenticated | 16 | 未认证（由应用层校验产生） |
 | Unknown | 2 | 未归类的错误 |
 
-> 数值沿用 gRPC 定义，便于日志与监控口径统一；本表不列举 gRPC 中与安全授权相关或本产品不使用的状态码。
+> 数值沿用 gRPC 1–16 标准状态码定义，便于日志与监控口径统一；框架不内置安全机制，`Unauthenticated`/`PermissionDenied` 由应用层按需返回。
 
 1. 调用错误类型区分“调用层错误”（超时、取消、连接不可用、状态码）与“应用层错误”（状态码 + fh_data 详情文档）；调用方可以只关心前者，也可以取得后者。
 2. 错误必须是轻量、可克隆的类型；常见调用层错误（超时、取消、连接不可用等）不产生额外堆分配，远端消息与可选的应用详情文档以共享引用携带（仅在存在时分配，克隆只增加引用计数）。详情文档的二进制载荷以 fh_data 文档形式携带。
@@ -318,16 +326,16 @@ pub trait DeviceControl {
 #### FR-10 端点与多连接管理
 
 1. 客户端对象可同时维护到多个服务端地址的连接，连接按需建立并在失败时进入退避重连。
-2. 健康检查：提供简单的主动/被动健康探测（可选），探测不通过的目标自动移出候选集合，恢复后回归。
+2. 健康检查：提供主动/被动健康探测（可选），保留 `__fh_rpc/health` 并扩展 `__fh_rpc/health/<service>` 按服务返回 `Serving/NotServing/Unknown`；不通过或非 Serving 的目标移出候选集合，恢复后回归；优雅关闭先置 `NotServing` 再排空在途调用。
 
 #### FR-11 负载均衡策略
 
-1. 内置轮询（Round-Robin）与随机（Random）两种基础策略；预留策略扩展点，允许接入一致性哈希或按路由规则的策略实现。
+1. 内置轮询（Round-Robin）、随机（Random）、首端点（PickFirst）、一致性哈希（ConsistentHash）与局域感知（LocalityAware，同主机端点优先于远程端点）策略，并提供异常端点剔除（OutlierEjection：连续失败指数退避冷却后恢复）；预留策略扩展点。
 2. 负载均衡的粒度是“到目标端点的连接”，不含按 RPC 的全局调度服务。
 
 #### FR-12 服务发现与地址解析
 
-1. 提供地址解析接口：由静态配置或自定义解析器（Resolver）产出目标端点列表，供负载均衡策略消费。
+1. 提供地址解析接口：由静态配置或自定义解析器（Resolver）产出目标端点列表，供负载均衡策略消费；可选 feature `dns-resolver` 提供基于 Tokio `lookup_host` 的轻量 `DnsResolver`（不引入额外运行时依赖）。
 2. 本期不提供独立注册中心或 DNS-SD 实现，解析器作为扩展点由用户或配套组件提供。
 
 ### 5.7 可观测性（P0，原生支持）
@@ -350,6 +358,17 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 #### FR-14 基础指标
 
 框架可通过 tracing 事件向上层报告调用次数、错误计数与耗时等基础统计，具体暴露形式（计数器实现、导出格式）留给用户侧；本期不实现独立的指标注册中心与导出服务。
+
+#### FR-15 调用级重试与等待就绪（可选，P1）
+
+1. 提供 `RetryPolicy`：最大尝试次数、指数退避与抖动、可重试状态码白名单、总截止时间预算；`CallOptions` 提供 `idempotent` 与 `wait_for_ready` 选项及每调用策略覆盖。
+2. 仅一元调用且显式标记幂等的调用参与重试；流式调用默认不重试；非幂等或不可重试状态立即返回；总预算/截止时间耗尽返回 `DeadlineExceeded`。
+3. `wait_for_ready` 在 `Unavailable` 时等待并重试至截止时间/预算；Span 记录尝试次数（`rpc.attempts`）与最终状态。对冲（hedging）仅给出语义设计与评估结论，不默认开启。
+
+#### FR-16 可选载荷压缩（P1）
+
+1. 仅在编译启用对应 feature（`compression-gzip` / `compression-zstd`）且两端配置开启并通过 TCP 连接前导能力协商后启用；默认关闭，协商失败自动降级为不压缩；IPC 默认不启用。
+2. 仅压缩 MESSAGE 与 STATUS 流内帧载荷（通过流内帧 flags 标记），不压缩 PREAMBLE 与控制/多路复用帧；小于阈值的载荷保持原样；压缩失败、解压失败、解压后超限返回明确错误且不 panic。
 
 ### 5.8 明确不包含的能力
 
@@ -434,10 +453,10 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | AC-01 | 服务契约 | 使用 trait 宏与手写分发两种方式各实现一个服务；类型错误在编译期报错（含 trybuild 宏编译失败反例：缺失 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型、非法返回类型、非法属性、保留路由名）；方法注册与分发正确。 |
 | AC-02 | 四种调用模式 | 一元、服务端流、客户端流、双向流示例全部可运行并通过功能测试；流式背压行为符合 BR-03。 |
 | AC-03 | 编解码 | 往返等价、确定性输出、零拷贝访问通过测试；decode 热路径分配由 `tests/decode_alloc.rs` 计数分配器直接断言（标量 i64 0 次、String 仅结果 1 次、典型小对象 `Doc::decode` 2 次、预持有 `Bytes` 的 `DocBuf::decode_owned` 3 次校验表分配且载荷零拷贝），并与零拷贝引用区间断言及 `alloc_probe` 调用级总分配门禁（TCP ≤15 / IPC ≤20，当前 ~14.6 / ~12.0）共同验证。 |
-| AC-04 | 错误与状态码 | 5.4 节状态码表各状态码可通过业务错误构造并正确传播到调用方；应用错误详情可还原。 |
+| AC-04 | 错误与状态码 | gRPC 1–16 全部标准状态码可通过业务错误构造、跨双传输传播并保留未知原始码；应用错误详情可还原。 |
 | AC-05 | 超时与取消 | 截止时间到期返回 `DeadlineExceeded`；客户端取消后服务端处理器在限定时间内感知并释放资源。 |
 | AC-06 | 传输与连接 | TCP 下多并发 RPC 共享单连接，在连接级接收窗口充足时互不阻塞（单流背压不阻塞其他流）；IPC 下慢调用不影响其他调用；对端不可达返回 `Unavailable`；断线后按策略重连；IPC 进程退出后服务端资源释放。 |
-| AC-07 | 负载均衡与发现 | 轮询与随机策略在多后端下流量分布符合预期；不健康端点被摘除并可恢复。 |
+| AC-07 | 负载均衡与发现 | 轮询/随机/首端点/一致性哈希/局域感知策略在多后端下行为符合预期；异常端点剔除冷却恢复；可选 DNS 解析；不健康/非 Serving 端点被摘除并可恢复。 |
 | AC-08 | 可观测性 | 每次调用产出 Span 且客户端与服务端 Span 可关联；开关事件级别行为正确；不产生默认噪音日志。 |
 | AC-09 | 性能 | 6.1 节各项指标达到达标线或说明偏差与原因；基准报告含环境快照与复现命令。 |
 | AC-10 | 不包含项边界 | 公共 API 中不存在元数据、拦截器与安全机制接口；默认连接为明文，README 有明确警示。 |
@@ -544,6 +563,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.18 | 2026-12-17 | 全量评审修复同步：TCP 接收缓冲与流内帧重组以声明的流/连接窗口为硬上限（单个流内帧超出窗口返回 `ResourceExhausted`）；发送信用以 RAII 守卫预留/提交/退款，取消与重置控制/信用归还取消安全；修复客户端 Drop/close/resolve 挂起流清理、服务端模式不匹配校验与截止时间优先级、未知 reset 码映射 `Unknown` 并保留原始码值；IPC 增加信用上限钳制、控制同步重试、发布者活性检测、未知信封版本 `Unimplemented` 与 PREAMBLE 错误发送 `CANCEL`；隐藏 `Preamble`/`TraceContext` 公共导出；整数与 serde 数值范围校验拒绝截断；宏支持显式方法生命周期并严格校验属性与 `register_fn`；tracing ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片刷新避免无界物化；门禁增加 PRD 绝对目标、编解码相对 80% 基线与缺失/损坏基线判定并在 PR 运行；与 DESIGN v1.17 交叉引用一致。 |
 | v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
 | v1.21 | 2026-12-17 | 第四轮全量评审修复同步：TCP 服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，客户端 `finish`/响应等待容忍对端 `STOP_SENDING` 并保留远端 STATUS；`wait_reset` 覆盖 STOP_SENDING/本地 reset 且首个 reset 码生效，重复 `STREAM_RESET` 不覆盖；TCP 响应解码失败不再记录成功 Span，响应流在 PREAMBLE 前结束/失败时唤醒或按连接协议错误关闭；GOAWAY 仅统计已接受入站流、单调不增、原子快照并在立即关闭前有界刷新；DATA-after-FIN 在归还信用前校验连接窗口；并发 `finish` 以提交标记 + 通知避免 FIN 丢失；`open_stream_with_frames` 早于信用等待释放 open 锁；小 STREAM_DATA 复制到紧凑连接 slab 限制共享读缓冲放大；控制帧溢出改为有界 FIFO 队列 + 单冲刷任务；连接 reader/writer/keepalive 任务增加 panic 兜底关闭；读任务不再 await 入站流 channel；连接/握手/IPC 超时配置上限 24h 并做 `checked_add` 校验；IPC `channel_queue_capacity` 两端按服务上限协商为 min(local, peer)；服务端未知控制版本映射 `Unimplemented` 且终态 STATUS 不被 FIN 超时回滚；IPC 控制队列有界有序、拒绝等待改用异步信号量 + 关闭通知、响应前导版本/模式映射对齐 TCP、非 OK STATUS 与非终止尾部样本检查、本地错误不失效端点缓存、deadline 取消码不被覆盖；TCP 响应 PREAMBLE 校验期望调用模式；服务端终态后拒绝继续发送 MESSAGE/额外 unary 消息并保留编码 `ResourceExhausted`；宏自定义生命周期 `ServerMessage::Owned` 省略生命周期参数；门禁要求当前指标与基线键集合一致且字段合法（codec 仅时间合法），测试移除固定 sleep/轮询并新增加容错/早期响应/终态/生命周期/超时越界回归测试。 对应 DESIGN v1.20。 |
+| v1.22 | 2026-12-17 | 阶段 B（gRPC 能力 Tier-1）同步：补齐 gRPC 1–16 全部标准状态码（AlreadyExists/PermissionDenied/FailedPrecondition/Aborted/OutOfRange/DataLoss/Unauthenticated）；新增调用级重试 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总预算）与 `CallOptions` 幂等/`wait_for_ready` 选项，仅一元幂等调用重试，Span 记录 `rpc.attempts` 与最终状态，对冲暂不默认启用；负载均衡新增 `PickFirst`、`ConsistentHash`、`LocalityAware` 与 `OutlierEjection`（连续失败指数冷却恢复），新增 feature `dns-resolver` 的 `DnsResolver`；健康检查新增按服务 `ServingStatus`（`__fh_rpc/health/<service>`，保留 `__fh_rpc/health`），优雅关闭先置 `NotServing` 再排空并使 LB 过滤非 Serving 端点；新增可选 TCP 载荷压缩（feature `compression-gzip`/`compression-zstd`，默认关闭，连接前导能力协商，仅压缩 MESSAGE/STATUS，失败/超限明确报错，IPC 默认不启用）。对应 DESIGN v1.21。 |
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

@@ -31,7 +31,10 @@ use tracing::{Event, Metadata, Subscriber};
 pub trait TraceService {
     async fn echo(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
     async fn delay(&self, req: i64) -> Result<i64, RpcError>;
+    async fn flaky(&self, req: i64) -> Result<i64, RpcError>;
 }
+
+static FLAKY_FAILS: AtomicU64 = AtomicU64::new(0);
 
 struct TraceSvc;
 
@@ -42,6 +45,16 @@ impl TraceService for TraceSvc {
     async fn delay(&self, req: i64) -> Result<i64, RpcError> {
         tokio::time::sleep(Duration::from_millis(req.max(0) as u64)).await;
         Ok(req)
+    }
+    async fn flaky(&self, req: i64) -> Result<i64, RpcError> {
+        if FLAKY_FAILS.load(Ordering::SeqCst) > 0 {
+            FLAKY_FAILS.fetch_sub(1, Ordering::SeqCst);
+            return Err(
+                RpcError::new(fh_rpc::StatusCode::Unavailable, fh_rpc::Origin::Remote)
+                    .with_message("transient"),
+            );
+        }
+        Ok(req + 1)
     }
 }
 
@@ -70,7 +83,7 @@ impl Visit for CapturedFields {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SpanRec {
     id: u64,
     name: String,
@@ -674,6 +687,78 @@ async fn tcp_unary_decode_failure_marks_span_error() {
     );
     assert_ne!(
         span.fields.get("rpc.status_code").map(|v| v.as_str()),
+        Some("0")
+    );
+    client.close().await;
+    server.shutdown().await;
+}
+}
+
+timeout_test! {
+#[tokio::test(flavor = "current_thread")]
+async fn retry_records_attempts_and_final_status_on_span() {
+    let collector = Collector::default();
+    let _guard = tracing::subscriber::set_default(collector.clone());
+    let (server, client, stub) = start_tcp_pair(|_, _| {}, true).await;
+    FLAKY_FAILS.store(1, Ordering::SeqCst);
+    let policy = fh_rpc::RetryPolicy::new(3)
+        .with_initial_backoff(Duration::from_millis(1))
+        .with_max_backoff(Duration::from_millis(2))
+        .with_jitter(0.0)
+        .with_retryable_codes(vec![fh_rpc::StatusCode::Unavailable]);
+    let bytes = stub.inner.encode_request(&41i64).unwrap();
+    let out = stub
+        .inner
+        .call_unary_decoded::<i64>(
+            "TraceService/flaky",
+            bytes,
+            fh_rpc::CallOptions::deadline(Duration::from_secs(2))
+                .idempotent()
+                .with_retry_policy(policy),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, 42);
+    collector
+        .wait_for(Duration::from_secs(2), |c| {
+            c.spans().iter().any(|s| {
+                s.name == "fh_rpc.client"
+                    && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("flaky")
+                    && s.fields.get("rpc.attempts").map(|v| v.as_str()) == Some("2")
+                    && s.fields.get("rpc.success").map(|v| v.as_str()) == Some("true")
+            })
+        })
+        .await;
+    let spans = collector.spans();
+    let flaky_client_spans: Vec<_> = spans
+        .iter()
+        .filter(|s| {
+            s.name == "fh_rpc.client"
+                && s.fields.get("rpc.method").map(|v| v.as_str()) == Some("flaky")
+        })
+        .collect();
+    assert!(
+        flaky_client_spans.len() >= 2,
+        "expected separate spans per attempt: {flaky_client_spans:?}"
+    );
+    let first = flaky_client_spans
+        .iter()
+        .find(|s| s.fields.get("rpc.attempts").map(|v| v.as_str()) == Some("1"))
+        .expect("attempt 1 span");
+    assert_eq!(
+        first.fields.get("rpc.success").map(|v| v.as_str()),
+        Some("false")
+    );
+    let second = flaky_client_spans
+        .iter()
+        .find(|s| s.fields.get("rpc.attempts").map(|v| v.as_str()) == Some("2"))
+        .expect("attempt 2 span");
+    assert_eq!(
+        second.fields.get("rpc.success").map(|v| v.as_str()),
+        Some("true")
+    );
+    assert_eq!(
+        second.fields.get("rpc.status_code").map(|v| v.as_str()),
         Some("0")
     );
     client.close().await;

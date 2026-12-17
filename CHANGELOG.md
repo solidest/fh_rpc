@@ -10,6 +10,15 @@
 
 ## [未发布]
 
+### 阶段 B：gRPC 能力 Tier-1（PRD v1.22、DESIGN v1.21，2026-12-17）
+
+- **完整状态码（WP-B1）**：`StatusCode` 补齐 gRPC 标准码 `AlreadyExists(6)`、`PermissionDenied(7)`、`FailedPrecondition(9)`、`Aborted(10)`、`OutOfRange(11)`、`DataLoss(15)`、`Unauthenticated(16)`，同步 `from_u32`/`raw_code`/名称/双传输 STATUS 与 PRD/README 状态码表；单测与集成测试覆盖全部 17 个标准码及未知码保留。
+- **调用级重试与 wait_for_ready（WP-B2）**：新增 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总预算）与 `ClientConfig::retry` / `CallOptions::{retry,idempotent,wait_for_ready}`；仅一元且显式幂等调用重试（流式不重试），每次重试重新选端点并在预算/截止时间内退避，支持取消；Span 新增 `rpc.attempts` 记录每次尝试与最终状态；DESIGN 10.5 写入对冲（hedging）语义与暂不默认开启的评估结论；故障注入测试覆盖成功/耗尽/非幂等不重试/预算耗尽/wait_for_ready 与 Span。
+- **负载均衡与解析（WP-B3）**：新增 `PickFirst`、`ConsistentHash`（rendezvous HRW，仅路由键）、`LocalityAware`（局域端点优先）、`OutlierEjection`（连续失败指数冷却恢复、全剔除回退）；`LoadBalancer::pick_keyed` 与客户端按路由传递 key；新增非默认 feature `dns-resolver` 的轻量 `DnsResolver`（Tokio `lookup_host`）；单测与集成测试覆盖分布/确定性/故障跳过/冷却恢复。
+- **健康检查细化（WP-B4）**：新增 `ServingStatus::{Serving,NotServing,Unknown}` 与 `__fh_rpc/health/<service>` 路由（保留 `__fh_rpc/health` 空文档）；`Server::set_service_status`/`service_status`；客户端健康探测按服务更新端点状态并过滤 `NotServing`/`Unknown`；优雅关闭先置全部服务 `NotServing`、排空期间继续响应健康探测但对普通新调用返回 `Unavailable`，排空后发送 GOAWAY/关闭；集成测试验证按状态摘除与优雅下线路由其他后端、在途完成。
+- **可选压缩（WP-B5）**：新增 feature `compression-gzip`（flate2 rust_backend）/`compression-zstd`（zstd）与 `MuxConfig::compression`（默认关闭、阈值 1024）；TCP 连接前导 flags 增加 gzip/zstd 能力位并协商（不匹配自动降级）；流内帧 `flags 0x01` 标记压缩，仅 MESSAGE/STATUS 载荷，PREAMBLE/控制帧不压缩；压缩失败/未协商压缩帧/畸形压缩/解压超限返回明确错误（无 panic），IPC 默认不启用；`compression_probe` 基准与 `BENCHMARKS.md §4.6` 记录压缩比/CPU 成本与跨主机收益；测试覆盖开启、降级、畸形流与协议开关。
+- **文档/依赖**：PRD 升至 v1.22、DESIGN 升至 v1.21、BENCHMARKS 升至 6.12；DESIGN 增补 6.11 压缩与 10.5/10.6 重试/压缩配置，更新 feature 表与依赖清单（可选 `flate2`/`zstd` 仅在显式 feature 启用）。
+
 ### 第四轮全量评审修复（PRD v1.21、DESIGN v1.20，2026-12-17）
 
 - **TCP 流生命周期与取消**：服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，避免销毁 Unary/双向流已发送 STATUS；客户端在 `start_server_stream_tcp`、`ClientStreamCall::finish` 与 `await_pending_response` 中容忍请求流 `STOP_SENDING` 并继续读取远端 STATUS；`wait_reset` 对 STOP_SENDING/本地 reset 完成并按首个 reset 码返回，重复 `STREAM_RESET` 不再覆盖；DATA-after-FIN 在归还信用前按原连接窗口校验；并发 `finish` 增加提交标记 + 通知避免取消时丢失 FIN；`open_stream_with_frames` 仅持有 open 锁到 OPEN 入队，信用等待不再阻塞同连接其他流。

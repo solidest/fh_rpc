@@ -407,6 +407,7 @@ pub(crate) fn make_client_state(
         )
     };
     trace::emit_call_start(&span, inner.config.event_level, call_id, route);
+    trace::record_attempts(&span, opts.attempt);
     // Health probes suppress spans and all call-level events (errors included);
     // disabling the state's event level keeps ERROR events from leaking through
     // the disabled-span path while the probe still reports its own debug event.
@@ -428,6 +429,7 @@ pub(crate) fn make_client_state(
 pub(crate) struct CallOptionsLike {
     pub deadline: Option<tokio::time::Instant>,
     pub cancel_token: Option<CancelToken>,
+    pub attempt: u32,
 }
 
 pub(crate) fn options_like(inner: &ClientInner, opts: &super::CallOptions) -> CallOptionsLike {
@@ -437,6 +439,7 @@ pub(crate) fn options_like(inner: &ClientInner, opts: &super::CallOptions) -> Ca
             dur.and_then(|d| tokio::time::Instant::now().checked_add(d))
         },
         cancel_token: opts.cancel_token.clone(),
+        attempt: opts.attempt,
     }
 }
 
@@ -624,6 +627,14 @@ async fn tcp_incoming_loop(
                                     return;
                                 }
                                 Err(e) => {
+                                    if e.code() == StatusCode::Cancelled {
+                                        // A response stream abandoned by a
+                                        // cancelled/timed-out call is reset
+                                        // locally; never poison unrelated
+                                        // pending calls on this connection.
+                                        let _ = stream.release().await;
+                                        return;
+                                    }
                                     if e.code() == StatusCode::ResourceExhausted {
                                         let _ = stream.reset(reset_code::MESSAGE_TOO_LARGE).await;
                                     } else if e.code() == StatusCode::Internal {
@@ -638,23 +649,19 @@ async fn tcp_incoming_loop(
                                 }
                             };
                             if frame.ty != FrameType::Preamble.as_u8() {
+                                // Malformed/unattributable response streams may
+                                // be late responses from cancelled calls; reset
+                                // only this stream instead of failing every
+                                // pending call or tearing down the connection.
                                 let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                fail_unidentified_pending(
-                                    &pending,
-                                    &stream_conn,
-                                    "invalid response preamble",
-                                );
+                                let _ = stream.release().await;
                                 return;
                             }
                             let pre = match Preamble::decode(&frame.payload) {
                                 Ok(p) => p,
                                 Err(_) => {
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                    fail_unidentified_pending(
-                                        &pending,
-                                        &stream_conn,
-                                        "invalid response preamble",
-                                    );
+                                    let _ = stream.release().await;
                                     return;
                                 }
                             };

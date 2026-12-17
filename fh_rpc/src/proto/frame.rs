@@ -7,6 +7,9 @@ use super::{
     STATUS_FIXED_OVERHEAD, STREAM_FRAME_HEADER_LEN,
 };
 
+/// Stream frame flag: MESSAGE/STATUS payload is compressed (negotiated codec).
+pub const FRAME_FLAG_COMPRESSED: u8 = 0x01;
+
 /// Stream frame type byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -108,7 +111,7 @@ impl FrameHeader {
                 }
             }
             FrameType::Message => {
-                if self.flags != 0 {
+                if self.flags & !FRAME_FLAG_COMPRESSED != 0 {
                     return Err(ProtoError::InvalidFlags(self.flags));
                 }
                 if self.len as usize > limits.max_message_size {
@@ -119,7 +122,7 @@ impl FrameHeader {
                 }
             }
             FrameType::Status => {
-                if self.flags != 0 {
+                if self.flags & !FRAME_FLAG_COMPRESSED != 0 {
                     return Err(ProtoError::InvalidFlags(self.flags));
                 }
                 let max = limits.max_status_len();
@@ -264,10 +267,22 @@ mod tests {
         );
         let mut h = [0u8; 6];
         h[0] = 0x01;
-        h[1] = 0x01;
+        h[1] = 0x02;
         assert_eq!(
             Frame::decode(&h, &FrameLimits::default()),
-            Err(ProtoError::InvalidFlags(1))
+            Err(ProtoError::InvalidFlags(2))
+        );
+        // Compressed flag is accepted on MESSAGE/STATUS payload frames.
+        h[1] = FRAME_FLAG_COMPRESSED;
+        assert!(Frame::decode(&h, &FrameLimits::default()).is_ok());
+        h[0] = 0x02;
+        assert!(Frame::decode(&h, &FrameLimits::default()).is_ok());
+        // Preamble only allows HAS_METHOD/TRACE_CONTEXT bits, not 0x04.
+        h[0] = 0x00;
+        h[1] = 0x04;
+        assert_eq!(
+            Frame::decode(&h, &FrameLimits::default()),
+            Err(ProtoError::InvalidFlags(4))
         );
         // declared payload longer than input -> truncated
         let mut h = [0u8; 6];

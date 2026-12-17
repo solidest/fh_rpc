@@ -14,9 +14,12 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::cancel::CancelHandle;
-use crate::config::MuxConfig;
+use crate::config::{CompressionAlgorithm, MuxConfig};
 use crate::error::{Origin, RpcError, StatusCode};
-use crate::proto::{self, Frame, FrameHeader, FrameLimits, ProtoError, STATUS_FIXED_OVERHEAD};
+use crate::proto::{
+    self, Frame, FrameHeader, FrameLimits, FrameType, ProtoError, FRAME_FLAG_COMPRESSED,
+    STATUS_FIXED_OVERHEAD,
+};
 
 use super::flow::RecvWindow;
 use super::frame::{
@@ -587,10 +590,117 @@ struct MuxConn {
     open_lock: tokio::sync::Mutex<()>,
     control_overflow: Mutex<VecDeque<MuxFrame>>,
     control_flushing: AtomicBool,
+    compression: Option<CompressionAlgorithm>,
+    compression_threshold: usize,
     is_client: bool,
 }
 
 impl MuxConn {
+    fn compress_stream_frames(&self, bytes: Bytes) -> Result<Bytes, RpcError> {
+        let Some(algorithm) = self.compression else {
+            return Ok(bytes);
+        };
+        if bytes.len() < proto::STREAM_FRAME_HEADER_LEN {
+            return Ok(bytes);
+        }
+        let mut offset = 0usize;
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            if remaining.len() < proto::STREAM_FRAME_HEADER_LEN {
+                return Ok(bytes);
+            }
+            let header = match FrameHeader::decode(remaining) {
+                Ok(h) => h,
+                Err(_) => return Ok(bytes),
+            };
+            let payload_start = offset + proto::STREAM_FRAME_HEADER_LEN;
+            let Some(end) = payload_start.checked_add(header.len as usize) else {
+                return Ok(bytes);
+            };
+            if end > bytes.len() {
+                return Ok(bytes);
+            }
+            let payload = &bytes[payload_start..end];
+            let eligible = (header.ty == FrameType::Message.as_u8()
+                || header.ty == FrameType::Status.as_u8())
+                && header.flags == 0
+                && payload.len() >= self.compression_threshold;
+            let mut compressed_payload: Option<(FrameHeader, Vec<u8>)> = None;
+            if eligible {
+                let compressed = proto::compression::compress(algorithm, payload)
+                    .map_err(|e| RpcError::local_message(StatusCode::Internal, e.message()))?;
+                if compressed.len() < payload.len() {
+                    if let Ok(new_len) = u32::try_from(compressed.len()) {
+                        compressed_payload = Some((
+                            FrameHeader {
+                                ty: header.ty,
+                                flags: header.flags | FRAME_FLAG_COMPRESSED,
+                                len: new_len,
+                            },
+                            compressed,
+                        ));
+                    }
+                }
+            }
+            if let Some((new_header, compressed)) = compressed_payload {
+                changed = true;
+                out.extend_from_slice(&new_header.encode());
+                out.extend_from_slice(&compressed);
+            } else {
+                out.extend_from_slice(&bytes[offset..end]);
+            }
+            offset = end;
+        }
+        if changed {
+            Ok(Bytes::from(out))
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    fn decompress_stream_frame(
+        &self,
+        frame: Frame,
+        limits: &FrameLimits,
+    ) -> Result<Frame, RpcError> {
+        if frame.ty != FrameType::Message.as_u8() && frame.ty != FrameType::Status.as_u8() {
+            return Ok(frame);
+        }
+        if frame.flags & FRAME_FLAG_COMPRESSED == 0 {
+            return Ok(frame);
+        }
+        let Some(algorithm) = self.compression else {
+            return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                .with_message("compressed stream frame without negotiated compression"));
+        };
+        let max_output = match frame.ty {
+            t if t == FrameType::Message.as_u8() => limits.max_message_size,
+            t if t == FrameType::Status.as_u8() => limits.max_status_len(),
+            _ => {
+                return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message("compressed non-payload stream frame"))
+            }
+        };
+        let payload = proto::compression::decompress(algorithm, &frame.payload, max_output)
+            .map_err(|e| match e {
+                proto::compression::CompressionError::TooLarge { .. } => {
+                    RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                        .with_message(e.message())
+                }
+                other => RpcError::new(StatusCode::Internal, Origin::Transport)
+                    .with_message(other.message()),
+            })?;
+        if frame.ty == FrameType::Message.as_u8() && payload.len() > limits.max_message_size {
+            return Err(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("decompressed message exceeds max_message_size"),
+            );
+        }
+        Ok(Frame::new(frame.ty, 0, Bytes::from(payload)))
+    }
+
     fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Acquire)
     }
@@ -1621,6 +1731,8 @@ impl MuxConnection {
         let (read_half, write_half) = stream.into_split();
         let write = Arc::new(tokio::sync::Mutex::new(Some(write_half)));
         let (write_tx, write_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+        let compression = crate::mux::negotiated_compression(&local.compression, peer.flags);
+        let compression_threshold = local.compression.threshold;
         let initial_next = if is_client { 2 } else { 3 };
         let inner = Arc::new(MuxConn {
             state: Mutex::new(SharedState {
@@ -1655,6 +1767,8 @@ impl MuxConnection {
             open_lock: tokio::sync::Mutex::new(()),
             control_overflow: Mutex::new(VecDeque::new()),
             control_flushing: AtomicBool::new(false),
+            compression,
+            compression_threshold,
             is_client,
         });
         let write_timeout = local.write_timeout;
@@ -1732,9 +1846,15 @@ impl MuxConnection {
     pub async fn open_stream_with_frames(
         &self,
         kind: StreamKind,
-        payload_frames: Vec<Bytes>,
+        mut payload_frames: Vec<Bytes>,
         finish: bool,
     ) -> Result<Arc<MuxStream>, RpcError> {
+        if self.inner.compression.is_some() {
+            for frame in payload_frames.iter_mut() {
+                let old = std::mem::take(frame);
+                *frame = self.inner.compress_stream_frames(old)?;
+            }
+        }
         let open_lock = self.inner.open_lock.lock().await;
         let id = allocate_stream(&self.inner, kind)?;
         let stream = Arc::new(MuxStream {
@@ -1892,9 +2012,15 @@ impl MuxConnection {
     pub(crate) async fn open_stream_batch_split<const N: usize>(
         &self,
         kind: StreamKind,
-        payload_frames: [Bytes; N],
+        mut payload_frames: [Bytes; N],
         finish: bool,
     ) -> Result<OpenBatch<N>, RpcError> {
+        if self.inner.compression.is_some() {
+            for frame in payload_frames.iter_mut() {
+                let old = std::mem::take(frame);
+                *frame = self.inner.compress_stream_frames(old)?;
+            }
+        }
         let _open_guard = self.inner.open_lock.lock().await;
         let total: usize = payload_frames
             .iter()
@@ -2339,6 +2465,7 @@ impl MuxStream {
         if data.is_empty() {
             return Ok(());
         }
+        let data = self.conn.inner.compress_stream_frames(data)?;
         let mut offset = 0usize;
         while offset < data.len() {
             let chunk_len;
@@ -2421,9 +2548,15 @@ impl MuxStream {
     /// falls back to sequential credit-aware sends.
     pub async fn send_frames_and_finish(
         &self,
-        payload_frames: Vec<Bytes>,
+        mut payload_frames: Vec<Bytes>,
         finish: bool,
     ) -> Result<(), RpcError> {
+        if self.conn.inner.compression.is_some() {
+            for frame in payload_frames.iter_mut() {
+                let old = std::mem::take(frame);
+                *frame = self.conn.inner.compress_stream_frames(old)?;
+            }
+        }
         let total: usize = payload_frames
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.len()));
@@ -2514,6 +2647,17 @@ impl MuxStream {
         payload: Bytes,
         finish: bool,
     ) -> Result<(), RpcError> {
+        if self.conn.inner.compression.is_some() {
+            let mut framed =
+                Vec::with_capacity(crate::proto::STREAM_FRAME_HEADER_LEN + payload.len());
+            framed.extend_from_slice(&frame_header);
+            framed.extend_from_slice(&payload);
+            let transformed = self
+                .conn
+                .inner
+                .compress_stream_frames(Bytes::from(framed))?;
+            return self.send_bytes_parts_raw(&[transformed], finish).await;
+        }
         let total = crate::proto::STREAM_FRAME_HEADER_LEN.saturating_add(payload.len());
         let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
         let mut guard = if !finish && total <= chunk_limit.min(MAX_MUX_FRAME_PAYLOAD) {
@@ -2564,6 +2708,28 @@ impl MuxStream {
         parts: &[Bytes],
         finish: bool,
     ) -> Result<(), RpcError> {
+        if self.conn.inner.compression.is_some() {
+            let total = parts
+                .iter()
+                .fold(0usize, |acc, part| acc.saturating_add(part.len()));
+            if total == 0 {
+                return if finish { self.finish().await } else { Ok(()) };
+            }
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(total).map_err(|_| {
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                    .with_message("stream payload allocation failed")
+            })?;
+            for part in parts {
+                buf.extend_from_slice(part);
+            }
+            let transformed = self.conn.inner.compress_stream_frames(Bytes::from(buf))?;
+            return self.send_bytes_parts_raw(&[transformed], finish).await;
+        }
+        self.send_bytes_parts_raw(parts, finish).await
+    }
+
+    async fn send_bytes_parts_raw(&self, parts: &[Bytes], finish: bool) -> Result<(), RpcError> {
         let total = parts
             .iter()
             .fold(0usize, |acc, part| acc.saturating_add(part.len()));
@@ -2687,6 +2853,7 @@ impl MuxStream {
         if data.is_empty() {
             return if finish { self.finish().await } else { Ok(()) };
         }
+        let data = self.conn.inner.compress_stream_frames(data)?;
         let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
         let total = data.len();
         let chunk_count = total.div_ceil(chunk_limit);
@@ -2754,6 +2921,14 @@ impl MuxStream {
         second: Option<Bytes>,
         finish: bool,
     ) -> Result<(), RpcError> {
+        let first = match first {
+            Some(b) => Some(self.conn.inner.compress_stream_frames(b)?),
+            None => None,
+        };
+        let second = match second {
+            Some(b) => Some(self.conn.inner.compress_stream_frames(b)?),
+            None => None,
+        };
         let chunk_limit = lock(&self.conn.inner.state).max_mux_frame_payload.max(1);
         let first_len = first.as_ref().map_or(0, |b| b.len());
         let second_len = second.as_ref().map_or(0, |b| b.len());
@@ -2933,6 +3108,7 @@ impl MuxStream {
                     match parse_assembler(&mut stream.assembler, limits, stream_limit)? {
                         ParseStep::Frame(frame) => {
                             let frame_bytes = FrameHeader::LEN.saturating_add(frame.payload.len());
+                            let frame = self.conn.inner.decompress_stream_frame(frame, limits)?;
                             stream.recv_window.on_consumed(frame_bytes as u32);
                             let stream_update = stream.recv_window.take_update(false);
                             st.conn_pending_credit =

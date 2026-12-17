@@ -1,11 +1,15 @@
 //! Load balancing strategies (DESIGN 10.2).
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::error::StatusCode;
 
 use super::endpoint::EndpointEntry;
+use crate::transport::selector::{endpoint_scope, EndpointScope};
 
 /// Result summary passed to the optional `LoadBalancer::on_result` hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +38,16 @@ impl CallOutcome {
 pub trait LoadBalancer: Send + Sync {
     /// Pick one endpoint from the candidate list (already filtered by health).
     fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>>;
+
+    /// Key-aware selection used by strategies such as ConsistentHash. The
+    /// default delegates to `pick` (key-free strategies ignore the key).
+    fn pick_keyed(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        _key: Option<&str>,
+    ) -> Option<Arc<EndpointEntry>> {
+        self.pick(endpoints)
+    }
 
     /// Optional observability hook invoked after a call completes.
     fn on_result(&self, _endpoint: &EndpointEntry, _result: &CallOutcome) {}
@@ -128,6 +142,248 @@ impl LoadBalancer for Random {
     }
 }
 
+/// Pick the first healthy candidate (candidate order comes from the resolver /
+/// caller; unhealthy endpoints are already filtered out by the client).
+#[derive(Debug, Default)]
+pub struct PickFirst;
+
+impl PickFirst {
+    pub fn new() -> Self {
+        PickFirst
+    }
+}
+
+impl LoadBalancer for PickFirst {
+    fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+        endpoints.first().cloned()
+    }
+}
+
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed ^ 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+/// Rendezvous (highest-random-weight) consistent hashing. The hash key is
+/// derived only from the caller-provided routing key (typically the RPC route)
+/// and endpoint address, never from business payload metadata.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ConsistentHash;
+
+impl ConsistentHash {
+    pub fn new() -> Self {
+        ConsistentHash
+    }
+}
+
+fn endpoint_score(key: &str, entry: &EndpointEntry) -> u64 {
+    let addr = entry.addr().to_string();
+    let seed = fnv1a64(0, key.as_bytes());
+    fnv1a64(seed, addr.as_bytes())
+}
+
+impl LoadBalancer for ConsistentHash {
+    fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+        self.pick_keyed(endpoints, None)
+    }
+
+    fn pick_keyed(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<Arc<EndpointEntry>> {
+        let key = key.unwrap_or("");
+        endpoints
+            .iter()
+            .max_by_key(|entry| endpoint_score(key, entry))
+            .cloned()
+    }
+}
+
+/// Locality-aware strategy wrapper: when any candidate is same-host (local
+/// scope) only local candidates are offered to the inner strategy, so local
+/// IPC-capable endpoints are preferred over remote TCP endpoints and mixed
+/// backends cannot be selected ambiguously. `local_ips` mirrors
+/// `ClientConfig::local_ips` (loopback is always local).
+pub struct LocalityAware {
+    local_ips: Option<Vec<std::net::IpAddr>>,
+    inner: Arc<dyn LoadBalancer>,
+}
+
+impl LocalityAware {
+    pub fn new(inner: Arc<dyn LoadBalancer>) -> Self {
+        LocalityAware {
+            local_ips: None,
+            inner,
+        }
+    }
+
+    pub fn with_local_ips(mut self, local_ips: Vec<std::net::IpAddr>) -> Self {
+        self.local_ips = Some(local_ips);
+        self
+    }
+}
+
+impl LoadBalancer for LocalityAware {
+    fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+        self.pick_keyed(endpoints, None)
+    }
+
+    fn pick_keyed(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<Arc<EndpointEntry>> {
+        let local: Vec<Arc<EndpointEntry>> = endpoints
+            .iter()
+            .filter(|entry| {
+                endpoint_scope(entry.addr(), self.local_ips.as_deref()) == EndpointScope::Local
+            })
+            .cloned()
+            .collect();
+        if !local.is_empty() {
+            self.inner.pick_keyed(&local, key)
+        } else {
+            self.inner.pick_keyed(endpoints, key)
+        }
+    }
+
+    fn on_result(&self, endpoint: &EndpointEntry, result: &CallOutcome) {
+        self.inner.on_result(endpoint, result);
+    }
+}
+
+/// Outlier ejection policy parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutlierEjectionConfig {
+    /// Consecutive failed calls before an endpoint is ejected.
+    pub consecutive_failures: u32,
+    /// Initial ejection cooldown.
+    pub base_ejection: Duration,
+    /// Maximum exponential ejection cooldown.
+    pub max_ejection: Duration,
+}
+
+impl Default for OutlierEjectionConfig {
+    fn default() -> Self {
+        OutlierEjectionConfig {
+            consecutive_failures: 3,
+            base_ejection: Duration::from_secs(5),
+            max_ejection: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct EjectState {
+    consecutive: u32,
+    ejections: u32,
+    ejected_until: Option<Instant>,
+}
+
+/// Outlier ejection wrapper: consecutive failures eject an endpoint for an
+/// exponentially increasing cooldown; once the cooldown expires the endpoint
+/// is eligible again (half-open), and a success resets its state. If every
+/// candidate is currently ejected, the full set is offered as a fallback so a
+/// transient total outage remains recoverable.
+pub struct OutlierEjection {
+    config: OutlierEjectionConfig,
+    inner: Arc<dyn LoadBalancer>,
+    state: Mutex<HashMap<SocketAddr, EjectState>>,
+}
+
+impl OutlierEjection {
+    pub fn new(inner: Arc<dyn LoadBalancer>, config: OutlierEjectionConfig) -> Self {
+        OutlierEjection {
+            config,
+            inner,
+            state: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cooldown(&self, ejections: u32) -> Duration {
+        let shift = ejections.saturating_sub(1).min(31);
+        let base_ms = self.config.base_ejection.as_secs_f64() * 1000.0;
+        let max_ms = self.config.max_ejection.as_secs_f64() * 1000.0;
+        let ms = (base_ms * 2f64.powi(shift as i32)).min(max_ms).max(0.0);
+        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(self.config.max_ejection)
+    }
+
+    pub fn is_ejected(&self, addr: SocketAddr) -> bool {
+        self.is_ejected_at(addr, Instant::now())
+    }
+
+    pub(crate) fn is_ejected_at(&self, addr: SocketAddr, now: Instant) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&addr)
+            .and_then(|s| s.ejected_until)
+            .is_some_and(|until| now < until)
+    }
+
+    /// Record a result with an explicit clock (tests use deterministic times).
+    pub(crate) fn on_result_at(
+        &self,
+        endpoint: &EndpointEntry,
+        result: &CallOutcome,
+        now: Instant,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.entry(endpoint.addr()).or_default();
+        if result.success {
+            *state = EjectState::default();
+            return;
+        }
+        state.consecutive = state.consecutive.saturating_add(1);
+        if state.consecutive >= self.config.consecutive_failures.max(1) {
+            state.consecutive = 0;
+            state.ejections = state.ejections.saturating_add(1);
+            state.ejected_until = now.checked_add(self.cooldown(state.ejections));
+        }
+    }
+}
+
+impl LoadBalancer for OutlierEjection {
+    fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+        self.pick_keyed(endpoints, None)
+    }
+
+    fn pick_keyed(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<Arc<EndpointEntry>> {
+        let now = Instant::now();
+        let available: Vec<Arc<EndpointEntry>> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            endpoints
+                .iter()
+                .filter(|entry| {
+                    guard
+                        .get(&entry.addr())
+                        .and_then(|s| s.ejected_until)
+                        .is_none_or(|until| now >= until)
+                })
+                .cloned()
+                .collect()
+        };
+        if available.is_empty() {
+            self.inner.pick_keyed(endpoints, key)
+        } else {
+            self.inner.pick_keyed(&available, key)
+        }
+    }
+
+    fn on_result(&self, endpoint: &EndpointEntry, result: &CallOutcome) {
+        self.on_result_at(endpoint, result, Instant::now());
+        self.inner.on_result(endpoint, result);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -188,5 +444,98 @@ mod tests {
         for c in counts.values() {
             assert!(*c > 40, "distribution too skewed: {c}");
         }
+    }
+
+    #[test]
+    fn pick_first_and_consistent_hash_are_deterministic() {
+        let eps = entries(4);
+        let pf = PickFirst::new();
+        assert_eq!(pf.pick(&eps).unwrap().addr(), eps[0].addr());
+        assert!(pf.pick(&[]).is_none());
+
+        let ch = ConsistentHash::new();
+        let a: Vec<_> = (0..20)
+            .map(|i| {
+                ch.pick_keyed(&eps, Some(&format!("Svc/m{i}")))
+                    .unwrap()
+                    .addr()
+            })
+            .collect();
+        let b: Vec<_> = (0..20)
+            .map(|i| {
+                ch.pick_keyed(&eps, Some(&format!("Svc/m{i}")))
+                    .unwrap()
+                    .addr()
+            })
+            .collect();
+        assert_eq!(a, b);
+        // Distribution spans multiple endpoints and is stable when removing an
+        // unrelated endpoint for keys that did not map to it.
+        let picked: std::collections::HashSet<_> = a.iter().copied().collect();
+        assert!(
+            picked.len() >= 2,
+            "consistent hash distribution too narrow: {picked:?}"
+        );
+        let subset = vec![Arc::clone(&eps[0]), Arc::clone(&eps[1])];
+        for key in ["Svc/a", "Svc/b", "Svc/c", "Svc/d", "Svc/e", "Svc/f"] {
+            let full = ch.pick_keyed(&eps, Some(key)).unwrap().addr();
+            if full == eps[0].addr() || full == eps[1].addr() {
+                assert_eq!(full, ch.pick_keyed(&subset, Some(key)).unwrap().addr());
+            }
+        }
+    }
+
+    #[test]
+    fn locality_aware_prefers_local_candidates() {
+        let local_a = Arc::new(EndpointEntry::with_transport(
+            "127.0.0.1:10001".parse().unwrap(),
+            TransportKind::Ipc,
+        ));
+        let local_b = Arc::new(EndpointEntry::with_transport(
+            "127.0.0.1:10002".parse().unwrap(),
+            TransportKind::Tcp,
+        ));
+        let remote = Arc::new(EndpointEntry::with_transport(
+            "203.0.113.5:10003".parse().unwrap(),
+            TransportKind::Tcp,
+        ));
+        let all = vec![
+            Arc::clone(&remote),
+            Arc::clone(&local_a),
+            Arc::clone(&local_b),
+        ];
+        let lb = LocalityAware::new(Arc::new(PickFirst::new()));
+        for _ in 0..4 {
+            assert!(lb.pick(&all).unwrap().addr().ip().is_loopback());
+        }
+        let remote_only = vec![Arc::clone(&remote)];
+        assert_eq!(lb.pick(&remote_only).unwrap().addr(), remote.addr());
+    }
+
+    #[test]
+    fn outlier_ejection_cools_down_and_recovers() {
+        let eps = entries(2);
+        let cfg = OutlierEjectionConfig {
+            consecutive_failures: 2,
+            base_ejection: Duration::from_millis(100),
+            max_ejection: Duration::from_millis(250),
+        };
+        let lb = OutlierEjection::new(Arc::new(PickFirst::new()), cfg);
+        let t0 = Instant::now();
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Unavailable), t0);
+        assert!(!lb.is_ejected_at(eps[0].addr(), t0));
+        lb.on_result_at(&eps[0], &CallOutcome::failure(StatusCode::Unavailable), t0);
+        assert!(lb.is_ejected_at(eps[0].addr(), t0 + Duration::from_millis(50)));
+        assert!(!lb.is_ejected_at(eps[0].addr(), t0 + Duration::from_millis(100)));
+        // Ejected endpoint is skipped in favor of the healthy one.
+        let picked = lb.pick(&eps).unwrap();
+        assert_eq!(picked.addr(), eps[1].addr());
+        // Success resets state.
+        lb.on_result_at(
+            &eps[0],
+            &CallOutcome::success(),
+            t0 + Duration::from_millis(100),
+        );
+        assert!(!lb.is_ejected_at(eps[0].addr(), t0 + Duration::from_millis(100)));
     }
 }

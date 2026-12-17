@@ -15,10 +15,17 @@ pub enum StatusCode {
     InvalidArgument = 3,
     DeadlineExceeded = 4,
     NotFound = 5,
+    AlreadyExists = 6,
+    PermissionDenied = 7,
     ResourceExhausted = 8,
+    FailedPrecondition = 9,
+    Aborted = 10,
+    OutOfRange = 11,
     Unimplemented = 12,
     Internal = 13,
     Unavailable = 14,
+    DataLoss = 15,
+    Unauthenticated = 16,
 }
 
 impl StatusCode {
@@ -34,10 +41,17 @@ impl StatusCode {
             3 => StatusCode::InvalidArgument,
             4 => StatusCode::DeadlineExceeded,
             5 => StatusCode::NotFound,
+            6 => StatusCode::AlreadyExists,
+            7 => StatusCode::PermissionDenied,
             8 => StatusCode::ResourceExhausted,
+            9 => StatusCode::FailedPrecondition,
+            10 => StatusCode::Aborted,
+            11 => StatusCode::OutOfRange,
             12 => StatusCode::Unimplemented,
             13 => StatusCode::Internal,
             14 => StatusCode::Unavailable,
+            15 => StatusCode::DataLoss,
+            16 => StatusCode::Unauthenticated,
             _ => StatusCode::Unknown,
         }
     }
@@ -61,10 +75,17 @@ impl StatusCode {
             StatusCode::InvalidArgument => "INVALID_ARGUMENT",
             StatusCode::DeadlineExceeded => "DEADLINE_EXCEEDED",
             StatusCode::NotFound => "NOT_FOUND",
+            StatusCode::AlreadyExists => "ALREADY_EXISTS",
+            StatusCode::PermissionDenied => "PERMISSION_DENIED",
             StatusCode::ResourceExhausted => "RESOURCE_EXHAUSTED",
+            StatusCode::FailedPrecondition => "FAILED_PRECONDITION",
+            StatusCode::Aborted => "ABORTED",
+            StatusCode::OutOfRange => "OUT_OF_RANGE",
             StatusCode::Unimplemented => "UNIMPLEMENTED",
             StatusCode::Internal => "INTERNAL",
             StatusCode::Unavailable => "UNAVAILABLE",
+            StatusCode::DataLoss => "DATA_LOSS",
+            StatusCode::Unauthenticated => "UNAUTHENTICATED",
         }
     }
 }
@@ -380,5 +401,41 @@ mod tests {
         let err = RpcError::new(StatusCode::NotFound, Origin::Remote).with_detail(bytes);
         let restored = err.detail().expect("detail decodes");
         assert_eq!(restored.get_path("code").and_then(|n| n.as_i64()), Some(42));
+    }
+
+    #[test]
+    fn all_grpc_standard_codes_roundtrip() {
+        let all = [
+            (0, StatusCode::Ok, "OK"),
+            (1, StatusCode::Cancelled, "CANCELLED"),
+            (2, StatusCode::Unknown, "UNKNOWN"),
+            (3, StatusCode::InvalidArgument, "INVALID_ARGUMENT"),
+            (4, StatusCode::DeadlineExceeded, "DEADLINE_EXCEEDED"),
+            (5, StatusCode::NotFound, "NOT_FOUND"),
+            (6, StatusCode::AlreadyExists, "ALREADY_EXISTS"),
+            (7, StatusCode::PermissionDenied, "PERMISSION_DENIED"),
+            (8, StatusCode::ResourceExhausted, "RESOURCE_EXHAUSTED"),
+            (9, StatusCode::FailedPrecondition, "FAILED_PRECONDITION"),
+            (10, StatusCode::Aborted, "ABORTED"),
+            (11, StatusCode::OutOfRange, "OUT_OF_RANGE"),
+            (12, StatusCode::Unimplemented, "UNIMPLEMENTED"),
+            (13, StatusCode::Internal, "INTERNAL"),
+            (14, StatusCode::Unavailable, "UNAVAILABLE"),
+            (15, StatusCode::DataLoss, "DATA_LOSS"),
+            (16, StatusCode::Unauthenticated, "UNAUTHENTICATED"),
+        ];
+        for (raw, code, name) in all {
+            assert_eq!(StatusCode::from_u32(raw), code);
+            assert_eq!(code.as_u32(), raw);
+            assert_eq!(code.name(), name);
+            let err = RpcError::new(code, Origin::Remote);
+            assert_eq!(err.code(), code);
+            assert_eq!(err.raw_code(), raw);
+        }
+        for raw in [17u32, 99, u32::MAX] {
+            let code = StatusCode::from_u32(raw);
+            assert_eq!(code, StatusCode::Unknown);
+            assert_eq!(RpcError::with_raw_code(raw, Origin::Remote).raw_code(), raw);
+        }
     }
 }

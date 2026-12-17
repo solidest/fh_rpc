@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.21 |
-| 文档版本 | v1.20 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.22 |
+| 文档版本 | v1.21 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -34,6 +34,7 @@
 | v1.18 | 2026-12-17 | 二次评审修复实现同步：TCP 重组等待时强制刷出半窗口信用消除大帧死锁；`wait_reset` 监听请求流 reset/REFUSED 唤醒流式调用；open-stream 记录 `open_sent` 避免取消时对未打开流发送 RESET 并守卫 OPEN 取消泄漏；终态 STATUS 发送按截止时间/500 ms 有界，`fail_with_goaway` 100 ms 有界；部分写任务重新检查关闭状态；重组缓冲合并小 chunk 防元数据放大，重置清空 assembler；已退休流按单调流 ID 范围判定迟到帧；GOAWAY 后新 `STREAM_OPEN` 仅拒绝该流；`local_fin` 预留在取消时回滚；IPC 预编码/STATUS 受 `sample_payload_limit` 约束（配置下限 522），错误路径标记不可复用并发送 CANCEL，peer-death 启动宽限，命名空间/slot 键包含端点地址（通配绑定回落 `any`），拒绝路径有界排队/排空，活动中流不受 slot 空闲超时影响；健康探测不产生 `call.error`；`RequestSink` 无 `ServerMessage` 约束且 `finish` 正常终结；serde map key/unit/enum 与 `()` 旧空载荷兼容；宏 `&self` 校验与 raw 标识符支持；门禁不自动覆盖基线；对应 PRD v1.19。 |
 | v1.19 | 2026-12-17 | 第三轮评审修复同步：TCP 读任务在所有入站控制响应使用非阻塞/异步入队并在可能 await 前唤醒数据 waker；服务端终态发送失败由 `finish_status` 统一 abort/reset，Done Span 需 `terminal_sent`；释放服务端入站流发送 `STOP_SENDING`；客户端流式请求流 `finish` 保留 reset 可观测性；流式响应先解码再标记调用完成；IPC 信用在接收队列为空时冲刷、拒绝等待有界、控制发送重试至 slot 关闭、按端点键清理缓存、未知控制版本映射 UNIMPLEMENTED；客户端 pending 表按连接代隔离；宏 raw 方法名与 `ServerMessage::Owned`、类型路径校验；门禁损坏基线严格拒绝且不自动覆盖、CI PR 基线策略；codec 基准增加实际消息路径；宏生成 unary 响应改为 `call_unary_decoded` 在解码成功后标记调用完成；测试增加统一外层超时。对应 PRD v1.20。 |
 | v1.20 | 2026-12-17 | 第四轮评审实现同步：服务端 `MuxStream::release` 仅对入站 `StreamKind::Uni` 且未收到远端 FIN 的流发送 `STOP_SENDING`；客户端 `finish`/`await_pending_response` 容忍请求流 `STOP_SENDING` 并继续读取响应流；`wait_reset` 对 `STREAM_RESET`/STOP_SENDING/本地 reset 完成并返回首个错误码，重复 `STREAM_RESET` 保留首个；TCP 响应解码在 `DecodeOwned` 成功后结束调用状态/Span；响应前导缺失/失败唤醒挂起等待者并关闭协议违规连接；客户端校验响应 PREAMBLE 的版本/模式/期望模式；GOAWAY 使用最后一次已接受入站流 ID、同锁快照且单调不增，关闭前有界等待写出；DATA-after-FIN 在归还缓冲信用前校验连接窗口；并发 `finish` 增加提交标记与通知；`open_stream_with_frames` 仅在入队 OPEN 期间持有 open 锁；小 STREAM_DATA 复制到每连接紧凑 slab（≤1 KiB 分块）限制读缓冲共享放大；控制帧溢出改有界 FIFO + 单冲刷任务；reader/writer/keepalive 任务增加 panic 兜底 close；reader 入站 channel 用 try_send；握手/连接/IPC 超时配置范围 >0 且 ≤24h 并对 `checked_add` 溢出显式报错；IPC 按对端服务静态上限 clamp 订阅并协商 `min(local, peer)` 队列容量，控制发送使用有界有序队列与可取消重试，未知控制版本最终发送 `Unimplemented` STATUS，终态 STATUS 超时仅覆盖 STATUS 发送；拒绝等待使用 `acquire_owned` + 关闭通知；服务端终态后拒绝继续发送响应消息，保留编码 `ResourceExhausted`；宏 `ServerMessage::Owned` 对自定义生命周期类型省略生命周期；门禁要求基线与当前指标键集合一致且字段完整合法；测试使用通知/条件等待替代固定 sleep 与轮询。对应 PRD v1.21。 |
+| v1.21 | 2026-12-17 | 阶段 B 实现同步：`StatusCode` 补齐 gRPC 1–16 全部标准码；新增 `RetryPolicy`/`CallOptions::{idempotent,wait_for_ready}` 与一元幂等调用重试（总预算、指数退避+抖动、Span `rpc.attempts`），流式不重试，对冲仅设计评估不默认启用；新增 `PickFirst`、`ConsistentHash`（rendezvous HRW）、`LocalityAware`、`OutlierEjection`，`dns-resolver` feature 提供 `DnsResolver`；健康检查 `__fh_rpc/health/<service>` 返回 `ServingStatus::{Serving,NotServing,Unknown}`（保留 `__fh_rpc/health`），优雅关闭先置 NotServing 再排空并允许 drain 期间健康查询、LB 过滤非 Serving；可选 TCP 压缩 feature `compression-gzip`/`compression-zstd`（默认关闭，连接前导 capacity flags 协商，流内帧 COMPRESSED 标记仅用于 MESSAGE/STATUS，阈值、解压上限与畸形输入受检，IPC 默认不压缩）。对应 PRD v1.22。 |
 
 ---
 
@@ -133,6 +134,9 @@ Cargo features：
 | `macros` | 是 | `fh_rpc_macros`（optional） | `#[fh_rpc::service]` 属性宏与生成代码；关闭后仍可编译与手工注册 |
 | `ipc` | 是 | `iceoryx2`、`if-addrs`（optional） | 启用 iceoryx2 同主机 IPC 传输后端；关闭或目标平台不支持时 `TransportMode::Auto` 自动降级为仅 TCP，`TransportMode::Ipc` 返回明确错误 |
 | `serde-adapter` | 否 | `serde`（optional） | `Serde<T>` 消息包装类型（见 5.4） |
+| `dns-resolver` | 否 | 无（使用 Tokio `lookup_host`） | `DnsResolver` 轻量 DNS 解析器（10.1） |
+| `compression-gzip` | 否 | `flate2`（optional，rust_backend） | TCP MESSAGE/STATUS gzip 载荷压缩（6.11） |
+| `compression-zstd` | 否 | `zstd`（optional） | TCP MESSAGE/STATUS zstd 载荷压缩（6.11） |
 
 默认 feature 集为 `default = ["macros", "ipc"]`；`cargo test --no-default-features` 验证无宏/无 IPC 的纯 TCP 手工分发构建路径（见 14.3）。
 
@@ -195,6 +199,8 @@ fh_rpc/src/
 | `iceoryx2` | 同主机共享内存 IPC 传输后端 | 必需（由默认 feature `ipc` 启用；可关闭） |
 | `tokio` | 异步运行时、TCP 监听/连接（`net`）、流式 I/O、同步原语与定时器 | 必需 |
 | `fh_data` | 文档模型与 FhBin v2 编解码 | 必需 |
+| `flate2` | 可选 gzip 载荷压缩 | 仅 `compression-gzip` feature |
+| `zstd` | 可选 zstd 载荷压缩 | 仅 `compression-zstd` feature |
 | `bytes` | 零拷贝缓冲共享（`Bytes`/`BytesMut`） | 必需 |
 | `tracing` | 原生可观测 | 必需 |
 | `getrandom` | 生成 trace_id / span_id、`Random` 策略种子、IPC 客户端实例 ID | 必需 |
@@ -893,6 +899,14 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 
 ---
 
+### 6.11 可选载荷压缩（gzip / zstd，默认关闭）
+
+- **能力声明与协商**：TCP 连接前导 flags 增加能力位 `0x0002`（gzip）与 `0x0004`（zstd），仅在对应编译 feature 启用且 `MuxConfig::compression.enabled == true` 时随本端前导发送；两端按本地算法与对端能力位取交集，命中则本连接启用，否则降级为不压缩（不因不压缩失败）；REJECT 与压缩能力位不得同时出现。IPC 通道不使用该压缩（默认不启用）。
+- **帧格式**：流内帧头 `flags` 的 `0x01` 位表示 MESSAGE/STATUS 载荷已压缩；PREAMBLE、PONG、多路复用控制帧不受影响；每帧仍按压缩后线上长度计入流/连接窗口信用与 64 KiB MuxFrame 分片。
+- **阈值与选择**：仅当 MESSAGE/STATUS 载荷长度 ≥ `compression.threshold`（默认 1024 字节）且压缩后严格变小时才置位压缩标记，否则发送原样载荷。
+- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取，MESSAGE 解压后不得超过 `max_message_size`、STATUS 不得超过 `522 + max_status_detail_size`，超限返回 `ResourceExhausted`。所有路径零 panic、受检长度。
+- **基准结论**：`examples/compression_probe.rs` 记录可压缩载荷的压缩比、编解码 CPU 代价与跨主机收益评估（见 `BENCHMARKS.md §4.6`）；默认关闭避免回环/同主机 CPU 放大。
+
 ## 7. 端点、连接与调用运行时
 
 ### 7.1 服务端 `Server`
@@ -1232,7 +1246,7 @@ pub trait Resolver: Send + Sync {
 pub struct StaticResolver; // 由配置表映射 name → Vec<SocketAddr>
 ```
 
-- `ClientConfig::resolver` 为必填（默认 `StaticResolver` 空表）；用户可接入 DNS、Consul 等配套组件。
+- `ClientConfig::resolver` 为必填（默认 `StaticResolver` 空表）；用户可接入 DNS、Consul 等配套组件；feature `dns-resolver` 提供 `DnsResolver { default_port }`（基于 Tokio `lookup_host`，支持 `SocketAddr`/`host:port`/裸主机名，不引入额外依赖）。
 - 解析结果缓存于 `Client`（默认 TTL 30s，可配置）；刷新时保留已有连接，仅增量增删端点条目。
 - 解析器只输出地址列表，不提供元数据传递。
 
@@ -1258,6 +1272,12 @@ impl Random {
 - `Random`：无锁 xorshift64* 伪随机（默认种子 `getrandom`；`Random::seed(u64)` 供测试注入确定性种子），不引入 `rand` 依赖。
 - 扩展点：用户可实现一致性哈希、按路由规则等策略（策略只看到端点列表与连接信息，不含请求业务内容——无元数据原则）。
 
+- `PickFirst`：选择候选列表首项（健康端点已由客户端过滤）。
+- `ConsistentHash`：rendezvous（HRW）一致哈希，路由键仅来自调用路由/端点地址（不含业务元数据），同一键确定性映射且端点集合变化时仅受影响键迁移。
+- `LocalityAware`：包装任意 `LoadBalancer`；当候选集中存在 `EndpointScope::Local` 端点时仅将本地端点交给内层策略（配合 Auto 传输优先 IPC），否则使用远程 TCP 端点，避免混合后端误选。
+- `OutlierEjection`：包装任意策略；连续失败达到阈值后按指数退避冷却剔除端点并在冷却结束后半开试探，成功复位；全部端点被剔除时回退全部候选以避免永久不可用。
+- `LoadBalancer::pick_keyed` 默认委托 `pick`，只有键敏感策略使用路由键；`ClientInner::pick_endpoint_keyed` 按调用路由选择并过滤非 `Serving` 服务状态端点。
+
 ### 10.3 健康检查
 
 两种探测并存，均以端点（连接）为粒度；阈值字段与默认值见 8.1 的 `ClientConfig`/`HealthCheckConfig`：
@@ -1271,6 +1291,8 @@ impl Random {
    - 连续 `unhealthy_threshold`（默认 2）次探测失败 → `Unhealthy`；连续 `healthy_threshold`（默认 1）次成功 → 恢复 `Healthy`；
    - 恢复后的端点重新进入 LB 候选集。
    - 该调用走正常调用运行时，使用端点的选定传输方式（TCP 或 IPC），但不创建调用级 Span；仅在 `EventLevel >= Debug` 时记录 `health.probe_result` debug 事件（不在默认 Info 级别产生噪音）。
+   - **按服务状态（v1.21）**：保留 `__fh_rpc/health`（返回空文档兼容旧探测）；新增 `__fh_rpc/health/<service>` 返回 `ServingStatus::{Serving,NotServing,Unknown}`（FhBin 字符串 `SERVING`/`NOT_SERVING`/`UNKNOWN`）。`Server::set_service_status` / `Server::service_status` 管理状态；注册服务默认 Serving，未注册服务为 Unknown；健康探测按服务记录到端点并过滤 `NotServing`/`Unknown` 候选。
+   - **优雅关闭**：`Server::shutdown` 先把全部服务置 `NotServing`、停止接受新连接/新 IPC 发现，但保留现有连接与 IPC slot 的排空期；排空期间健康路由仍返回 `NotServing`，普通新调用返回 `Unavailable`；在途调用完成后发送 GOAWAY 并关闭连接/清理 IPC。
 
 ### 10.4 连接池与重连
 
@@ -1290,6 +1312,18 @@ struct EndpointEntry {
 - 客户端 `Client::close` 关闭所有连接/IPC 通道并中止重连与探测任务。
 
 ---
+
+### 10.5 调用级重试、幂等性与 wait_for_ready
+
+- **API**：`RetryPolicy { max_attempts, initial_backoff, max_backoff, jitter, retryable_codes, total_budget }`（`ClientConfig::retry` 与 `CallOptions::retry` 覆盖）；`CallOptions` 提供 `idempotent`、`wait_for_ready` 构造/设置方法。策略在构造与每次调用时校验范围（`max_attempts` 1..=100、backoff 合法且 `initial <= max`、jitter 0..=1、预算有限且 ≤24h）。
+- **语义**：仅一元调用且 `idempotent == true` 时按策略重试；流式调用永不重试；`retryable_codes` 默认 `[Unavailable, ResourceExhausted, Aborted]`；每次重试重新选择一个候选端点并记录结果（与健康/异常剔除联动）。`wait_for_ready` 对 `Unavailable` 在截止时间/总预算内持续退避等待，不耗尽即成功。
+- **预算与取消**：总截止时间为调用截止时间与 `total_budget` 的较小值；每次尝试使用剩余时间作为截止时间；退避等待响应取消令牌与总截止时间，耗尽返回 `DeadlineExceeded`；不做无界缓冲。
+- **观测**：每次尝试的客户端 Span 记录 `rpc.attempts`（1-based）与各自终态，最后一次尝试反映最终状态。
+- **对冲（hedging）评估结论（暂不默认开启）**：语义上可作为 `idempotent` 调用的可选策略（延迟触发阈值 + 最多并行尝试数 + 总预算，先完成者胜出并取消其余）；但当前版本不实现/不默认开启：对流式语义不适用，对非幂等调用会造成重复副作用，且并行尝试会放大服务端负载与连接窗口压力；待后续独立设计评审后再引入。
+
+### 10.6 可选压缩配置
+
+`MuxConfig::compression: CompressionConfig { enabled, algorithm(Gzip|Zstd), threshold }`，默认 `{ enabled:false, Gzip, 1024 }`；启用算法必须对应编译 feature，否则配置校验报错。压缩仅用于 TCP 连接（IPC 默认不启用），协商、阈值、错误与上限见 6.11。
 
 ## 11. 可观测性设计
 

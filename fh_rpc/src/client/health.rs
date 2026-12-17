@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::config::HealthCheckConfig;
-use crate::message::encode_empty_doc;
+use crate::message::Decode;
+use crate::server::ServingStatus;
 
 use super::{CallOptions, ClientHandle};
 
@@ -25,20 +26,29 @@ async fn health_loop(handle: ClientHandle, cfg: HealthCheckConfig) {
         if handle.inner.closed.load(Ordering::Acquire) {
             break;
         }
-        let entries = handle.inner.all_entries();
-        for entry in entries {
+        let entries = handle.inner.all_service_entries();
+        for (service, entry) in entries {
             if handle.inner.closed.load(Ordering::Acquire) {
                 break;
             }
-            let req = match encode_empty_doc() {
+            let req = match crate::message::encode_empty_doc() {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            let route = format!("__fh_rpc/health/{service}");
             let opts = CallOptions::deadline(cfg.timeout);
             let result = handle
-                .unary_on_entry(Arc::clone(&entry), "__fh_rpc/health", req, opts, false)
+                .unary_on_entry(Arc::clone(&entry), &route, req, opts, false)
                 .await;
-            let success = result.is_ok();
+            let observed = match result {
+                Ok(msg) => match ServingStatus::decode(msg.as_slice()) {
+                    Ok(status) => status,
+                    Err(_) => ServingStatus::Unknown,
+                },
+                Err(_) => ServingStatus::Unknown,
+            };
+            entry.set_service_status(&service, observed);
+            let success = observed == ServingStatus::Serving;
             let changed = if success {
                 entry.record_active_success(cfg.healthy_threshold)
             } else {
@@ -48,6 +58,8 @@ async fn health_loop(handle: ClientHandle, cfg: HealthCheckConfig) {
                 tracing::debug!(
                     target: "fh_rpc",
                     addr = %entry.addr(),
+                    service = %service,
+                    status = observed.as_str(),
                     success,
                     changed,
                     "health.probe_result"

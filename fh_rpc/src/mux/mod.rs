@@ -8,8 +8,10 @@ pub mod stream;
 pub use conn::{incoming_stream_channel, MuxConnection, MuxStream};
 pub use flow::{FlowError, RecvWindow, SendCredit};
 pub use frame::{
-    ConnectionPreface, MuxFrame, MuxFrameHeader, RejectReason, StreamKind, MAX_MUX_FRAME_PAYLOAD,
-    MUX_FRAME_HEADER_LEN, PREFACE_FLAG_REJECT, PREFACE_LEN, PREFACE_MAGIC,
+    compression_flags_for, negotiated_compression, ConnectionPreface, MuxFrame, MuxFrameHeader,
+    RejectReason, StreamKind, MAX_MUX_FRAME_PAYLOAD, MUX_FRAME_HEADER_LEN,
+    PREFACE_FLAG_COMPRESSION_MASK, PREFACE_FLAG_COMPRESS_GZIP, PREFACE_FLAG_COMPRESS_ZSTD,
+    PREFACE_FLAG_REJECT, PREFACE_LEN, PREFACE_MAGIC,
 };
 
 /// Error produced by multiplexing codecs and protocol validation.
@@ -69,6 +71,7 @@ impl Default for crate::config::MuxConfig {
             keepalive_interval: None,
             keepalive_timeout: std::time::Duration::from_secs(10),
             write_timeout: None,
+            compression: crate::config::CompressionConfig::default(),
         }
     }
 }

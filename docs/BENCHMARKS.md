@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.11（2026-12-17，第四轮全量评审修复后复测） |
-| 对应需求 | PRD v1.21 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.20（4.5、6.10、12.1、12.4） |
+| 报告版本 | 6.12（2026-12-17，阶段 B gRPC 能力 Tier-1 后复测） |
+| 对应需求 | PRD v1.22 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.21（4.5、6.10、6.11、12.1、12.4） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -54,7 +54,7 @@ cargo run --release --example alloc_probe --all-features
 CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/测试矩阵/bench 编译，
 在 pull request、push 与定时任务运行本门禁与 nightly cargo-fuzz smoke。
 
-## 3. 实测结果与判定（2026-12-17 6.11 复测，3 次中位数口径；历史复测见 §3.3）
+## 3. 实测结果与判定（2026-12-17 6.12 阶段 B 复测，3 次中位数口径；6.11 详细数据见 §3.4）
 
 | 指标 | PRD 6.1 达标线 | 实测（6.11，p50/3 次中位数） | 判定 |
 |---|---|---|---|
@@ -129,6 +129,12 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 - 回归根因与基线说明（WP-A1）：此前相对 6.10 旧基线的 IPC 流式退化主要来自评审修复后在服务端终态 `finish_status` 与客户端响应等待路径上无条件注册超时 timer、以及 IPC 响应读取每帧额外读取时钟/启动 publisher 宽限计时器；本轮已改为偏向就绪 future 的惰性计时器、就绪响应优先轮询并移除每帧时钟读取，相对旧基线 3 次中位数均回到容差内（IPC 客户端流 8×4 KiB 1.31× / 0.76×，服务端流 `send_batch` 1.14× / 0.88×，均在 40%/36% 时间与 25% 吞吐容差内）。同时基线键集合强制一致后，旧基线缺少后续新增的 `codec/rpc_encode`、`codec/rpc_decode` 指标，因此未直接覆盖：先以补齐键集合的旧基线完成 3 次中位数对比确认容差，再显式执行 `--save-baseline` 刷新并纳入门禁校验。编解码框架包装相对 fh_data 为 encode ~102.7%、decode ~97.4%（≥80%）。
 
 
+### 3.5 6.12 阶段 B 后门禁复测（2026-12-17）
+
+- `python3 scripts/bench_gate.py --runs 3`：**OK**；默认关闭压缩，热路径端点选择无额外分配。
+- 预算：TCP 每调用总堆分配 14.63 次（≤15）、IPC 12.04 次（≤20）；TCP 空闲端点 14.10 KB、IPC 空闲端点 232.06 KB（均 <256 KB，较 6.11 增加约 0.1 KB 来自重试/健康/压缩配置字段）；IPC 活跃 slot ~4.15 MB（≤4 MiB）；空闲 CPU TCP 0.00% / IPC 1.33%（≤2%）。
+- 新增 `examples/compression_probe.rs` 对照（见 §4.6），压缩默认关闭不改变主基准数值。
+
 ## 4. 偏差与原因说明
 
 ### 4.1 TCP 顺序 RTT 吞吐与小消息流式
@@ -159,6 +165,13 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 ### 4.5 编解码
 
 `rpc_bench` 的 codec 组同时测量 fh_data 直接路径（`codec/fhbin_encode`、`codec/fhbin_decode`）与框架 `Encode`/`Decode` 包装（`codec/rpc_encode`、`codec/rpc_decode`）；评审修复后复测框架包装相对 fh_data 直接路径为 encode ~100.4%、decode ~108.8%，均满足 PRD 6.1 的 ≥80% 要求，并由 `bench_gate.py` 校验该比值。
+
+### 4.6 可选载荷压缩对比（`compression_probe`，2026-12-17）
+
+- 工具：`cargo run --release --all-features --example compression_probe`，16 KiB/64 KiB 高可压缩文本载荷，100 次平均（Apple M5 Max）。
+- gzip：16 KiB → 132 B（0.81%，压缩 ~39.1 µs / 418.6 MB/s，解压 ~13.4 µs / 1.23 GB/s）；64 KiB → 274 B（0.42%，压缩 ~107.0 µs / 612.3 MB/s，解压 ~28.2 µs / 2.32 GB/s）。
+- zstd：16 KiB → 65 B（0.40%，压缩 ~5.1 µs / 3.24 GB/s，解压 ~4.4 µs / 3.72 GB/s）；64 KiB → 66 B（0.10%，压缩 ~6.7 µs / 9.84 GB/s，解压 ~13.3 µs / 4.91 GB/s）。
+- 结论：对可压缩大载荷，线上字节大幅减少，跨主机 TCO 收益近似与压缩比成比例；回环/同主机场景主要付出 CPU 代价，因此默认关闭、仅显式启用 feature 与配置后经连接前导协商生效，且压缩后不缩小则自动按原样发送。随机/不可压缩载荷压缩后不小于原载荷时不置位压缩标记。
 
 ## 5. 复现记录
 

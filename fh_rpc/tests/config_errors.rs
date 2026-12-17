@@ -141,3 +141,40 @@ async fn timeout_configs_reject_overflowing_or_unbounded_values() {
     assert!(Client::new(ccfg).await.is_err());
 }
 }
+
+timeout_test! {
+#[tokio::test]
+async fn retry_and_compression_configs_are_validated() {
+    let mut ccfg = ClientConfig::default();
+    ccfg.retry = Some(fh_rpc::RetryPolicy::new(0));
+    assert!(Client::new(ccfg).await.is_err());
+
+    let mut ccfg = ClientConfig::default();
+    ccfg.retry = Some(fh_rpc::RetryPolicy::new(3).with_jitter(f64::NAN));
+    assert!(Client::new(ccfg).await.is_err());
+
+    let mut ccfg = ClientConfig::default();
+    ccfg.retry = Some(
+        fh_rpc::RetryPolicy::new(3)
+            .with_initial_backoff(std::time::Duration::from_secs(2))
+            .with_max_backoff(std::time::Duration::from_secs(1)),
+    );
+    assert!(Client::new(ccfg).await.is_err());
+
+    let mut scfg = ServerConfig::default();
+    if let Some(bad) = (u32::MAX as usize).checked_add(1) {
+        scfg.mux.compression.threshold = bad;
+        assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .is_err());
+    }
+    if !fh_rpc::CompressionAlgorithm::Gzip.feature_enabled() {
+        let mut scfg = ServerConfig::default();
+        scfg.mux.compression.enabled = true;
+        scfg.mux.compression.algorithm = fh_rpc::CompressionAlgorithm::Gzip;
+        assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .is_err());
+    }
+}
+}
