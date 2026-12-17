@@ -733,17 +733,17 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
 
     // Sample size limit (request and response)
     let env = Env::start(Tr::Ipc, |s, c| {
-        s.ipc.sample_payload_limit = 128;
-        c.ipc.sample_payload_limit = 128;
+        s.ipc.sample_payload_limit = 1024;
+        c.ipc.sample_payload_limit = 1024;
     })
     .await;
     let err = env
         .stub
-        .echo_with(deadline_opts(), big_doc(400))
+        .echo_with(deadline_opts(), big_doc(2000))
         .await
         .unwrap_err();
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
-    let err = env.stub.big_with(deadline_opts(), 400).await.unwrap_err();
+    let err = env.stub.big_with(deadline_opts(), 2000).await.unwrap_err();
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
     // Small calls still work
     env.stub.big_with(deadline_opts(), 10).await.unwrap();
@@ -1622,4 +1622,108 @@ async fn large_batch_sends_are_chunked_and_complete() {
         assert_eq!(out.len(), 260 * 4096, "transport {tr:?}");
         env.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn half_window_credit_flush_prevents_reassembly_deadlock() {
+    let env = Env::start(Tr::Tcp, |s, c| {
+        for cfg in [&mut s.mux, &mut c.mux] {
+            cfg.stream_recv_window = 4096;
+            cfg.conn_recv_window = 64 * 1024;
+        }
+    })
+    .await;
+    let mut call = tokio::time::timeout(Duration::from_secs(3), env.stub.bidi())
+        .await
+        .expect("start bidi hung")
+        .unwrap();
+    let first = "a".repeat(2000);
+    let second = "b".repeat(3000);
+    tokio::time::timeout(Duration::from_secs(3), call.send(first.clone()))
+        .await
+        .expect("first bidi send hung")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), call.send(second.clone()))
+        .await
+        .expect("second bidi send hung (window deadlock)")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), call.finish_send())
+        .await
+        .expect("finish_send hung")
+        .unwrap();
+    let mut got = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), call.message()).await {
+            Ok(Some(msg)) => got.push(msg.unwrap()),
+            Ok(None) => break,
+            Err(_) => panic!("bidi response hung (window deadlock)"),
+        }
+    }
+    assert_eq!(got, vec![first, second]);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_stream_refused_wakes_waiter() {
+    let env = Env::start(Tr::Tcp, |s, _| {
+        s.mux.max_incoming_streams = 1;
+    })
+    .await;
+    let first = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.stub.slow_stream("x".to_string()),
+    )
+    .await
+    .expect("first slow_stream hung")
+    .unwrap();
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        env.stub.stream_n("4,16".to_string()),
+    )
+    .await
+    .expect("second stream hung instead of observing REFUSED");
+    match second {
+        Ok(_) => panic!("second stream unexpectedly accepted"),
+        Err(err) => assert_eq!(err.code(), StatusCode::ResourceExhausted),
+    }
+    drop(first);
+    env.shutdown().await;
+}
+
+#[cfg(feature = "ipc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
+    let env = Env::start(Tr::Ipc, |s, c| {
+        s.ipc.sample_payload_limit = 1024;
+        c.ipc.sample_payload_limit = 1024;
+        s.ipc.channel_idle_timeout = Duration::from_millis(60);
+        c.ipc.channel_idle_timeout = Duration::from_millis(60);
+    })
+    .await;
+    let mut call = env.stub.upload().await.unwrap();
+    let big = call.encode_frame("z".repeat(2000)).unwrap();
+    let err = call.send_encoded_batch([big]).await.unwrap_err();
+    assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    drop(call);
+
+    // Waiting between active stream messages longer than channel_idle_timeout
+    // must not cancel the call; that timeout only retires idle slots.
+    let mut bidi = env.stub.bidi().await.unwrap();
+    bidi.send("one".to_string()).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), bidi.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, "one");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    bidi.send("two".to_string()).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(2), bidi.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, "two");
+    bidi.finish_send().await.unwrap();
+    env.shutdown().await;
 }

@@ -713,38 +713,55 @@ impl ServerCall {
             CallBackend::Tcp(b) => {
                 let _guard = b.send_lock.lock().await;
                 let status_bytes = Bytes::from(encoded_frame);
-                let res = if self.inner.mode == CallMode::Unary {
-                    if let Some(p) = self.inner.unary_response_buf.get().filter(|_| status_ok) {
-                        if p.len() > 2048 {
-                            let header = crate::message::encode_message_header(p.len())?;
-                            b.response
-                                .send_bytes_parts(&[header, p.clone(), status_bytes], true)
-                                .await
+                let send_fut = async {
+                    if self.inner.mode == CallMode::Unary {
+                        if let Some(p) = self.inner.unary_response_buf.get().filter(|_| status_ok) {
+                            if p.len() > 2048 {
+                                let header = crate::message::encode_message_header(p.len())?;
+                                b.response
+                                    .send_bytes_parts(&[header, p.clone(), status_bytes], true)
+                                    .await
+                            } else {
+                                let mut out = Vec::with_capacity(
+                                    crate::proto::STREAM_FRAME_HEADER_LEN
+                                        + p.len()
+                                        + status_bytes.len(),
+                                );
+                                out.extend_from_slice(
+                                    &crate::proto::FrameHeader {
+                                        ty: crate::proto::FrameType::Message.as_u8(),
+                                        flags: 0,
+                                        len: p.len() as u32,
+                                    }
+                                    .encode(),
+                                );
+                                out.extend_from_slice(p);
+                                out.extend_from_slice(&status_bytes);
+                                b.response.send_bytes_batched(Bytes::from(out), true).await
+                            }
                         } else {
-                            let mut out = Vec::with_capacity(
-                                crate::proto::STREAM_FRAME_HEADER_LEN
-                                    + p.len()
-                                    + status_bytes.len(),
-                            );
-                            out.extend_from_slice(
-                                &crate::proto::FrameHeader {
-                                    ty: crate::proto::FrameType::Message.as_u8(),
-                                    flags: 0,
-                                    len: p.len() as u32,
-                                }
-                                .encode(),
-                            );
-                            out.extend_from_slice(p);
-                            out.extend_from_slice(&status_bytes);
-                            b.response.send_bytes_batched(Bytes::from(out), true).await
+                            b.response.send_bytes_batched(status_bytes, true).await
                         }
                     } else {
-                        b.response.send_bytes_batched(status_bytes, true).await
+                        b.response
+                            .send_two_frames_and_finish(None, Some(status_bytes), true)
+                            .await
                     }
+                };
+                // Terminal error/deadline statuses must not block forever on
+                // exhausted flow-control credit; normal OK responses honor the
+                // call deadline (bounded) or peer backpressure when none exists.
+                let deadline = if status_ok {
+                    self.inner.deadline
                 } else {
-                    b.response
-                        .send_two_frames_and_finish(None, Some(status_bytes), true)
-                        .await
+                    tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(500))
+                };
+                let res = match deadline {
+                    Some(limit) => match tokio::time::timeout_at(limit, send_fut).await {
+                        Ok(r) => r,
+                        Err(_) => Err(RpcError::deadline_exceeded()),
+                    },
+                    None => send_fut.await,
                 };
                 if res.is_ok() {
                     self.inner.terminal_sent.store(true, Ordering::Release);
@@ -758,6 +775,23 @@ impl ServerCall {
                     &encoded_payload_vec
                 } else {
                     &status_stack[..status_stack_len]
+                };
+                let sample_limit = b.sample_payload_limit();
+                let capped_payload: Vec<u8>;
+                let payload = if payload.len() <= sample_limit {
+                    payload
+                } else {
+                    // Preserve code/message while dropping detail if the full
+                    // STATUS payload cannot fit one IPC sample.
+                    let minimal = Status::from_wire(status.raw_code, status.message.clone(), None);
+                    capped_payload = minimal.encode(0).unwrap_or_else(|_| {
+                        let mut raw = Vec::with_capacity(10);
+                        raw.extend_from_slice(&(StatusCode::Internal.as_u32()).to_le_bytes());
+                        raw.extend_from_slice(&0u16.to_le_bytes());
+                        raw.extend_from_slice(&0u32.to_le_bytes());
+                        raw
+                    });
+                    &capped_payload
                 };
                 let res = b.finish_status(&self.inner, payload).await;
                 if res.is_ok() {

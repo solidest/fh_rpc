@@ -10,6 +10,14 @@
 
 ## [未发布]
 
+### 二次全量评审修复（PRD v1.19、DESIGN v1.18，2026-12-17）
+
+- **流控与请求流生命周期**：TCP 重组器在等待下一 chunk 前强制刷出低于阈值的已消费流/连接 `WINDOW_UPDATE`，消除合法大帧死锁；请求单向流 `STREAM_RESET`/`REFUSED` 通过 `wait_reset` 唤醒流式调用并映射 `ResourceExhausted`；畸形响应 PREAMBLE 不再清空端点全部 pending（单等待者失败，多等待者按连接协议错误显式通知）；open-stream 增加 `open_sent` 提交标记与取消守卫，避免取消时对未打开流发送 RESET/泄漏流状态；重置/中止清空重组缓冲并阻止残留帧继续交付；已退休流按单调流 ID 范围判定迟到帧；GOAWAY 后新开流仅拒绝该流。
+- **取消/终态/写路径安全**：终态 STATUS 发送按截止时间或 500 ms 超时约束，`fail_with_goaway` 100 ms 有界；部分写任务重新检查关闭通知；`local_fin` 预留在取消时回滚；控制帧队列满且无 runtime 时阻塞投递不丢帧；`send_ping` 取消回滚计数；`MuxFrame::WindowUpdate(0)` 编码拒绝；小 chunk 合并到 16 KiB 缓冲避免队列元数据放大；`RequestSink` 放宽泛型约束且 `finish` 正常终结，TCP/`IPC` finish 后禁止继续发送；流式响应解码失败结束调用状态。
+- **IPC 数据完整性与隔离**：预编码请求帧与 STATUS 受 `sample_payload_limit` 约束、配置下限 522 字节；错误路径统一标记 slot 不可复用并发送 `CANCEL`；peer-death 检测增加 500 ms 启动宽限；控制消息未知版本映射 `Unimplemented`，拒绝响应保留 publisher 宽限；拒绝路径排队限流并在发送状态后有界排空请求；活动中流不受 slot `channel_idle_timeout` 影响；命名空间与 slot 池键纳入端点地址（通配绑定 `any` 回落）；IPC 流式失败清理 transport 缓存与 slot 池。
+- **语义与 API**：健康探测禁用调用事件（不再产生 `call.error` 噪音）；被动健康失败不再重复计数/计入 backoff 与远端 `Unavailable`，被动置不健康时清空 active_successes；serde map key（数值/bool/枚举）可逆编解码且 `KeySer::serialize_u64` 遵循 i64 范围，unit/enum 形态校验；`()` 规范空对象编码并兼容旧 `len=0`；IPv4-mapped IPv6 loopback 作用域归一化；宏要求 `&self` 并支持 raw 标识符。
+- **门禁/探针/文档**：`bench_gate.py` 不再成功后自动覆盖基线、并发批量延迟不计入 500 µs 单次目标、JSON 非法/非数值与 codec 指标缺失均失败；CI PR 恢复 main 基线缓存；Linux 空闲 CPU 使用 `/proc/self/schedstat`；PRD 升至 v1.19、DESIGN 升至 v1.18、BENCHMARKS 升至 6.9，修正模板/模块映射/过时偏差数值与 `--skip-bench` 说明。
+
 ### 全量评审修复（PRD v1.18、DESIGN v1.17，2026-12-17）
 
 - **TCP 接收窗口与重组上限**：接收缓冲与流重组器计入声明的流/连接窗口硬上限；单个流内帧总长超出窗口时返回 `ResourceExhausted` 并关闭流；重置/取消/丢弃/迟到数据即时以 `WINDOW_UPDATE(0)` 归还连接信用（控制/信用归还改用非取消同步入队）。

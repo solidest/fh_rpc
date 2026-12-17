@@ -285,6 +285,12 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
             continue
         b_time = base.get("median_ns")
         c_time = cur.get("median_ns")
+        if b_time is not None and not isinstance(b_time, (int, float)):
+            failures.append(f"{name} baseline median_ns is non-numeric")
+            continue
+        if c_time is not None and not isinstance(c_time, (int, float)):
+            failures.append(f"{name} current median_ns is non-numeric")
+            continue
         time_tol = time_tolerance_for(b_time)
         thr_tol = throughput_tolerance_for(b_time)
         if b_time:
@@ -303,6 +309,12 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
                     )
         b_thr = base.get("throughput")
         c_thr = cur.get("throughput")
+        if b_thr is not None and not isinstance(b_thr, (int, float)):
+            failures.append(f"{name} baseline throughput is non-numeric")
+            continue
+        if c_thr is not None and not isinstance(c_thr, (int, float)):
+            failures.append(f"{name} current throughput is non-numeric")
+            continue
         if b_thr:
             if not c_thr:
                 failures.append(f"{name} missing throughput in current run")
@@ -341,7 +353,11 @@ DOCUMENTED_PRD_WAIVERS = {
 def check_prd_targets(metrics: dict) -> list[str]:
     failures = []
     for name, item in sorted(metrics.items()):
-        if "median_ns" in item and name.startswith("unary_"):
+        if (
+            "median_ns" in item
+            and name.startswith("unary_")
+            and not name.endswith("_32_concurrent")
+        ):
             t = item["median_ns"]
             if t > PRD_UNARY_LATENCY_NS:
                 failures.append(
@@ -386,7 +402,10 @@ def check_prd_targets(metrics: dict) -> list[str]:
     for op in ("encode", "decode"):
         base = metrics.get(f"codec/fhbin_{op}", {}).get("median_ns")
         rpc = metrics.get(f"codec/rpc_{op}", {}).get("median_ns")
-        if base and rpc:
+        if isinstance(base, (int, float)) and isinstance(rpc, (int, float)):
+            if base <= 0 or rpc <= 0:
+                failures.append(f"codec/{op} median must be positive")
+                continue
             ratio = base / rpc
             if ratio < PRD_CODEC_MIN_RATIO:
                 failures.append(
@@ -397,8 +416,10 @@ def check_prd_targets(metrics: dict) -> list[str]:
                 print(
                     f"[target] codec/rpc_{op}: {ratio * 100:.1f}% of fh_data baseline ok"
                 )
-        elif base or rpc:
-            failures.append(f"codec/fhbin_{op} or codec/rpc_{op} missing")
+        else:
+            failures.append(
+                f"codec/fhbin_{op} or codec/rpc_{op} missing or non-numeric"
+            )
     return failures
 
 
@@ -445,12 +466,14 @@ def main() -> int:
             except Exception as exc:
                 failures.append(f"could not read baseline {baseline_path}: {exc}")
                 baseline = None
+            if baseline is not None and not isinstance(baseline, dict):
+                failures.append(f"baseline {baseline_path} is not a JSON object")
+                baseline = None
             if baseline is not None:
                 failures.extend(compare_baseline(metrics, baseline))
-            if not failures:
-                # Refresh baseline when everything passes so gradual tiny
-                # changes cannot accumulate into a large regression.
-                baseline_path.write_text(json.dumps(metrics, indent=2) + "\n")
+            # Never overwrite the baseline automatically on success: gradual
+            # in-tolerance regressions must not accumulate silently. Use
+            # --save-baseline deliberately to refresh it.
 
     if failures:
         print("\nbench_gate failures:")

@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.8（2026-12-17，全量评审修复后复测） |
-| 对应需求 | PRD v1.18 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.17（4.5、6.10、12.1、12.4） |
+| 报告版本 | 6.9（2026-12-17，二次全量评审修复后复测） |
+| 对应需求 | PRD v1.19 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.18（4.5、6.10、12.1、12.4） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -31,8 +31,8 @@ cd fh_rpc
 python3 scripts/bench_gate.py --save-baseline   # 首次保存基线（默认 target/bench_baseline.json）
 python3 scripts/bench_gate.py                  # 后续比较基线并校验预算
 
-# 单次快速运行（与 --runs 1 等价）
-python3 scripts/bench_gate.py --runs 1 --skip-bench   # 仅探针预算
+# 仅运行探针预算（不跑基准；--skip-bench 与 --runs 可组合）
+python3 scripts/bench_gate.py --skip-bench
 
 # 单独运行基准（短采样口径，与下表一致）
 cargo bench --bench rpc_bench -- \
@@ -49,7 +49,7 @@ cargo run --release --example alloc_probe --all-features
 - IPC 活跃 slot 内存（客户端+服务端，每新增并发槽位）≤ 4 MiB；
 - 空闲 CPU（建立连接/通道并预热后 1.5 s 采样窗口）≤ 2.0%；
 - 回归容差：默认重复 3 次取各项中位数；基线 1–100 µs 的微基准：延迟使用 25% 相对容差或 8 µs 绝对抖动下限（绝对部分封顶 40%），吞吐仅使用 25% 相对容差；<1 µs（codec）与 ≥100 µs 指标使用 15%；硬预算不因噪声容差放宽。
-- 绝对目标与基线完整性：门禁同时校验 PRD 6.1 绝对目标（一元延迟 ≤500 µs、一元吞吐 ≥50,000 次/秒、流式吞吐 ≥500 MB/s、编解码 ≥ fh_data 自身基线的 80%）；`BENCHMARKS.md` §4.1 已记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注而不是静默跳过；当前运行缺失基线指标、吞吐单位变化、基线文件缺失或损坏均判定失败，不再自动重建或覆盖损坏基线（首次保存需显式 `--save-baseline`）。
+- 绝对目标与基线完整性：门禁同时校验 PRD 6.1 绝对目标（一元延迟 ≤500 µs，仅对顺序调用指标判定、并发批量整批耗时不计入单次延迟；一元吞吐 ≥50,000 次/秒、流式吞吐 ≥500 MB/s、编解码 ≥ fh_data 自身基线的 80% 且四项 codec 指标任一缺失即失败）；`BENCHMARKS.md` §4.1 已记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注而不是静默跳过；当前运行缺失基线指标、吞吐单位变化、基线文件缺失、非对象/非数值或损坏均判定失败（首次保存需显式 `--save-baseline`，成功后不再自动覆盖基线以防容差内渐进漂移累积）。
 
 CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/测试矩阵/bench 编译，
 在 pull request、push 与定时任务运行本门禁与 nightly cargo-fuzz smoke。
@@ -129,7 +129,7 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 
 - 本机裸 tokio 回环 ping-pong（单固定缓冲区、无框架分发/编码）实测约 **19.4 µs/次**。框架一元调用在回环 TCP 上约 32 µs，额外开销主要来自：连接读/写任务与逻辑流状态机、每调用独立任务（panic 隔离）、请求/响应流内帧编解码与调度唤醒。并发流水线（32 在途）下达到 ~105k/秒，满足 50k/s 吞吐目标；顺序 RTT 口径的偏差记录于此。
 - 本轮（第 7–9 轮）为 TCP 流接收等待引入每流 `recv_waker`：连接读任务只对实际收到数据/`FIN`/`RESET`/`STOP_SENDING` 的流登记唤醒，并在读批次末统一唤醒，替代连接级 `notify_waiters` 对所有流任务的广播（保留连接关闭与发送信用等待的全局通知），显著降低 32 并发流场景的惊群调度开销：TCP 32 并发一元吞吐由 ~98k 提升到 **~106k 次/秒**，同时将顺序延迟保持在 ~32 µs。新增单帧编码快路径（≤2 KiB 栈直写、更大单块双 `IoSlice` 零拷贝）、内置字符串/字节借用源编码与直写就绪探测优化（先 `try_write` 再按需 `writable().await`）后，顺序延迟 ~31.2 µs、TCP 32 并发口径实测 ~120k 次/秒、客户端流 8×4 KiB 逐消息 ~529 MiB/s（~555 MB/s，达标）、服务端流逐消息 ~324 MiB/s（~340 MB/s）、`send_batch` ~580 MiB/s；并合并流打开状态锁临界区、扩展 32 帧分散写与 IPC 空闲槽位死节点清理（强杀服务端后调用快速 `Unavailable`）；并新增内置标量直接 FhBin 编码与快速解码（无 `DocBuilder` 中间分配/复制，异常自动回退 fh_data）与 `closed_flag` 无锁关闭检查；第 4–6 轮的零拷贝分段写、分散写与批量编码 scratch 复用继续生效。
-- 未达标项：TCP 服务端流逐消息 32×1 KiB ~256 MiB/s、客户端流逐消息 8×4 KiB ~459 MiB/s。逐消息 `send` 契约要求每条消息独立等待流控信用与写完成确认，且每条消息仍需 FhBin 编码，受限于每消息调度/唤醒与编码；批量/预编码 API 一次写事务摊薄上述开销后均达标（服务端 `send_batch` ~485 MiB/s ≈509 MB/s、预编码 ~558 MiB/s；客户端 `send_batch` ~578 MiB/s、预编码 ~632 MiB/s）。大消息流式摊薄每消息开销后 TCP 达 1.3–2.5 GiB/s、IPC 达 3.2–4.6 GiB/s。
+- 未达标项（6.9 口径）：TCP 服务端流逐消息 32×1 KiB ~333 MB/s（~349 MB/s）仍低于 500 MB/s，列为显式 waiver；客户端流逐消息 8×4 KiB ~566 MB/s（~594 MB/s）已达标。逐消息 `send` 契约要求每条消息独立等待流控信用与写完成确认且需 FhBin 编码；批量/预编码 API 摊薄开销后均达标（6.9 复测：服务端 `send_batch` ~584 MB/s ≈612 MB/s、预编码 ~604 MB/s ≈633 MB/s；客户端 `send_batch` ~665 MB/s、预编码 ~674 MB/s）。大消息流式摊薄开销后 TCP ~1.67–2.84 GB/s、IPC ~5.35–7.72 GB/s。
 
 ### 4.2 IPC 热路径、活跃 slot 内存与控制环
 
@@ -156,10 +156,10 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 
 ## 5. 复现记录
 
-- 测量日期：2026-12-17（第 7–9 轮优化）
-- 测量方式：criterion，`--warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot`；`bench_gate.py` 默认重复 3 次取各项中位数（`--runs 3`）。`alloc_probe` 为 `current_thread` runtime 预热一次调用后 100 次稳态调用平均与构造前后存活字节差，活跃 slot 为 9 个并发 hold 调用分配 8 个新槽位的存活字节增量平均值，空闲 CPU 为 `ps -o time= -p PID` 在 1.5 s 窗口的前后差（best effort，不可用时跳过对应门禁）。
+- 测量日期：2026-12-17（第 7–9 轮优化；6.9 二次评审复测）
+- 测量方式：criterion，`--warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot`；`bench_gate.py` 默认重复 3 次取各项中位数（`--runs 3`）。`alloc_probe` 为 `current_thread` runtime 预热一次调用后 100 次稳态调用平均与构造前后存活字节差，活跃 slot 为 9 个并发 hold 调用分配 8 个新槽位的存活字节增量平均值，空闲 CPU 为进程 CPU 时间在 1.5 s 窗口的前后差（Linux 优先读取 `/proc/self/schedstat` 纳秒 CPU runtime，其他平台回退 `ps -o time=`；best effort，不可用时跳过对应门禁）。
 - 异常值：每次基准存在 0–2 个高/低异常值，未影响量级判定；3 次中位数与延迟/吞吐分离的噪声容差（1–100 µs 延迟 25% 或至多 40% 的 8 µs 抖动、吞吐 25%）用于覆盖 IPC 流式运行波动（全组顺序运行相对独立过滤运行可低 10–25%），硬预算仍严格判定。
-- 基线：`scripts/bench_gate.py --save-baseline` 将 3 次中位数指标保存至 `target/bench_baseline.json`；CI 缓存该文件并在 push/定时任务中比较。
+- 基线：`scripts/bench_gate.py --save-baseline` 将 3 次中位数指标保存至 `target/bench_baseline.json`；CI 缓存该文件并在 pull request、push 与定时任务中比较（PR 优先恢复 main 分支基线缓存，成功后不自动覆盖基线）。
 
 ## 6. `alloc_probe` 的 unsafe 审查边界
 

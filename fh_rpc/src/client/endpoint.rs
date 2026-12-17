@@ -117,6 +117,7 @@ impl EndpointEntry {
         let n = self.passive_failures.fetch_add(1, Ordering::AcqRel) + 1;
         if n >= threshold {
             if self.is_healthy() {
+                self.active_successes.store(0, Ordering::Relaxed);
                 self.mark_unhealthy();
             }
             true

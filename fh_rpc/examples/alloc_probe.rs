@@ -167,6 +167,18 @@ fn dispatch_hold(
 }
 
 fn process_cpu_ms() -> Option<f64> {
+    // On Linux, /proc/self/schedstat exposes nanosecond CPU runtime, avoiding
+    // the 1-second granularity of GNU ps's `time` field.
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/self/schedstat") {
+        if let Some(ns) = text
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            return Some(ns / 1_000_000.0);
+        }
+    }
     let pid = std::process::id().to_string();
     let out = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &pid])

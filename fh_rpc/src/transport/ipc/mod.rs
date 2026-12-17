@@ -11,6 +11,7 @@ pub use envelope::{
 };
 pub(crate) use server::{IpcServerBackend, IpcServerRuntime};
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,8 +94,27 @@ pub(crate) fn channel_id_for(client_id: u64, call_id: u64) -> u64 {
 }
 
 /// Namespace prefix derived from configured namespace and TCP port.
-pub(crate) fn namespace_for(config: &IpcConfig, port: u16) -> String {
-    format!("fh_rpc/{}/{port}", config.namespace)
+fn ip_token(ip: IpAddr) -> String {
+    let canonical = ip.to_canonical();
+    canonical
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn namespace_for(config: &IpcConfig, ip: Option<IpAddr>, port: u16) -> String {
+    let token = match ip {
+        Some(ip) if !ip.is_unspecified() => ip_token(ip),
+        _ => "any".to_string(),
+    };
+    format!("fh_rpc/{}/{token}/{port}", config.namespace)
 }
 
 #[derive(Debug, Clone)]
@@ -107,11 +127,12 @@ pub(crate) struct ChannelNames {
 
 pub(crate) fn channel_names(
     config: &IpcConfig,
+    ip: Option<IpAddr>,
     port: u16,
     client_id: u64,
     slot_id: u64,
 ) -> ChannelNames {
-    let ns = namespace_for(config, port);
+    let ns = namespace_for(config, ip, port);
     let base = format!("{ns}/c/{client_id}/s{slot_id}");
     ChannelNames {
         req: format!("{base}/req"),
@@ -121,8 +142,8 @@ pub(crate) fn channel_names(
     }
 }
 
-pub(crate) fn inbox_name(config: &IpcConfig, port: u16) -> String {
-    format!("{}/inbox", namespace_for(config, port))
+pub(crate) fn inbox_name(config: &IpcConfig, ip: Option<IpAddr>, port: u16) -> String {
+    format!("{}/inbox", namespace_for(config, ip, port))
 }
 
 pub(crate) fn ipc_supported() -> bool {

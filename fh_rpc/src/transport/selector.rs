@@ -104,7 +104,7 @@ impl LocalAddressProvider for SystemLocalAddressProvider {
 
 /// Determine whether an endpoint address is local according to DESIGN 8.5.
 pub fn endpoint_scope(addr: SocketAddr, local_ips: Option<&[IpAddr]>) -> EndpointScope {
-    let ip = addr.ip();
+    let ip = addr.ip().to_canonical();
     if ip.is_loopback() {
         return EndpointScope::Local;
     }
@@ -121,14 +121,7 @@ pub fn endpoint_scope(addr: SocketAddr, local_ips: Option<&[IpAddr]>) -> Endpoin
 /// IPv4-mapped IPv6 addresses should compare equal to their IPv4 form for
 /// local-address matching.
 fn ip_matches(ip: IpAddr, candidate: IpAddr) -> bool {
-    if ip == candidate {
-        return true;
-    }
-    match (ip, candidate) {
-        (IpAddr::V6(v6), IpAddr::V4(v4)) => v6.to_ipv4_mapped() == Some(v4),
-        (IpAddr::V4(v4), IpAddr::V6(v6)) => v6.to_ipv4_mapped() == Some(v4),
-        _ => false,
-    }
+    ip.to_canonical() == candidate.to_canonical()
 }
 
 /// Error returned when no suitable transport can be selected.
@@ -310,6 +303,12 @@ mod tests {
             endpoint_scope(addr("::ffff:10.0.0.5", 1), Some(&local)),
             EndpointScope::Local
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_loopback_is_local() {
+        let addr: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().unwrap();
+        assert_eq!(endpoint_scope(addr, None), EndpointScope::Local);
     }
 
     #[test]

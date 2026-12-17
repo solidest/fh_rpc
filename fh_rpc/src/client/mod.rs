@@ -125,7 +125,7 @@ impl IpcAvailabilityProbe for ProbeAdapter {
         #[cfg(feature = "ipc")]
         {
             match &self.runtime {
-                Some(rt) => rt.probe_service(addr.port(), namespace_prefix),
+                Some(rt) => rt.probe_service(addr, namespace_prefix),
                 None => false,
             }
         }
@@ -267,7 +267,9 @@ impl ClientInner {
                 }
             }
             Err(e) => {
-                if e.code() == StatusCode::Unavailable {
+                if e.code() == StatusCode::Unavailable
+                    && e.origin() == crate::error::Origin::Transport
+                {
                     entry.record_passive_failure(self.config.passive_unhealthy_threshold);
                 }
             }
@@ -277,6 +279,24 @@ impl ClientInner {
             Err(e) => CallOutcome::failure(e.code()),
         };
         self.config.load_balancer.on_result(entry, &outcome);
+    }
+
+    pub(crate) fn record_call_outcome(
+        &self,
+        entry: &EndpointEntry,
+        kind: TransportKind,
+        result: &Result<(), RpcError>,
+    ) {
+        self.record_outcome(entry, result);
+        if let Err(e) = result {
+            if kind == TransportKind::Ipc && e.code() == StatusCode::Unavailable {
+                #[cfg(feature = "ipc")]
+                if let Some(rt) = &self.ipc {
+                    rt.clear_endpoint_pool(entry.addr().port());
+                }
+                entry.set_transport(None);
+            }
+        }
     }
 
     pub(crate) fn all_entries(&self) -> Vec<Arc<EndpointEntry>> {
@@ -520,20 +540,7 @@ impl ClientHandle {
         };
         if record_health {
             let outcome = result.as_ref().map(|_| ()).map_err(|e| e.clone());
-            self.inner.record_outcome(&entry, &outcome);
-            if result.is_err() && kind == TransportKind::Ipc {
-                if let Err(e) = &result {
-                    if e.code() == StatusCode::Unavailable {
-                        // Re-evaluate transport selection on next call and drop
-                        // cached IPC slots belonging to the failed endpoint.
-                        #[cfg(feature = "ipc")]
-                        if let Some(rt) = &self.inner.ipc {
-                            rt.clear_endpoint_pool(entry.addr().port());
-                        }
-                        entry.set_transport(None);
-                    }
-                }
-            }
+            self.inner.record_call_outcome(&entry, kind, &outcome);
         }
         result
     }
@@ -588,11 +595,12 @@ impl ClientHandle {
         };
         match result {
             Ok(raw) => {
-                self.inner.record_outcome(&entry, &Ok(()));
+                self.inner.record_call_outcome(&entry, kind, &Ok(()));
                 Ok(ResponseStream::new(raw))
             }
             Err(e) => {
-                self.inner.record_outcome(&entry, &Err(e.clone()));
+                self.inner
+                    .record_call_outcome(&entry, kind, &Err(e.clone()));
                 Err(e)
             }
         }
@@ -627,11 +635,12 @@ impl ClientHandle {
         };
         match result {
             Ok(raw) => {
-                self.inner.record_outcome(&entry, &Ok(()));
+                self.inner.record_call_outcome(&entry, kind, &Ok(()));
                 Ok(ClientStreamCall::new(raw))
             }
             Err(e) => {
-                self.inner.record_outcome(&entry, &Err(e.clone()));
+                self.inner
+                    .record_call_outcome(&entry, kind, &Err(e.clone()));
                 Err(e)
             }
         }
@@ -664,11 +673,12 @@ impl ClientHandle {
         };
         match result {
             Ok(raw) => {
-                self.inner.record_outcome(&entry, &Ok(()));
+                self.inner.record_call_outcome(&entry, kind, &Ok(()));
                 Ok(BidiCall::new(raw))
             }
             Err(e) => {
-                self.inner.record_outcome(&entry, &Err(e.clone()));
+                self.inner
+                    .record_call_outcome(&entry, kind, &Err(e.clone()));
                 Err(e)
             }
         }

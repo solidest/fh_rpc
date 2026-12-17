@@ -428,13 +428,17 @@ fn check_limits(
     // The default 64 MiB sample limit remains valid when the caller lowers
     // `max_message_size` without touching the IPC config; any other explicit
     // value above the configured frame limit is rejected.
-    if ipc.sample_payload_limit == 0
+    // PREAMBLE and STATUS control frames share the sample channel, so the
+    // configured limit must at least fit the maximum PREAMBLE payload and the
+    // fixed STATUS framing overhead (the larger of the two).
+    let min_sample = crate::proto::MAX_PREAMBLE_LEN.max(STATUS_FIXED_OVERHEAD);
+    if ipc.sample_payload_limit < min_sample
         || (ipc.sample_payload_limit > max_frame
             && ipc.sample_payload_limit != DEFAULT_MAX_MESSAGE_SIZE)
     {
         return Err(ConfigError::new(format!(
-            "ipc.sample_payload_limit {} out of range 1..={max_frame}",
-            ipc.sample_payload_limit
+            "ipc.sample_payload_limit {} out of range {}..={max_frame}",
+            ipc.sample_payload_limit, min_sample
         )));
     }
     Ok(())

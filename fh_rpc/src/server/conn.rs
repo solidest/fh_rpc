@@ -326,6 +326,11 @@ async fn handle_incoming_stream(
         ),
     };
     let is_health_route = route.as_str() == "__fh_rpc/health";
+    let event_level = if is_health_route {
+        EventLevel::Off
+    } else {
+        cfg.event_level
+    };
     let span = if is_health_route {
         tracing::Span::none()
     } else {
@@ -342,7 +347,7 @@ async fn handle_incoming_stream(
         )
     };
     let started = std::time::Instant::now();
-    trace::emit_call_start(&span, cfg.event_level, call_id, route.as_str());
+    trace::emit_call_start(&span, event_level, call_id, route.as_str());
 
     // Concurrency limits and rate limiting (DESIGN 9.3).
     let endpoint_permit = match shared.call_semaphore.clone().try_acquire_owned() {
@@ -359,7 +364,7 @@ async fn handle_incoming_stream(
             stream.release().await;
             trace::finish_span(
                 &span,
-                cfg.event_level,
+                event_level,
                 trace::FinishInfo {
                     code: StatusCode::ResourceExhausted,
                     raw_code: StatusCode::ResourceExhausted.as_u32(),
@@ -388,7 +393,7 @@ async fn handle_incoming_stream(
             stream.release().await;
             trace::finish_span(
                 &span,
-                cfg.event_level,
+                event_level,
                 trace::FinishInfo {
                     code: StatusCode::ResourceExhausted,
                     raw_code: StatusCode::ResourceExhausted.as_u32(),
@@ -418,7 +423,7 @@ async fn handle_incoming_stream(
             stream.release().await;
             trace::finish_span(
                 &span,
-                cfg.event_level,
+                event_level,
                 trace::FinishInfo {
                     code: StatusCode::ResourceExhausted,
                     raw_code: StatusCode::ResourceExhausted.as_u32(),
@@ -454,7 +459,7 @@ async fn handle_incoming_stream(
         stream.release().await;
         trace::finish_span(
             &span,
-            cfg.event_level,
+            event_level,
             trace::FinishInfo {
                 code: StatusCode::Unimplemented,
                 raw_code: StatusCode::Unimplemented.as_u32(),
@@ -483,7 +488,7 @@ async fn handle_incoming_stream(
             stream.release().await;
             trace::finish_span(
                 &span,
-                cfg.event_level,
+                event_level,
                 trace::FinishInfo {
                     code: StatusCode::InvalidArgument,
                     raw_code: StatusCode::InvalidArgument.as_u32(),
@@ -518,7 +523,7 @@ async fn handle_incoming_stream(
         same_stream,
         stream.connection().clone(),
         span.clone(),
-        cfg.event_level,
+        event_level,
     );
     let _call_guard = CallGuard::new(Arc::clone(&shared), endpoint_permit, conn_permit);
 
@@ -567,12 +572,12 @@ async fn handle_incoming_stream(
             if !call.status_done_flag() {
                 let _ = call.finish_error(&err).await;
             }
-            if cfg.event_level >= EventLevel::Error {
+            if event_level >= EventLevel::Error {
                 tracing::error!(target: "fh_rpc", call_id = call_id, "service handler panicked");
             }
             trace::finish_span(
                 call.span(),
-                cfg.event_level,
+                event_level,
                 trace::FinishInfo {
                     code: StatusCode::Internal,
                     raw_code: StatusCode::Internal.as_u32(),
@@ -601,7 +606,7 @@ async fn handle_incoming_stream(
                     messages_sent: call.messages_sent(),
                     messages_received: call.messages_received(),
                     reason: Some("cancelled by peer".into()),
-                    cancelled: true,
+                    cancelled: err.code() == StatusCode::Cancelled,
                 },
             );
         }

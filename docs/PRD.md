@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.18 |
+| 文档版本 | v1.19 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.17）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.18）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -36,6 +36,7 @@
 | v1.16 | 2026-12-17 | 第 10–12 轮优化同步：TCP 流打开合并为单次状态临界区、分散写上限扩展至 32 帧；IPC 客户端仅在对空闲槽位（闲置 >200 ms）复用前执行 `Node::try_cleanup_dead_nodes` 并清理 inbox 发布者缓存（避免热路径清理开销），独立子进程 SIGKILL 后后续调用稳定在 ~0.3 s 内映射 `Unavailable`；补充畸形标量解码回退测试；3 次中位数下 TCP 一元 ~31.2 µs / 32 并发 ~120k 次/秒、服务端流逐消息 ~324 MiB/s、`send_batch` ~580 MiB/s、客户端流 8×4 KiB 逐消息 ~529 MiB/s，IPC 服务端流 ~1.2–1.4 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 8×64 KiB ~7.20 GiB/s；与 DESIGN v1.15 交叉引用一致。 |
 | v1.17 | 2026-12-17 | 评审修复同步：标量快速解码拒绝非规范 FhBin 编码（短长度必须短标签、fixint 范围必须 fixint）并修正 fixint 快速范围为 `0x49..=0xe8`；TCP 分散写部分写在 >128 KiB 批次下只发送剩余字节避免重复；IPC 客户端在丢弃过期/关闭/失效槽位及检出返回 None 时触发死节点清理与 inbox 缓存清理（空闲阈值 25 ms），跨进程崩溃测试改为确定性测试时钟并严格断言 `Unavailable`；门禁延迟/吞吐容差分离（吞吐 25% 相对容差，8 µs 抖动仅用于 1–100 µs 延迟且封顶 40%）；同步 CHANGELOG/README/CLAUDE/DESIGN 版本交叉引用与 32 帧分散写描述；与 DESIGN v1.16 交叉引用一致。 |
 | v1.18 | 2026-12-17 | 全量评审修复同步：TCP 接收缓冲与流内帧重组以声明的流/连接窗口为硬上限（单个流内帧超出窗口返回 `ResourceExhausted`）；发送信用以 RAII 守卫预留/提交/退款，取消与重置控制/信用归还取消安全；修复客户端 Drop/close/resolve 挂起流清理、服务端模式不匹配校验与截止时间优先级、未知 reset 码映射 `Unknown` 并保留原始码值；IPC 增加信用上限钳制、控制同步重试、发布者活性检测、未知信封版本 `Unimplemented` 与 PREAMBLE 错误发送 `CANCEL`；隐藏 `Preamble`/`TraceContext` 公共导出；整数与 serde 数值范围校验拒绝截断；宏支持显式方法生命周期并严格校验属性与 `register_fn`；tracing ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片刷新避免无界物化；门禁增加 PRD 绝对目标、编解码相对 80% 基线与缺失/损坏基线判定并在 PR 运行；与 DESIGN v1.17 交叉引用一致。 |
+| v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
 
 ---
 
@@ -378,7 +379,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | 编解码开销 | 典型小文档的 FhBin 编码 + 解码 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点与每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配不超过 2 次 |
 
-> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–12 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序、32 并发 ~186k 次/秒）、回环 TCP 一元 ~31.2 µs（~32k 次/秒顺序、32 并发 ~120k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~580 MiB/s（~608 MB/s，达标）、预编码批量 ~602 MiB/s、逐消息 ~324 MiB/s（~340 MB/s），客户端流 8×4 KiB `send_batch` ~638 MiB/s、预编码批量 ~655 MiB/s、逐消息 ~529 MiB/s（~555 MB/s，达标），TCP 大消息 ~1.58–2.64 GiB/s，IPC 服务端流 ~1.21–1.39 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 ~1.33–1.77 GiB/s（大消息 ~7.20 GiB/s），预编码/批量/逐消息（TCP 客户端与服务端）流式达到 ≥500 MB/s 阶段线；内存：空闲端点 TCP ~13.9 KB、IPC ~231.8 KB（均 <256 KB），IPC 活跃 slot ~4.14 MB（确定性 9 并发 hold 采样）（<4 MiB），空闲 CPU ~0–0.66%，每调用总堆分配 TCP ~14.2 次 / IPC ~11.0 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁；`scripts/bench_gate.py` 除相对基线回归外还显式校验 PRD 6.1 绝对目标、编解码相对 fh_data 的 80% 基线以及缺失/损坏基线（`BENCHMARKS.md` §4.1 记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注），并在 pull request 上运行。
+> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–12 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序、32 并发 ~186k 次/秒）、回环 TCP 一元 ~31.2 µs（~32k 次/秒顺序、32 并发 ~120k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~580 MiB/s（~608 MB/s，达标）、预编码批量 ~602 MiB/s、逐消息 ~324 MiB/s（~340 MB/s），客户端流 8×4 KiB `send_batch` ~638 MiB/s、预编码批量 ~655 MiB/s、逐消息 ~529 MiB/s（~555 MB/s，达标），TCP 大消息 ~1.58–2.64 GiB/s，IPC 服务端流 ~1.21–1.39 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 ~1.33–1.77 GiB/s（大消息 ~7.20 GiB/s），TCP 服务端流预编码/批量与客户端流各口径、IPC 各流式口径达到 ≥500 MB/s 阶段线（TCP 服务端流逐消息 ~324 MiB/s ≈340 MB/s 仍低于 500 MB/s，已列入偏差 waiver，不宣称达标）；内存：空闲端点 TCP ~13.9 KB、IPC ~231.8 KB（均 <256 KB），IPC 活跃 slot ~4.14 MB（确定性 9 并发 hold 采样）（<4 MiB），空闲 CPU ~0–0.66%，每调用总堆分配 TCP ~14.2 次 / IPC ~11.0 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁；`scripts/bench_gate.py` 除相对基线回归外还显式校验 PRD 6.1 绝对目标、编解码相对 fh_data 的 80% 基线以及缺失/损坏基线（`BENCHMARKS.md` §4.1 记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注），并在 pull request 上运行。
 
 ### 6.2 安全与鲁棒性
 
@@ -539,6 +540,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.16 | 2026-12-17 | 第 10–12 轮优化同步：TCP 流打开合并为单次状态临界区、分散写上限扩展至 32 帧；IPC 客户端仅在对空闲槽位（闲置 >200 ms）复用前执行 `Node::try_cleanup_dead_nodes` 并清理 inbox 发布者缓存（避免热路径清理开销），独立子进程 SIGKILL 后后续调用稳定在 ~0.3 s 内映射 `Unavailable`；补充畸形标量解码回退测试；3 次中位数下 TCP 一元 ~31.2 µs / 32 并发 ~120k 次/秒、服务端流逐消息 ~324 MiB/s、`send_batch` ~580 MiB/s、客户端流 8×4 KiB 逐消息 ~529 MiB/s，IPC 服务端流 ~1.2–1.4 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 8×64 KiB ~7.20 GiB/s；与 DESIGN v1.15 交叉引用一致。 |
 | v1.17 | 2026-12-17 | 评审修复同步：标量快速解码拒绝非规范 FhBin 编码（短长度必须短标签、fixint 范围必须 fixint）并修正 fixint 快速范围为 `0x49..=0xe8`；TCP 分散写部分写在 >128 KiB 批次下只发送剩余字节避免重复；IPC 客户端在丢弃过期/关闭/失效槽位及检出返回 None 时触发死节点清理与 inbox 缓存清理（空闲阈值 25 ms），跨进程崩溃测试改为确定性测试时钟并严格断言 `Unavailable`；门禁延迟/吞吐容差分离（吞吐 25% 相对容差，8 µs 抖动仅用于 1–100 µs 延迟且封顶 40%）；同步 CHANGELOG/README/CLAUDE/DESIGN 版本交叉引用与 32 帧分散写描述；与 DESIGN v1.16 交叉引用一致。 |
 | v1.18 | 2026-12-17 | 全量评审修复同步：TCP 接收缓冲与流内帧重组以声明的流/连接窗口为硬上限（单个流内帧超出窗口返回 `ResourceExhausted`）；发送信用以 RAII 守卫预留/提交/退款，取消与重置控制/信用归还取消安全；修复客户端 Drop/close/resolve 挂起流清理、服务端模式不匹配校验与截止时间优先级、未知 reset 码映射 `Unknown` 并保留原始码值；IPC 增加信用上限钳制、控制同步重试、发布者活性检测、未知信封版本 `Unimplemented` 与 PREAMBLE 错误发送 `CANCEL`；隐藏 `Preamble`/`TraceContext` 公共导出；整数与 serde 数值范围校验拒绝截断；宏支持显式方法生命周期并严格校验属性与 `register_fn`；tracing ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片刷新避免无界物化；门禁增加 PRD 绝对目标、编解码相对 80% 基线与缺失/损坏基线判定并在 PR 运行；与 DESIGN v1.17 交叉引用一致。 |
+| v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

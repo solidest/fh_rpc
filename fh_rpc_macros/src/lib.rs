@@ -136,10 +136,17 @@ fn parse_method(
     trait_lifetimes: &[Ident],
 ) -> Result<ParsedMethod, syn::Error> {
     let sig = &method.sig;
-    if sig.receiver().is_none() {
+    let receiver_ok = matches!(
+        sig.inputs.first(),
+        Some(FnArg::Receiver(recv))
+            if recv.reference.is_some()
+                && recv.mutability.is_none()
+                && recv.colon_token.is_none()
+    );
+    if !receiver_ok {
         return Err(syn::Error::new_spanned(
             sig,
-            "service methods must take &self",
+            "service methods must take &self (shared immutable receiver)",
         ));
     }
     let mut req_stream_ty: Option<Type> = None;
@@ -282,6 +289,7 @@ fn parse_quote_unit() -> Type {
 }
 
 fn to_snake_case(name: &str) -> String {
+    let name = name.strip_prefix("r#").unwrap_or(name);
     let mut out = String::new();
     let chars: Vec<char> = name.chars().collect();
     for (i, c) in chars.iter().enumerate() {
@@ -380,9 +388,13 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(v) => v,
         Err(e) => return e.to_compile_error().into(),
     };
+    let trait_ident_str = trait_item.ident.to_string();
+    let trait_base = trait_ident_str
+        .strip_prefix("r#")
+        .unwrap_or(&trait_ident_str);
     let service_name = attr_name
         .or(inner_name)
-        .unwrap_or_else(|| trait_item.ident.to_string());
+        .unwrap_or_else(|| trait_base.to_string());
     if service_name.is_empty() || service_name.contains('/') {
         return compile_error("service name must be non-empty and must not contain '/'");
     }
@@ -392,9 +404,9 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     let trait_ident = trait_item.ident.clone();
     let vis = trait_item.vis.clone();
     let snake = to_snake_case(&trait_ident.to_string());
-    let module_ident = format_ident!("__fh_rpc_{}", snake);
-    let client_ident = format_ident!("{}Client", trait_ident);
-    let service_struct_ident = format_ident!("{}Service", trait_ident);
+    let module_ident = format_ident!("__fh_rpc_{}", snake, span = trait_ident.span());
+    let client_ident = format_ident!("{}Client", trait_base, span = trait_ident.span());
+    let service_struct_ident = format_ident!("{}Service", trait_base, span = trait_ident.span());
     let register_ident = match register_override {
         Some(name) => match syn::parse_str::<Ident>(&name) {
             Ok(id) => id,

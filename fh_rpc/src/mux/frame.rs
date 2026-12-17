@@ -189,6 +189,11 @@ impl MuxFrame {
         if plen > MAX_MUX_FRAME_PAYLOAD {
             return Err(MuxError::PayloadTooLarge(plen));
         }
+        if let MuxFrame::WindowUpdate { increment, .. } = self {
+            if *increment == 0 {
+                return Err(MuxError::ZeroWindowUpdate);
+            }
+        }
         let header = MuxFrameHeader {
             ty: self.ty(),
             flags: 0,
@@ -220,6 +225,11 @@ impl MuxFrame {
         let plen = self.payload_len();
         if plen > MAX_MUX_FRAME_PAYLOAD {
             return Err(MuxError::PayloadTooLarge(plen));
+        }
+        if let MuxFrame::WindowUpdate { increment, .. } = self {
+            if *increment == 0 {
+                return Err(MuxError::ZeroWindowUpdate);
+            }
         }
         let header = MuxFrameHeader {
             ty: self.ty(),
@@ -601,6 +611,15 @@ mod tests {
         let mut h = [0u8; 14];
         h[0] = 0x99;
         assert_eq!(MuxFrame::decode(&h), Err(MuxError::UnknownFrameType(0x99)));
+        // zero window update cannot be encoded
+        assert_eq!(
+            MuxFrame::WindowUpdate {
+                stream_id: 0,
+                increment: 0,
+            }
+            .encode(),
+            Err(MuxError::ZeroWindowUpdate)
+        );
         // bad control lengths
         let mut h = [0u8; 14];
         h[0] = FRAME_STREAM_FIN;

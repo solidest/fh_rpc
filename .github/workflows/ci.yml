@@ -79,9 +79,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .bench-cache
-          key: bench-baseline-${{ github.ref_name }}-${{ github.run_id }}
+          key: bench-baseline-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            bench-baseline-${{ github.ref_name }}-
+            bench-baseline-${{ runner.os }}-${{ github.ref_name }}-
+            bench-baseline-${{ runner.os }}-main-
       - name: Benchmark and allocation gate (regression tolerance + budgets)
         env:
           FH_BENCH_BASELINE: ${{ github.workspace }}/.bench-cache/bench_baseline.json

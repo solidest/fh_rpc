@@ -1,6 +1,7 @@
 //! iceoryx2 IPC client runtime and call channels.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -51,9 +52,10 @@ pub(crate) struct IpcClientRuntime {
     pub(crate) client_id: u64,
     pub(crate) active_channels: Arc<AtomicUsize>,
     pub(crate) closed: AtomicBool,
-    slots: Mutex<HashMap<u16, Vec<Arc<IpcClientSlot>>>>,
+    slots: Mutex<HashMap<EndpointKey, Vec<Arc<IpcClientSlot>>>>,
     next_slot_id: AtomicU64,
-    inbox_pubs: Mutex<HashMap<u16, Arc<IpcPublisher>>>,
+    inbox_pubs: Mutex<HashMap<EndpointKey, Arc<IpcPublisher>>>,
+    ns_cache: Mutex<HashMap<EndpointKey, Option<IpAddr>>>,
     created_at: Instant,
     last_cleanup_ms: AtomicU64,
 }
@@ -82,22 +84,53 @@ impl IpcClientRuntime {
             slots: Mutex::new(HashMap::new()),
             next_slot_id: AtomicU64::new(1),
             inbox_pubs: Mutex::new(HashMap::new()),
+            ns_cache: Mutex::new(HashMap::new()),
             created_at: Instant::now(),
             last_cleanup_ms: AtomicU64::new(u64::MAX),
         })
     }
 
+    /// Resolve the namespace IP token for an endpoint: specific bind address
+    /// first, then the wildcard ("any") namespace used by 0.0.0.0/[::] binds.
+    fn resolve_ns_ip(&self, ip: IpAddr, port: u16) -> Option<IpAddr> {
+        let key = (ip.to_canonical(), port);
+        if let Some(cached) = lock(&self.ns_cache).get(&key) {
+            return *cached;
+        }
+        let resolved =
+            if open_service(&self.node, &inbox_name(&self.config, Some(key.0), port)).is_ok() {
+                Some(key.0)
+            } else if open_service(&self.node, &inbox_name(&self.config, None, port)).is_ok() {
+                None
+            } else {
+                Some(key.0)
+            };
+        lock(&self.ns_cache).insert(key, resolved);
+        resolved
+    }
+
     /// Probe whether the server's inbox service exists (same-host discovery).
-    pub(crate) fn probe_service(&self, port: u16, namespace_prefix: &str) -> bool {
+    pub(crate) fn probe_service(&self, addr: SocketAddr, namespace_prefix: &str) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
         let mut cfg = self.config.clone();
         cfg.namespace = namespace_prefix.to_string();
-        let name = inbox_name(&cfg, port);
-        match open_service(&self.node, &name) {
-            Ok(_factory) => true,
-            Err(_) => false,
+        let canonical_ip = addr.ip().to_canonical();
+        let port = addr.port();
+        let found = if open_service(&self.node, &inbox_name(&cfg, Some(canonical_ip), port)).is_ok()
+        {
+            Some(Some(canonical_ip))
+        } else if open_service(&self.node, &inbox_name(&cfg, None, port)).is_ok() {
+            Some(None)
+        } else {
+            None
+        };
+        if let Some(resolved) = found {
+            lock(&self.ns_cache).insert((canonical_ip, port), resolved);
+            true
+        } else {
+            false
         }
     }
 
@@ -110,16 +143,20 @@ impl IpcClientRuntime {
         }
     }
 
-    fn inbox_publisher(&self, port: u16) -> Result<Arc<IpcPublisher>, RpcError> {
+    fn inbox_publisher(
+        &self,
+        endpoint: EndpointKey,
+        ns_ip: Option<IpAddr>,
+    ) -> Result<Arc<IpcPublisher>, RpcError> {
         let mut map = lock(&self.inbox_pubs);
-        if let Some(pub_) = map.get(&port) {
+        if let Some(pub_) = map.get(&endpoint) {
             return Ok(Arc::clone(pub_));
         }
-        let name = inbox_name(&self.config, port);
+        let name = inbox_name(&self.config, ns_ip, endpoint.1);
         let factory = open_service(&self.node, &name).map_err(ipc_unavailable)?;
         let publisher = create_publisher(&factory, 64, 64).map_err(ipc_unavailable)?;
         let arc = Arc::new(publisher);
-        map.insert(port, Arc::clone(&arc));
+        map.insert(endpoint, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -189,13 +226,13 @@ impl IpcClientRuntime {
         self.cleanup_dead_nodes();
     }
 
-    fn checkout_slot(&self, port: u16) -> Option<Arc<IpcClientSlot>> {
+    fn checkout_slot(&self, endpoint: EndpointKey) -> Option<Arc<IpcClientSlot>> {
         let mut cleaned = false;
         'checkout: loop {
             let now = self.now_ms();
             let timeout = self.slot_idle_timeout_ms();
             let mut pools = lock(&self.slots);
-            let Some(list) = pools.get_mut(&port) else {
+            let Some(list) = pools.get_mut(&endpoint) else {
                 drop(pools);
                 if !cleaned {
                     self.cleanup_dead_nodes_throttled(now);
@@ -247,14 +284,14 @@ impl IpcClientRuntime {
         }
     }
 
-    fn return_slot(&self, port: u16, slot: Arc<IpcClientSlot>) {
+    fn return_slot(&self, endpoint: EndpointKey, slot: Arc<IpcClientSlot>) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         let now = self.now_ms();
         slot.core.last_used_ms.store(now, Ordering::Release);
         let mut pools = lock(&self.slots);
-        let list = pools.entry(port).or_default();
+        let list = pools.entry(endpoint).or_default();
         let cap = self.config.max_concurrent_channels.max(1);
         if list.len() >= cap {
             let timeout = self.slot_idle_timeout_ms();
@@ -272,11 +309,15 @@ impl IpcClientRuntime {
     pub(crate) fn clear_endpoint_pool(&self, port: u16) {
         {
             let mut pools = lock(&self.slots);
-            pools.remove(&port);
+            pools.retain(|(_, p), _| *p != port);
         }
         {
             let mut pubs = lock(&self.inbox_pubs);
-            pubs.remove(&port);
+            pubs.retain(|(_, p), _| *p != port);
+        }
+        {
+            let mut cache = lock(&self.ns_cache);
+            cache.retain(|(_, p), _| *p != port);
         }
     }
 
@@ -292,6 +333,8 @@ impl IpcClientRuntime {
         }
     }
 }
+
+type EndpointKey = (IpAddr, u16);
 
 struct ClientSlotCore {
     req_pub: IpcPublisher,
@@ -331,7 +374,8 @@ impl Drop for IpcClientSlot {
 /// Per-call handle over a pooled IPC channel slot.
 pub(crate) struct IpcClientResources {
     pub(crate) runtime: Arc<IpcClientRuntime>,
-    pub(crate) port: u16,
+    pub(crate) endpoint: EndpointKey,
+    pub(crate) entry: Weak<EndpointEntry>,
     pub(crate) slot: Arc<IpcClientSlot>,
     req_credits: CreditLimiter,
     ctl_state: IpcControlState,
@@ -468,8 +512,23 @@ impl IpcClientResources {
         }
     }
 
-    pub(crate) async fn send_credit(&self, count: u32) {
-        let _ = self.send_control(ControlMessage::credit(count)).await;
+    pub(crate) fn send_credit(&self, count: u32) {
+        self.send_control_sync(ControlMessage::credit(count));
+    }
+
+    /// Mark the slot unusable and best-effort notify the server that this
+    /// call terminated with a local protocol/size error.
+    pub(crate) fn fail_and_cancel(&self, code: u32) {
+        self.mark_unusable();
+        self.send_control_sync(ControlMessage::cancel(code));
+        self.invalidate_endpoint();
+    }
+
+    pub(crate) fn invalidate_endpoint(&self) {
+        self.runtime.clear_endpoint_pool(self.endpoint.1);
+        if let Some(entry) = self.entry.upgrade() {
+            entry.set_transport(None);
+        }
     }
 }
 
@@ -478,7 +537,8 @@ impl Drop for IpcClientResources {
         *lock(&self.slot.core.current) = None;
         self.ctl_state.notify_waiters();
         if self.reusable.load(Ordering::Acquire) {
-            self.runtime.return_slot(self.port, Arc::clone(&self.slot));
+            self.runtime
+                .return_slot(self.endpoint, Arc::clone(&self.slot));
         }
     }
 }
@@ -492,11 +552,13 @@ async fn wait_control_notify(state: &IpcControlState) {
 async fn create_slot(
     runtime: &Arc<IpcClientRuntime>,
     cfg: &ClientConfig,
-    port: u16,
+    endpoint: EndpointKey,
+    ns_ip: Option<IpAddr>,
     call_id: u64,
 ) -> Result<Arc<IpcClientSlot>, RpcError> {
+    let port = endpoint.1;
     let slot_id = runtime.next_slot_id();
-    let names = channel_names(&runtime.config, port, runtime.client_id, slot_id);
+    let names = channel_names(&runtime.config, ns_ip, port, runtime.client_id, slot_id);
     let queue_capacity = cfg.ipc.channel_queue_capacity;
     let data_buffer = queue_capacity + 2;
     let ctl_buffer = queue_capacity + 32;
@@ -513,7 +575,7 @@ async fn create_slot(
     let c2s_pub =
         Arc::new(create_publisher(&c2s_factory, 64, ctl_buffer).map_err(ipc_unavailable)?);
 
-    let inbox_pub = runtime.inbox_publisher(port)?;
+    let inbox_pub = runtime.inbox_publisher(endpoint, ns_ip)?;
     let discovery = Discovery {
         client_instance_id: runtime.client_id,
         call_id,
@@ -588,10 +650,13 @@ async fn create_slot(
 pub(crate) async fn setup_channel(
     runtime: &Arc<IpcClientRuntime>,
     cfg: &ClientConfig,
-    port: u16,
+    entry: &Arc<EndpointEntry>,
     call_id: u64,
     _limits: FrameLimits,
 ) -> Result<Arc<IpcClientResources>, RpcError> {
+    let addr = entry.addr();
+    let endpoint = (addr.ip().to_canonical(), addr.port());
+    let ns_ip = runtime.resolve_ns_ip(endpoint.0, endpoint.1);
     let permit = ChannelSlot::try_acquire(
         Arc::clone(&runtime.active_channels),
         cfg.ipc.max_concurrent_channels,
@@ -600,9 +665,9 @@ pub(crate) async fn setup_channel(
         RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
             .with_message("IPC max concurrent channels reached")
     })?;
-    let slot = match runtime.checkout_slot(port) {
+    let slot = match runtime.checkout_slot(endpoint) {
         Some(slot) => slot,
-        None => create_slot(runtime, cfg, port, call_id).await?,
+        None => create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
     };
     // Drop stale data samples left from a previous call on this slot.
     while let Ok(Some(_)) = slot.core.resp_sub.receive() {}
@@ -610,7 +675,8 @@ pub(crate) async fn setup_channel(
     let queue_capacity = slot.core.queue_capacity;
     let resources = Arc::new(IpcClientResources {
         runtime: Arc::clone(runtime),
-        port,
+        endpoint,
+        entry: Arc::downgrade(entry),
         slot,
         req_credits: CreditLimiter::new(queue_capacity),
         ctl_state: IpcControlState::new(),
@@ -632,6 +698,7 @@ fn ipc_unavailable(msg: String) -> RpcError {
 async fn client_control_loop(core: Arc<ClientSlotCore>) {
     use iceoryx2::prelude::PortFactory as _;
     let mut seen_publisher = false;
+    let control_start = tokio::time::Instant::now().checked_add(Duration::from_millis(500));
     let mut waiter = PollWaiter::new();
     let mut idle_backoff = Duration::from_micros(50);
     loop {
@@ -644,6 +711,18 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                 idle_backoff = Duration::from_micros(50);
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
+                    Err(super::EnvelopeError::UnsupportedVersion(_)) => {
+                        if let Some(control) = {
+                            let guard = lock(&core.current);
+                            guard.as_ref().and_then(Weak::upgrade)
+                        } {
+                            control
+                                .ctl_state
+                                .set_error(crate::proto::reset_code::UNIMPLEMENTED);
+                        }
+                        core.closed.store(true, Ordering::Release);
+                        return;
+                    }
                     Err(e) => {
                         tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
                         continue;
@@ -687,7 +766,9 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                 let pubs = core.s2c_factory.dynamic_config().number_of_publishers();
                 if pubs > 0 {
                     seen_publisher = true;
-                } else if seen_publisher {
+                } else if seen_publisher
+                    || control_start.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
                     let control = {
                         let guard = lock(&core.current);
                         guard.as_ref().and_then(Weak::upgrade)
@@ -769,7 +850,7 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.resources.mark_unusable();
+                self.resources.fail_and_cancel(reset_code::INTERNAL);
                 let err = e.to_rpc();
                 self.state.finish_err(&err);
                 Err(err)
@@ -780,14 +861,16 @@ impl IpcRequestWriter {
     pub(crate) async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
         self.state.check_interrupt()?;
         if payload.len() > self.resources.max_message_size() {
-            self.resources.mark_unusable();
+            self.resources
+                .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
             let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
                 .with_message("request message exceeds max_message_size");
             self.state.finish_err(&err);
             return Err(err);
         }
         if payload.len() > self.resources.sample_payload_limit() {
-            self.resources.mark_unusable();
+            self.resources
+                .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
             let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
                 .with_message("request message exceeds ipc.sample_payload_limit");
             self.state.finish_err(&err);
@@ -812,7 +895,7 @@ impl IpcRequestWriter {
         match res {
             Ok(()) => permit.forget(),
             Err(e) => {
-                self.resources.mark_unusable();
+                self.resources.fail_and_cancel(reset_code::INTERNAL);
                 let err = e.to_rpc();
                 self.state.finish_err(&err);
                 return Err(err);
@@ -848,6 +931,17 @@ impl IpcRequestWriter {
         &mut self,
         frame_bytes: &[u8],
     ) -> Result<(), RpcError> {
+        let payload_len = frame_bytes
+            .len()
+            .saturating_sub(crate::proto::STREAM_FRAME_HEADER_LEN);
+        if payload_len > self.resources.sample_payload_limit() {
+            let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                .with_message("request frame exceeds ipc.sample_payload_limit");
+            self.resources
+                .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
+            self.state.finish_err(&err);
+            return Err(err);
+        }
         self.send_frame_bytes(frame_bytes).await?;
         self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
         trace::emit_request_encoded(&self.state.span, self.state.event_level, 0);
@@ -872,7 +966,7 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
-                self.resources.mark_unusable();
+                self.resources.fail_and_cancel(reset_code::CANCELLED);
                 self.state.finish_err(&e);
                 Err(e)
             }
@@ -904,6 +998,7 @@ impl IpcResponseReader {
 
     async fn next_raw_frame(&mut self) -> Result<super::ReceivedFrame, RpcError> {
         let mut waiter = PollWaiter::new();
+        let wait_start = tokio::time::Instant::now();
         let mut remote_fin_rechecked = false;
         loop {
             if let Err(e) = self.state.check_interrupt() {
@@ -912,11 +1007,21 @@ impl IpcResponseReader {
             }
             if let Some(code) = self.resources.ctl_state().error() {
                 let err = RpcError::from_reset_code(code);
+                self.resources.fail_and_cancel(reset_code::CANCELLED);
                 self.terminal = true;
                 self.state.finish_err(&err);
                 return Err(err);
             }
-            match super::try_receive(self.resources.resp_sub())? {
+            let received = match super::try_receive(self.resources.resp_sub()) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.resources.fail_and_cancel(reset_code::INTERNAL);
+                    self.terminal = true;
+                    self.state.finish_err(&e);
+                    return Err(e);
+                }
+            };
+            match received {
                 Some(sample) => {
                     waiter.activity();
                     let raw = match parse_raw_sample(
@@ -928,14 +1033,21 @@ impl IpcResponseReader {
                         Err(super::EnvelopeError::UnsupportedVersion(_)) => {
                             let err = RpcError::new(StatusCode::Unimplemented, Origin::Transport)
                                 .with_message("unsupported IPC envelope version");
-                            self.resources.mark_unusable();
+                            self.resources.fail_and_cancel(reset_code::UNIMPLEMENTED);
                             self.terminal = true;
                             self.state.finish_err(&err);
                             return Err(err);
                         }
                         Err(e) => {
-                            tracing::error!(target: "fh_rpc", error=%e, "invalid IPC response envelope dropped");
-                            continue;
+                            tracing::error!(target: "fh_rpc", error=%e, "invalid IPC response envelope");
+                            let err = RpcError::local_message(
+                                StatusCode::Internal,
+                                format!("invalid IPC response envelope: {e}"),
+                            );
+                            self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
+                            self.terminal = true;
+                            self.state.finish_err(&err);
+                            return Err(err);
                         }
                     };
                     // Batch response credit returns to avoid a control sample
@@ -945,7 +1057,7 @@ impl IpcResponseReader {
                     let threshold = ((self.resources.slot.core.queue_capacity / 2).max(1)) as u32;
                     if self.pending_credit >= threshold {
                         let credit = std::mem::take(&mut self.pending_credit);
-                        self.resources.send_credit(credit).await;
+                        self.resources.send_credit(credit);
                     }
                     let frame = match decode_stream_frame_from_raw(
                         raw,
@@ -956,7 +1068,12 @@ impl IpcResponseReader {
                         Ok(f) => f,
                         Err(e) => {
                             let err = call::proto_rpc(e);
-                            self.resources.mark_unusable();
+                            let code = if err.code() == StatusCode::ResourceExhausted {
+                                reset_code::MESSAGE_TOO_LARGE
+                            } else {
+                                reset_code::PROTOCOL_ERROR
+                            };
+                            self.resources.fail_and_cancel(code);
                             self.terminal = true;
                             self.state.finish_err(&err);
                             return Err(err);
@@ -978,6 +1095,7 @@ impl IpcResponseReader {
                         }
                         let err = RpcError::new(StatusCode::Cancelled, Origin::Transport)
                             .with_message("response stream ended without STATUS");
+                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                         self.terminal = true;
                         self.state.finish_err(&err);
                         return Err(err);
@@ -985,6 +1103,8 @@ impl IpcResponseReader {
                     if self.resources.ctl_state().is_peer_gone() {
                         let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
                             .with_message("IPC peer disappeared");
+                        self.resources.mark_unusable();
+                        self.resources.invalidate_endpoint();
                         self.terminal = true;
                         self.state.finish_err(&err);
                         return Err(err);
@@ -1000,8 +1120,11 @@ impl IpcResponseReader {
                             self.resources
                                 .resp_seen_publisher
                                 .store(true, Ordering::Release);
-                        } else if self.resources.resp_seen_publisher.load(Ordering::Acquire) {
+                        } else if self.resources.resp_seen_publisher.load(Ordering::Acquire)
+                            || wait_start.elapsed() >= Duration::from_millis(500)
+                        {
                             self.resources.mark_unusable();
+                            self.resources.invalidate_endpoint();
                             let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
                                 .with_message("IPC peer disappeared");
                             self.terminal = true;
@@ -1030,10 +1153,7 @@ impl IpcResponseReader {
                     Ok(p) => p,
                     Err(e) => {
                         let err = call::proto_rpc(e);
-                        let _ = self
-                            .resources
-                            .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
-                            .await;
+                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                         self.terminal = true;
                         self.state.finish_err(&err);
                         return Err(err);
@@ -1047,10 +1167,7 @@ impl IpcResponseReader {
                         StatusCode::Internal,
                         "invalid IPC response preamble",
                     );
-                    let _ = self
-                        .resources
-                        .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
-                        .await;
+                    self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                     self.terminal = true;
                     self.state.finish_err(&err);
                     return Err(err);
@@ -1058,11 +1175,19 @@ impl IpcResponseReader {
                 Ok(())
             }
             t if t == FrameType::Status.as_u8() => {
-                let status = Status::decode(
+                let status = match Status::decode(
                     frame.payload.as_slice(),
                     self.resources.max_status_detail_size(),
-                )
-                .map_err(call::proto_rpc)?;
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let err = call::proto_rpc(e);
+                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
+                        self.terminal = true;
+                        self.state.finish_err(&err);
+                        return Err(err);
+                    }
+                };
                 let err = if status.code == StatusCode::Ok {
                     RpcError::local_message(
                         StatusCode::Internal,
@@ -1071,7 +1196,7 @@ impl IpcResponseReader {
                 } else {
                     call::status_to_error(status)
                 };
-                self.resources.mark_unusable();
+                self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 self.terminal = true;
                 self.state.finish_err(&err);
                 Err(err)
@@ -1081,10 +1206,7 @@ impl IpcResponseReader {
                     StatusCode::Internal,
                     "unexpected frame before response preamble",
                 );
-                let _ = self
-                    .resources
-                    .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
-                    .await;
+                self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 self.terminal = true;
                 self.state.finish_err(&err);
                 Err(err)
@@ -1119,11 +1241,25 @@ impl IpcResponseReader {
                     Ok(s) => s,
                     Err(e) => {
                         let err = call::proto_rpc(e);
+                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                         self.state.finish_err(&err);
                         return Err(err);
                     }
                 };
                 if status.code == StatusCode::Ok {
+                    // Any queued frame after the terminal STATUS is a protocol
+                    // violation; never silently report success with trailing data.
+                    let trailing =
+                        matches!(super::try_receive(self.resources.resp_sub()), Ok(Some(_)));
+                    if trailing {
+                        let err = RpcError::local_message(
+                            StatusCode::Internal,
+                            "trailing response frame after STATUS",
+                        );
+                        self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
+                        self.state.finish_err(&err);
+                        return Err(err);
+                    }
                     self.state.finish_ok();
                     Ok(None)
                 } else {
@@ -1139,6 +1275,7 @@ impl IpcResponseReader {
                     StatusCode::Internal,
                     "unexpected frame type in response stream",
                 );
+                self.resources.fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 self.state.finish_err(&err);
                 Err(err)
             }
@@ -1169,6 +1306,9 @@ impl IpcClientStream {
             Some(m) => m,
             None => {
                 let err = RpcError::local_message(StatusCode::Internal, "response missing message");
+                self.reader
+                    .resources
+                    .fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 self.state.finish_err(&err);
                 return Err(err);
             }
@@ -1180,6 +1320,9 @@ impl IpcClientStream {
                     StatusCode::Internal,
                     "unexpected extra response message",
                 );
+                self.reader
+                    .resources
+                    .fail_and_cancel(reset_code::PROTOCOL_ERROR);
                 self.state.finish_err(&err);
                 Err(err)
             }
@@ -1255,10 +1398,6 @@ fn ipc_runtime(inner: &Arc<ClientInner>) -> Result<Arc<IpcClientRuntime>, RpcErr
         .ok_or_else(|| ipc_unavailable("IPC runtime is not initialized".into()))
 }
 
-fn port_of(entry: &EndpointEntry) -> u16 {
-    entry.addr().port()
-}
-
 pub(crate) async fn client_unary(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
@@ -1284,7 +1423,7 @@ pub(crate) async fn client_unary(
     );
     let resources = call::interruptible(
         &state,
-        setup_channel(&runtime, &inner.config, port_of(entry), call_id, limits),
+        setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
     .inspect_err(|e| state.finish_err(e))?;
@@ -1358,7 +1497,7 @@ pub(crate) async fn client_server_stream(
     );
     let resources = call::interruptible(
         &state,
-        setup_channel(&runtime, &inner.config, port_of(entry), call_id, limits),
+        setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
     .inspect_err(|e| state.finish_err(e))?;
@@ -1410,7 +1549,7 @@ async fn start_ipc_streaming(
     );
     let resources = call::interruptible(
         &state,
-        setup_channel(&runtime, &inner.config, port_of(entry), call_id, limits),
+        setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
     .inspect_err(|e| state.finish_err(e))?;

@@ -232,6 +232,7 @@ impl Server {
         let ipc_runtime = if shared.config.ipc.enabled && crate::transport::ipc::ipc_supported() {
             match crate::transport::ipc::IpcServerRuntime::bind(
                 &shared.config.ipc,
+                local_addr.ip(),
                 local_addr.port(),
                 Arc::clone(&shared),
             ) {

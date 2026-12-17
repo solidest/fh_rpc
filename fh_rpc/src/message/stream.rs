@@ -126,7 +126,13 @@ impl<T: DecodeOwned> ResponseStream<T> {
     /// terminal status is returned once as `Some(Err(...))`.
     pub async fn message(&mut self) -> Option<Result<T, RpcError>> {
         match self.raw.next_message().await {
-            Ok(Some(msg)) => Some(super::decode_owned_message::<T>(msg.into_payload())),
+            Ok(Some(msg)) => match super::decode_owned_message::<T>(msg.into_payload()) {
+                Ok(v) => Some(Ok(v)),
+                Err(e) => {
+                    self.raw.fail_decode(&e);
+                    Some(Err(e))
+                }
+            },
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
@@ -252,7 +258,13 @@ impl<Req, Resp: DecodeOwned> BidiCall<Req, Resp> {
     /// Receive the next response message.
     pub async fn message(&mut self) -> Option<Result<Resp, RpcError>> {
         match self.raw.next_message().await {
-            Ok(Some(msg)) => Some(super::decode_owned_message::<Resp>(msg.into_payload())),
+            Ok(Some(msg)) => match super::decode_owned_message::<Resp>(msg.into_payload()) {
+                Ok(v) => Some(Ok(v)),
+                Err(e) => {
+                    self.raw.fail_decode(&e);
+                    Some(Err(e))
+                }
+            },
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
@@ -288,7 +300,7 @@ impl<Req> RequestSink<Req> {
     }
 }
 
-impl<Req: ServerMessage> RequestSink<Req> {
+impl<Req> RequestSink<Req> {
     pub async fn send<M: Encode>(&mut self, msg: M) -> Result<(), RpcError> {
         let max = self.raw.max_message_size();
         let bytes = encode_message(&msg, max)?;
@@ -316,7 +328,7 @@ impl<Req: ServerMessage> RequestSink<Req> {
     }
 
     pub async fn finish(&mut self) -> Result<(), RpcError> {
-        self.raw.finish_send().await
+        self.raw.finish_request_only().await
     }
 }
 

@@ -547,8 +547,10 @@ impl Encode for () {
 impl<'de> Decode<'de> for () {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
         // Canonical empty-object encoding is by far the common case; avoid
-        // building an fh_data document (and its node table) for it.
-        if src == EMPTY_DOC {
+        // building an fh_data document (and its node table) for it. Legacy
+        // peers (protocol version 1) may also send a zero-length payload for
+        // `()`, which remains accepted for compatibility.
+        if src == EMPTY_DOC || src.is_empty() {
             return Ok(());
         }
         let doc = decode_doc(src)?;

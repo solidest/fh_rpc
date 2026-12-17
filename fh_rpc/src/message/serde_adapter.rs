@@ -356,7 +356,9 @@ impl ser::Serializer for &mut KeySer {
         Ok(())
     }
     fn serialize_u64(self, v: u64) -> Result<(), AdapterError> {
-        self.out.push_str(&v.to_string());
+        let i = i64::try_from(v)
+            .map_err(|_| AdapterError("u64 value exceeds FhBin signed integer range".into()))?;
+        self.out.push_str(&i.to_string());
         Ok(())
     }
     fn serialize_i32(self, v: i32) -> Result<(), AdapterError> {
@@ -602,6 +604,61 @@ impl<'de, 'a> de::Deserializer<'de> for StrDe<'a> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
         visitor.visit_str(self.0)
     }
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        match self.0 {
+            "true" => visitor.visit_bool(true),
+            "false" => visitor.visit_bool(false),
+            _ => Err(AdapterError("expected bool map key".into())),
+        }
+    }
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_i64(visitor, i8::MIN as i64, i8::MAX as i64)
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_i64(visitor, i16::MIN as i64, i16::MAX as i64)
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_i64(visitor, i32::MIN as i64, i32::MAX as i64)
+    }
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_i64(visitor, i64::MIN, i64::MAX)
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_u64(visitor, u8::MAX as u64)
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_u64(visitor, u16::MAX as u64)
+    }
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_u64(visitor, u32::MAX as u64)
+    }
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        self.parse_u64(visitor, i64::MAX as u64)
+    }
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        let v: f64 = self
+            .0
+            .parse()
+            .map_err(|_| AdapterError("expected float map key".into()))?;
+        visitor.visit_f64(v)
+    }
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        let v: f64 = self
+            .0
+            .parse()
+            .map_err(|_| AdapterError("expected float map key".into()))?;
+        visitor.visit_f64(v)
+    }
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
+        let mut chars = self.0.chars();
+        let c = chars
+            .next()
+            .ok_or_else(|| AdapterError("empty char map key".into()))?;
+        if chars.next().is_some() {
+            return Err(AdapterError("expected single-character map key".into()));
+        }
+        visitor.visit_char(c)
+    }
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
         visitor.visit_str(self.0)
     }
@@ -611,9 +668,50 @@ impl<'de, 'a> de::Deserializer<'de> for StrDe<'a> {
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
         visitor.visit_str(self.0)
     }
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, AdapterError> {
+        visitor.visit_enum(StrEnum { variant: self.0 })
+    }
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes byte_buf option unit
-        unit_struct newtype_struct seq tuple tuple_struct map struct enum ignored_any
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+        struct ignored_any
+    }
+}
+
+impl<'a> StrDe<'a> {
+    fn parse_i64<'de, V: Visitor<'de>>(
+        self,
+        visitor: V,
+        min: i64,
+        max: i64,
+    ) -> Result<V::Value, AdapterError> {
+        let v = self
+            .0
+            .parse::<i64>()
+            .map_err(|_| AdapterError("expected signed integer map key".into()))?;
+        if v < min || v > max {
+            return Err(AdapterError("signed integer map key out of range".into()));
+        }
+        visitor.visit_i64(v)
+    }
+
+    fn parse_u64<'de, V: Visitor<'de>>(
+        self,
+        visitor: V,
+        max: u64,
+    ) -> Result<V::Value, AdapterError> {
+        let v = self
+            .0
+            .parse::<u64>()
+            .map_err(|_| AdapterError("expected unsigned integer map key".into()))?;
+        if v > max {
+            return Err(AdapterError("unsigned integer map key out of range".into()));
+        }
+        visitor.visit_u64(v)
     }
 }
 
@@ -741,14 +839,18 @@ where
         }
     }
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        visitor.visit_unit()
+        if self.node.is_null() {
+            visitor.visit_unit()
+        } else {
+            Err(AdapterError("expected null for unit".into()))
+        }
     }
     fn deserialize_unit_struct<V: Visitor<'de>>(
         self,
         _name: &'static str,
         visitor: V,
     ) -> Result<V::Value, AdapterError> {
-        visitor.visit_unit()
+        self.deserialize_unit(visitor)
     }
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
@@ -814,10 +916,15 @@ where
             .node
             .as_object()
             .ok_or_else(|| AdapterError("expected enum".into()))?;
-        let (key, value) = view
-            .entries()
+        let mut entries = view.entries();
+        let (key, value) = entries
             .next()
             .ok_or_else(|| AdapterError("empty enum object".into()))?;
+        if entries.next().is_some() {
+            return Err(AdapterError(
+                "enum object must contain exactly one variant entry".into(),
+            ));
+        }
         let variant =
             std::str::from_utf8(key).map_err(|_| AdapterError("invalid variant name".into()))?;
         visitor.visit_enum(EnumDe {
@@ -1025,5 +1132,65 @@ mod tests {
         assert!(dec::<char>(&empty).is_err());
         let unicode = enc(&"世").unwrap();
         assert_eq!(dec::<char>(&unicode).unwrap(), '世');
+    }
+
+    #[test]
+    fn map_keys_roundtrip_for_numeric_bool_and_enum_keys() {
+        use std::collections::BTreeMap;
+        let mut numeric: BTreeMap<u64, String> = BTreeMap::new();
+        numeric.insert(0, "zero".into());
+        numeric.insert(42, "answer".into());
+        numeric.insert(i64::MAX as u64, "max".into());
+        let bytes = enc(&numeric).unwrap();
+        assert_eq!(dec::<BTreeMap<u64, String>>(&bytes).unwrap(), numeric);
+
+        let mut bools: BTreeMap<bool, i32> = BTreeMap::new();
+        bools.insert(true, 1);
+        bools.insert(false, 0);
+        let bytes = enc(&bools).unwrap();
+        assert_eq!(dec::<BTreeMap<bool, i32>>(&bytes).unwrap(), bools);
+
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug)]
+        enum K {
+            A,
+            B,
+        }
+        let mut enums: BTreeMap<K, u8> = BTreeMap::new();
+        enums.insert(K::A, 1);
+        enums.insert(K::B, 2);
+        let bytes = enc(&enums).unwrap();
+        assert_eq!(dec::<BTreeMap<K, u8>>(&bytes).unwrap(), enums);
+
+        // u64 map keys follow the same signed-range restriction as values.
+        let mut too_big: BTreeMap<u64, u8> = BTreeMap::new();
+        too_big.insert(u64::MAX, 1);
+        assert!(enc(&too_big).is_err());
+    }
+
+    #[test]
+    fn unit_and_enum_shapes_are_validated() {
+        let bytes = enc(&()).unwrap();
+        dec::<()>(&bytes).unwrap();
+        let non_null = enc(&1i64).unwrap();
+        assert!(dec::<()>(&non_null).is_err());
+
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        enum E {
+            A(u8),
+        }
+        // Manually build {"A":1,"B":2} and ensure extra enum entries fail.
+        let mut b = fh_data::DocBuilder::new();
+        b.begin_object().unwrap();
+        b.key(b"A").unwrap();
+        b.int(1).unwrap();
+        b.key(b"B").unwrap();
+        b.int(2).unwrap();
+        b.end_object().unwrap();
+        let doc = b.finish().unwrap();
+        let mut raw = Vec::new();
+        doc.encode_fhbin_into(&mut raw).unwrap();
+        assert!(dec::<E>(&raw).is_err());
+        let good = enc(&E::A(7)).unwrap();
+        assert_eq!(dec::<E>(&good).unwrap(), E::A(7));
     }
 }
