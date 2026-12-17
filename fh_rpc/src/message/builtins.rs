@@ -267,21 +267,36 @@ impl DecodeOwned for f64 {
     }
 }
 
+fn encode_borrowed_text(out: &mut Vec<u8>, text: &str) -> Result<(), EncodeError> {
+    let bytes = text.as_bytes();
+    let mut builder = fh_data::DocBuilder::with_source(bytes);
+    builder.str_borrowed(bytes)?;
+    let doc = builder.finish()?;
+    out.clear();
+    out.reserve(bytes.len().saturating_add(32));
+    doc.encode_fhbin_into(out)?;
+    Ok(())
+}
+
+fn encode_borrowed_bin(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), EncodeError> {
+    let mut builder = fh_data::DocBuilder::with_source(bytes);
+    builder.bytes_borrowed(bytes)?;
+    let doc = builder.finish()?;
+    out.clear();
+    out.reserve(bytes.len().saturating_add(32));
+    doc.encode_fhbin_into(out)?;
+    Ok(())
+}
+
 impl Encode for String {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.str(self.as_str())?;
-            Ok(())
-        })
+        encode_borrowed_text(out, self.as_str())
     }
 }
 
 impl Encode for str {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.str(self)?;
-            Ok(())
-        })
+        encode_borrowed_text(out, self)
     }
 }
 
@@ -307,19 +322,13 @@ impl DecodeOwned for String {
 
 impl Encode for Vec<u8> {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.bytes(self.as_slice())?;
-            Ok(())
-        })
+        encode_borrowed_bin(out, self.as_slice())
     }
 }
 
 impl Encode for [u8] {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        encode_doc(out, |b| {
-            b.bytes(self)?;
-            Ok(())
-        })
+        encode_borrowed_bin(out, self)
     }
 }
 
@@ -363,5 +372,35 @@ impl<'de> Decode<'de> for () {
 impl DecodeOwned for () {
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
         <()>::decode(&src)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_builtin_encoding_matches_owned() {
+        let s = "borrowed-text-".repeat(300);
+        let mut owned = Vec::new();
+        let mut b = fh_data::DocBuilder::new();
+        b.str(&s).unwrap();
+        let d = b.finish().unwrap();
+        d.encode_fhbin_into(&mut owned).unwrap();
+        let mut got = Vec::new();
+        s.encode(&mut got).unwrap();
+        assert_eq!(got, owned);
+        assert_eq!(String::decode(&got).unwrap(), s);
+
+        let bin: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let mut owned_bin = Vec::new();
+        let mut b = fh_data::DocBuilder::new();
+        b.bytes(&bin).unwrap();
+        let d = b.finish().unwrap();
+        d.encode_fhbin_into(&mut owned_bin).unwrap();
+        let mut got_bin = Vec::new();
+        bin.encode(&mut got_bin).unwrap();
+        assert_eq!(got_bin, owned_bin);
+        assert_eq!(Vec::<u8>::decode(&got_bin).unwrap(), bin);
     }
 }
