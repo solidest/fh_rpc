@@ -1022,7 +1022,7 @@ impl IpcResponseReader {
 
     async fn next_raw_frame(&mut self) -> Result<super::ReceivedFrame, RpcError> {
         let mut waiter = PollWaiter::new();
-        let wait_start = tokio::time::Instant::now();
+        let mut publisher_grace_start: Option<tokio::time::Instant> = None;
         let mut remote_fin_rechecked = false;
         loop {
             if let Err(e) = self.state.check_interrupt() {
@@ -1151,16 +1151,22 @@ impl IpcResponseReader {
                             self.resources
                                 .resp_seen_publisher
                                 .store(true, Ordering::Release);
-                        } else if self.resources.resp_seen_publisher.load(Ordering::Acquire)
-                            || wait_start.elapsed() >= Duration::from_millis(500)
-                        {
-                            self.resources.mark_unusable();
-                            self.resources.invalidate_endpoint();
-                            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                                .with_message("IPC peer disappeared");
-                            self.terminal = true;
-                            self.state.finish_err(&err);
-                            return Err(err);
+                        } else {
+                            let vanished =
+                                self.resources.resp_seen_publisher.load(Ordering::Acquire)
+                                    || publisher_grace_start
+                                        .get_or_insert_with(tokio::time::Instant::now)
+                                        .elapsed()
+                                        >= Duration::from_millis(500);
+                            if vanished {
+                                self.resources.mark_unusable();
+                                self.resources.invalidate_endpoint();
+                                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message("IPC peer disappeared");
+                                self.terminal = true;
+                                self.state.finish_err(&err);
+                                return Err(err);
+                            }
                         }
                     }
                     waiter.wait().await;

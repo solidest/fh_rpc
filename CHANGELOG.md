@@ -17,6 +17,7 @@
 - **客户端/流式**：`RequestSink::finish` 发送 `STOP_SENDING` 并禁止 finish 后继续发送；TCP/IPC finish 后写端拒绝 MESSAGE；`ClientStreamCall::finish` 在请求流保持 reset 可观测并先解码再判定 Span；服务端 STOP_SENDING 不中断已完成的请求方向等待；健康/传输缓存失效要求 `Origin::Transport` 并按端点键清理；pending stream 表按连接代隔离。
 - **IPC**：接收队列为空时冲刷挂起信用消除两端 `channel_queue_capacity` 不一致死锁；拒绝等待任务受有界信号量约束并响应关闭；控制同步发送在 slot 关闭前持续重试不丢信用；未知控制版本映射 `Unimplemented` 并输出终态；大帧多段写入直接写入 loaned 样本无中间堆复制。
 - **宏/编解码/门禁/测试**：宏支持 raw 方法名规范化路由、严格 `Doc` 路径与 `ServerMessage::Owned` 映射、`&self` 校验；serde 外部标签单位变体拒绝多余值；codec 基准加入实际 `encode_message` / 解码路径；门禁拒绝空/零/负/非数值/非有限基线，并发批量指标不误判单次延迟，成功后不自动覆盖基线，CI PR 缺失基线失败并优先恢复 main 缓存，TCP accept 错误退避；新增 RequestSink、raw 方法名、流控/重置/拒绝唤醒及 serde 回归测试；宏生成一元调用在响应解码完成后再结束调用状态/Span；集成/协议/宏测试统一加入 30 秒外层超时。
+- **IPC 流式热路径与门禁复测**：IPC 服务端 `finish_status` 改用偏向已完成 future 的惰性超时计时器（响应完成路径不创建/注册 timer），客户端流响应等待优先轮询已就绪响应流、保留取消/截止时间优先判定，并移除客户端每帧多余的时钟读取与提前启动的 publisher 宽限计时器；针对既有 `target/bench_baseline.json`（未覆盖基线）执行 `python3 scripts/bench_gate.py --runs 3` 全部通过：IPC 客户端流 8×4 KiB 中位数 ~18.3 µs（~1.79 GB/s，0.99× 基线）、服务端流 `send_batch` 32×1 KiB ~27.7 µs（~1.18 GB/s，0.81× 基线，在容差内），分配/内存/CPU 预算保持 TCP 14.23 / IPC 11.04 次、空闲 13.9 KB / 231.9 KB、活跃 slot ~4.14 MB、空闲 CPU 1.33%。
 
 ### 二次全量评审修复（PRD v1.19、DESIGN v1.18，2026-12-17）
 

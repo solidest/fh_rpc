@@ -795,16 +795,17 @@ impl ServerCall {
                 };
                 let timeout =
                     tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(1000));
+                let finish = b.finish_status(&self.inner, payload);
+                tokio::pin!(finish);
                 let res = match timeout {
-                    Some(limit) => {
-                        match tokio::time::timeout_at(limit, b.finish_status(&self.inner, payload))
-                            .await
-                        {
-                            Ok(r) => r,
-                            Err(_) => Err(RpcError::deadline_exceeded()),
-                        }
-                    }
-                    None => b.finish_status(&self.inner, payload).await,
+                    Some(limit) => tokio::select! {
+                        biased;
+                        r = &mut finish => r,
+                        _ = async {
+                            tokio::time::sleep_until(limit).await;
+                        } => Err(RpcError::deadline_exceeded()),
+                    },
+                    None => finish.await,
                 };
                 if res.is_ok() {
                     self.inner.terminal_sent.store(true, Ordering::Release);

@@ -1730,19 +1730,26 @@ async fn await_pending_response(
     rx: oneshot::Receiver<Result<Arc<MuxStream>, RpcError>>,
     request_stream: &Arc<MuxStream>,
 ) -> Result<Arc<MuxStream>, RpcError> {
+    state.check_interrupt()?;
     let reset = request_stream.wait_reset();
     tokio::pin!(reset);
     tokio::select! {
         biased;
+        res = rx => match res {
+            Ok(Ok(r)) => {
+                // Preserve interrupt priority if a deadline/cancel became ready
+                // in the same poll as the response stream.
+                state.check_interrupt()?;
+                Ok(r)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("response channel closed")),
+        },
         err = state.wait_interrupt() => Err(err),
         res = &mut reset => match res {
             Ok(code) => Err(RpcError::from_reset_code(code)),
             Err(e) => Err(e),
-        },
-        res = rx => match res {
-            Ok(r) => r,
-            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("response channel closed")),
         },
     }
 }
