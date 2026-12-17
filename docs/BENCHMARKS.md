@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.6（2026-12-17，第 7–12 轮优化） |
-| 对应需求 | PRD v1.16 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.15（4.5、6.10、12.1、12.4） |
+| 报告版本 | 6.7（2026-12-17，第 7–12 轮优化） |
+| 对应需求 | PRD v1.17 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.16（4.5、6.10、12.1、12.4） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -48,7 +48,7 @@ cargo run --release --example alloc_probe --all-features
 - 稳态每调用总堆分配：TCP ≤ 15 次，IPC ≤ 20 次（框架调用状态口径 ≤ 2 次见 §4.4；本轮实测 ~12.2 / ~10.0）；
 - IPC 活跃 slot 内存（客户端+服务端，每新增并发槽位）≤ 4 MiB；
 - 空闲 CPU（建立连接/通道并预热后 1.5 s 采样窗口）≤ 2.0%；
-- 回归容差：默认重复 3 次取各项中位数；基线中位数 < 100 µs 的微基准使用 25% 相对容差或 8 µs 绝对抖动下限（取宽者，覆盖 13–100 µs 级 IPC 流式/预编码调度抖动），其余指标使用 15%；硬预算不因噪声容差放宽。
+- 回归容差：默认重复 3 次取各项中位数；基线 1–100 µs 的微基准：延迟使用 25% 相对容差或 8 µs 绝对抖动下限（绝对部分封顶 40%），吞吐仅使用 25% 相对容差；<1 µs（codec）与 ≥100 µs 指标使用 15%；硬预算不因噪声容差放宽。
 
 CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/测试矩阵/bench 编译，
 在 push/定时任务运行本门禁与 nightly cargo-fuzz smoke。
@@ -150,7 +150,7 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 
 - 测量日期：2026-12-17（第 7–9 轮优化）
 - 测量方式：criterion，`--warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot`；`bench_gate.py` 默认重复 3 次取各项中位数（`--runs 3`）。`alloc_probe` 为 `current_thread` runtime 预热一次调用后 100 次稳态调用平均与构造前后存活字节差，活跃 slot 为 9 个并发 hold 调用分配 8 个新槽位的存活字节增量平均值，空闲 CPU 为 `ps -o time= -p PID` 在 1.5 s 窗口的前后差（best effort，不可用时跳过对应门禁）。
-- 异常值：每次基准存在 0–2 个高/低异常值，未影响量级判定；3 次中位数与 <100 µs 指标的 25% 相对/8 µs 绝对抖动容差用于覆盖 IPC 流式运行波动（全组顺序运行相对独立过滤运行可低 10–25%），硬预算仍严格判定。
+- 异常值：每次基准存在 0–2 个高/低异常值，未影响量级判定；3 次中位数与延迟/吞吐分离的噪声容差（1–100 µs 延迟 25% 或至多 40% 的 8 µs 抖动、吞吐 25%）用于覆盖 IPC 流式运行波动（全组顺序运行相对独立过滤运行可低 10–25%），硬预算仍严格判定。
 - 基线：`scripts/bench_gate.py --save-baseline` 将 3 次中位数指标保存至 `target/bench_baseline.json`；CI 缓存该文件并在 push/定时任务中比较。
 
 ## 6. `alloc_probe` 的 unsafe 审查边界

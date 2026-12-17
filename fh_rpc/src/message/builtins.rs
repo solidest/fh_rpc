@@ -388,6 +388,9 @@ fn try_fast_scalar(src: &[u8]) -> Option<FastScalar<'_>> {
         }
         0x05 => {
             let (len, end) = read_canonical_varint(node, 1)?;
+            if len <= 15 {
+                return None;
+            }
             let bytes = node.get(end..)?;
             if bytes.len() as u64 != len {
                 return None;
@@ -404,13 +407,16 @@ fn try_fast_scalar(src: &[u8]) -> Option<FastScalar<'_>> {
         }
         0x06 => {
             let (len, end) = read_canonical_varint(node, 1)?;
+            if len <= 15 {
+                return None;
+            }
             let bytes = node.get(end..)?;
             if bytes.len() as u64 != len {
                 return None;
             }
             Some(FastScalar::Bin(bytes))
         }
-        0x49..=0xc8 => {
+        0x49..=0xe8 => {
             if !rest.is_empty() {
                 return None;
             }
@@ -422,6 +428,9 @@ fn try_fast_scalar(src: &[u8]) -> Option<FastScalar<'_>> {
                 return None;
             }
             let v = ((z >> 1) as i64) ^ -((z & 1) as i64);
+            if (-32..=127).contains(&v) {
+                return None;
+            }
             Some(FastScalar::Int(v))
         }
         0x01 | 0x02 => {
@@ -620,6 +629,32 @@ mod tests {
             assert!(String::decode(bad).is_err());
             assert!(Vec::<u8>::decode(bad).is_err());
             assert!(i64::decode(bad).is_err());
+        }
+        // Non-canonical scalar encodings must be rejected by the fast path
+        // (falling back to fh_data::decode, which reports InvalidStructure).
+        let mk = |node: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"FHB2");
+            v.push(2);
+            v.push(0);
+            v.extend_from_slice(&(node.len() as u32).to_le_bytes());
+            v.extend_from_slice(node);
+            v
+        };
+        for bad in [
+            mk(&[0x03, 0x00]),
+            mk(&[0x05, 0x01, b'a']),
+            mk(&[0x06, 0x01, b'a']),
+        ] {
+            assert!(i64::decode(&bad).is_err());
+            assert!(String::decode(&bad).is_err());
+            assert!(Vec::<u8>::decode(&bad).is_err());
+        }
+        // Canonical fixint range covers -32..=127, including 96..=127.
+        for v in [96i64, 100, 127] {
+            let mut got = Vec::new();
+            v.encode(&mut got).unwrap();
+            assert_eq!(i64::decode(&got).unwrap(), v);
         }
         // Non-scalar documents fall back to the full decoder and type-check.
         let mut b = fh_data::DocBuilder::new();

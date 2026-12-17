@@ -24,8 +24,10 @@ REGRESSION_TOLERANCE = 0.15
 # Sub-100 µs streaming/micro metrics show higher run-to-run jitter; use a
 # wider relative tolerance for those while keeping the 15% rule elsewhere.
 NOISY_TIME_THRESHOLD_NS = 100_000
+NOISY_MIN_TIME_NS = 1_000
 NOISY_REGRESSION_TOLERANCE = 0.25
 NOISY_ABSOLUTE_JITTER_NS = 8_000.0
+NOISY_ABSOLUTE_CAP = 0.40
 
 
 def parse_time_to_ns(value: float, unit: str) -> float:
@@ -221,11 +223,23 @@ def check_alloc_budgets(probe: dict) -> list[str]:
     return failures
 
 
-def tolerance_for(base_time_ns: float | None) -> float:
-    if base_time_ns and base_time_ns < NOISY_TIME_THRESHOLD_NS:
-        relative = 1.0 + NOISY_REGRESSION_TOLERANCE
-        absolute = (base_time_ns + NOISY_ABSOLUTE_JITTER_NS) / base_time_ns
-        return max(relative, absolute) - 1.0
+def _is_noisy(base_time_ns: float | None) -> bool:
+    return (
+        base_time_ns is not None
+        and NOISY_MIN_TIME_NS <= base_time_ns < NOISY_TIME_THRESHOLD_NS
+    )
+
+
+def time_tolerance_for(base_time_ns: float | None) -> float:
+    if _is_noisy(base_time_ns):
+        absolute = NOISY_ABSOLUTE_JITTER_NS / base_time_ns
+        return max(NOISY_REGRESSION_TOLERANCE, min(absolute, NOISY_ABSOLUTE_CAP))
+    return REGRESSION_TOLERANCE
+
+
+def throughput_tolerance_for(base_time_ns: float | None) -> float:
+    if _is_noisy(base_time_ns):
+        return NOISY_REGRESSION_TOLERANCE
     return REGRESSION_TOLERANCE
 
 
@@ -264,27 +278,31 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
             continue
         b_time = base.get("median_ns")
         c_time = cur.get("median_ns")
-        tolerance = tolerance_for(b_time)
+        time_tol = time_tolerance_for(b_time)
+        thr_tol = throughput_tolerance_for(b_time)
         if b_time and c_time:
             ratio = c_time / b_time
-            status = "ok" if ratio <= 1.0 + tolerance else "REGRESSED"
+            status = "ok" if ratio <= 1.0 + time_tol else "REGRESSED"
             print(
                 f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
-                f"({ratio:.2f}x, tol {tolerance * 100:.0f}%) {status}"
+                f"({ratio:.2f}x, tol {time_tol * 100:.0f}%) {status}"
             )
-            if ratio > 1.0 + tolerance:
+            if ratio > 1.0 + time_tol:
                 failures.append(
-                    f"{name} time regressed {ratio:.2f}x vs baseline (tol {tolerance:.2f})"
+                    f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
                 )
         b_thr = base.get("throughput")
         c_thr = cur.get("throughput")
         if b_thr and c_thr and base.get("throughput_unit") == cur.get("throughput_unit"):
             ratio = c_thr / b_thr
-            status = "ok" if ratio >= 1.0 - tolerance else "REGRESSED"
-            print(f"[bench] {name}: throughput {ratio:.2f}x baseline {status}")
-            if ratio < 1.0 - tolerance:
+            status = "ok" if ratio >= 1.0 - thr_tol else "REGRESSED"
+            print(
+                f"[bench] {name}: throughput {ratio:.2f}x baseline "
+                f"(tol {thr_tol * 100:.0f}%) {status}"
+            )
+            if ratio < 1.0 - thr_tol:
                 failures.append(
-                    f"{name} throughput regressed {ratio:.2f}x vs baseline (tol {tolerance:.2f})"
+                    f"{name} throughput regressed {ratio:.2f}x vs baseline (tol {thr_tol:.2f})"
                 )
     return failures
 

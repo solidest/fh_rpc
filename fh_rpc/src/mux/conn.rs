@@ -816,14 +816,24 @@ impl MuxConn {
             Ok(n) if n == total => Ok(true),
             Ok(0) => Ok(false),
             Ok(n) => {
-                let Some(wire) = encode_refs_wire(refs) else {
-                    return Ok(false);
-                };
-                let wire_bytes = wire.as_slice();
-                if n >= wire_bytes.len() {
+                // Some bytes are already on the wire; never report "nothing
+                // written" here. Materialize the full batch even above the
+                // 128 KiB wire-buffer fast limit and send only the remainder.
+                let mut wire = Vec::with_capacity(total);
+                for frame in refs {
+                    if frame.encode_into(&mut wire).is_err() {
+                        let _ = guard.take();
+                        drop(guard);
+                        let err = RpcError::new(StatusCode::Internal, Origin::Transport)
+                            .with_message("mux frame encode failed");
+                        self.close_with(err.clone());
+                        return Err(err);
+                    }
+                }
+                if n >= wire.len() {
                     return Ok(true);
                 }
-                let remaining = wire_bytes[n..].to_vec();
+                let remaining = wire.split_off(n);
                 let conn = Arc::clone(self);
                 let timeout = self.write_timeout;
                 let (tx, rx) = oneshot::channel();

@@ -36,6 +36,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Idle threshold before a cached free slot triggers dead-node cleanup; hot
+/// consecutive calls reuse slots without paying the cleanup scan cost.
+const CLEANUP_IDLE_MS: u64 = 25;
+
+#[cfg(test)]
+static TEST_CLOCK_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Client-side IPC runtime holding the iceoryx2 node, reusable channel slots
 /// and the cached inbox discovery publishers.
 pub(crate) struct IpcClientRuntime {
@@ -48,6 +55,7 @@ pub(crate) struct IpcClientRuntime {
     next_slot_id: AtomicU64,
     inbox_pubs: Mutex<HashMap<u16, Arc<IpcPublisher>>>,
     created_at: Instant,
+    last_cleanup_ms: AtomicU64,
 }
 
 impl IpcClientRuntime {
@@ -75,6 +83,7 @@ impl IpcClientRuntime {
             next_slot_id: AtomicU64::new(1),
             inbox_pubs: Mutex::new(HashMap::new()),
             created_at: Instant::now(),
+            last_cleanup_ms: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -115,7 +124,15 @@ impl IpcClientRuntime {
     }
 
     fn now_ms(&self) -> u64 {
-        self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+        let base = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        #[cfg(test)]
+        {
+            base.saturating_add(TEST_CLOCK_OFFSET_MS.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
     }
 
     fn slot_idle_timeout_ms(&self) -> u64 {
@@ -128,6 +145,7 @@ impl IpcClientRuntime {
     fn slot_alive(slot: &IpcClientSlot) -> bool {
         use iceoryx2::prelude::PortFactory as _;
         !slot.core.closed.load(Ordering::Acquire)
+            && slot.core.resp_sub.has_samples().is_ok()
             && slot
                 .core
                 .resp_factory
@@ -149,39 +167,81 @@ impl IpcClientRuntime {
         lock(&self.inbox_pubs).clear();
     }
 
+    /// Throttled scan used on non-hot triggers (creating a channel after an
+    /// empty checkout or discarding dead/expired slots) so parallel slot
+    /// creation does not repeatedly pay the dead-node scan cost.
+    fn cleanup_dead_nodes_throttled(&self, reuse: u64) {
+        let prev = self.last_cleanup_ms.load(Ordering::Acquire);
+        if prev == reuse {
+            return;
+        }
+        let now = self.now_ms();
+        if prev != u64::MAX && now.saturating_sub(prev) < 100 {
+            return;
+        }
+        if self
+            .last_cleanup_ms
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.cleanup_dead_nodes();
+    }
+
     fn checkout_slot(&self, port: u16) -> Option<Arc<IpcClientSlot>> {
         let mut cleaned = false;
         'checkout: loop {
             let now = self.now_ms();
             let timeout = self.slot_idle_timeout_ms();
             let mut pools = lock(&self.slots);
-            let list = pools.get_mut(&port)?;
+            let Some(list) = pools.get_mut(&port) else {
+                drop(pools);
+                if !cleaned {
+                    self.cleanup_dead_nodes_throttled(now);
+                }
+                return None;
+            };
             let mut i = 0;
             while i < list.len() {
-                let slot = &list[i];
                 let expired =
-                    now.saturating_sub(slot.core.last_used_ms.load(Ordering::Acquire)) > timeout;
-                if expired || slot.core.closed.load(Ordering::Acquire) {
+                    now.saturating_sub(list[i].core.last_used_ms.load(Ordering::Acquire)) > timeout;
+                if expired || list[i].core.closed.load(Ordering::Acquire) {
                     list.swap_remove(i);
-                    continue;
+                    drop(pools);
+                    if !cleaned {
+                        self.cleanup_dead_nodes_throttled(now);
+                        cleaned = true;
+                    }
+                    continue 'checkout;
                 }
-                if slot.core.borrow_count.load(Ordering::Acquire) != 0 {
+                if list[i].core.borrow_count.load(Ordering::Acquire) != 0 {
                     i += 1;
                     continue;
                 }
                 if !cleaned
-                    && now.saturating_sub(slot.core.last_used_ms.load(Ordering::Acquire)) > 200
+                    && now.saturating_sub(list[i].core.last_used_ms.load(Ordering::Acquire))
+                        > CLEANUP_IDLE_MS
                 {
                     drop(pools);
-                    self.cleanup_dead_nodes();
+                    self.cleanup_dead_nodes_throttled(now);
                     cleaned = true;
                     continue 'checkout;
                 }
-                if !Self::slot_alive(slot) {
+                if !Self::slot_alive(&list[i]) {
                     list.swap_remove(i);
-                    continue;
+                    drop(pools);
+                    if !cleaned {
+                        self.cleanup_dead_nodes_throttled(now);
+                        cleaned = true;
+                    }
+                    continue 'checkout;
                 }
                 return Some(list.swap_remove(i));
+            }
+            drop(pools);
+            if !cleaned {
+                self.cleanup_dead_nodes_throttled(now);
             }
             return None;
         }
@@ -1373,4 +1433,152 @@ pub(crate) async fn client_bidi(
         state,
     };
     Ok(call::raw_bidi_from_ipc(bidi))
+}
+
+#[cfg(all(test, feature = "ipc"))]
+mod tests {
+    use std::any::Any;
+    use std::future::Future;
+    use std::io::{BufRead, BufReader};
+    use std::pin::Pin;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::proto::CallMode;
+    use crate::server::ServerCall;
+    use crate::{
+        CallOptions, Client, ClientConfig, RpcError, Server, ServerConfig, ServiceDescriptor,
+        StaticResolver, StatusCode, TransportMode,
+    };
+
+    fn dispatch_ping(
+        _svc: Arc<dyn Any + Send + Sync>,
+        call: ServerCall,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let res: Result<(), RpcError> = async {
+                let _ = call.recv_unary_message().await?;
+                call.send_message(&()).await?;
+                call.finish_ok().await
+            }
+            .await;
+            if let Err(e) = res {
+                let _ = call.finish_error(&e).await;
+            }
+        })
+    }
+
+    #[test]
+    fn ipc_child_server_process() {
+        if std::env::var_os("FH_IPC_CHILD_SERVER").is_none() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("child runtime");
+        rt.block_on(async {
+            let mut server = Server::bind(
+                "127.0.0.1:0".parse().expect("addr"),
+                ServerConfig::default(),
+            )
+            .await
+            .expect("child bind");
+            let svc: Arc<dyn Any + Send + Sync> = Arc::new(());
+            server
+                .register_descriptor(ServiceDescriptor::new("ChildProbe", svc).method(
+                    "ping",
+                    CallMode::Unary,
+                    dispatch_ping,
+                ))
+                .expect("child register");
+            eprintln!("PORT={}", server.local_addr().port());
+            let _ = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            })
+            .await;
+            server.shutdown().await;
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ipc_client_survives_server_process_crash() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "transport::ipc::client::tests::ipc_child_server_process",
+                "--nocapture",
+            ])
+            .env("FH_IPC_CHILD_SERVER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child server");
+        let stderr = child.stderr.take().expect("child stderr");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(port) = line.strip_prefix("PORT=") {
+                    let _ = tx.send(port.trim().to_string());
+                    break;
+                }
+            }
+        });
+        let port: u16 = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("child server did not report a port")
+            .parse()
+            .expect("invalid child port");
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let resolver = Arc::new(StaticResolver::new());
+        resolver.insert("ChildProbe", vec![addr]);
+        let cfg = ClientConfig {
+            transport_mode: TransportMode::Ipc,
+            resolver,
+            connect_timeout: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let client = Client::new(cfg).await.expect("client");
+        let handle = client.handle();
+        let req: Vec<u8> = Vec::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call_unary_bytes(
+                "ChildProbe/ping",
+                req.clone(),
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("cross-process IPC call hung")
+        .expect("cross-process IPC call failed");
+        drop(res);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        // Advance the deterministic per-runtime clock past the idle cleanup
+        // threshold without sleeping on wall-clock time.
+        super::TEST_CLOCK_OFFSET_MS.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call_unary_bytes(
+                "ChildProbe/ping",
+                req,
+                CallOptions::deadline(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("call after peer crash hung")
+        .expect_err("call must fail after server process exit");
+        assert_eq!(err.code(), StatusCode::Unavailable);
+        client.close().await;
+    }
 }
