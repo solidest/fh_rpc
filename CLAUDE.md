@@ -92,8 +92,10 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 ### 提交前与 CI 必跑
 
 ```bash
+python3 scripts/check_docs.py
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 cargo test --all-features
 cargo test --no-default-features          # 无 macros/ipc：仅 TCP、手写分发路径
 cargo test --no-default-features --features macros  # 有宏无 IPC
@@ -102,6 +104,8 @@ cargo test <test_name>                    # 单个测试
 cargo fuzz run frame_decode -- -max_total_time=60
 cargo fuzz run ipc_envelope_decode -- -max_total_time=60
 cargo bench --no-run
+cargo +1.89.0 check --workspace --all-features --all-targets  # MSRV 1.89
+cargo deny check && cargo audit
 ```
 
 - 任何 `#[ignore]` 测试必须注明原因并关联待办；不得为通过测试而删除/放宽断言（除非同步修订对应文档并说明理由）。

@@ -26,13 +26,15 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+      - name: Documentation version cross-reference check
+        run: python3 scripts/check_docs.py
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy (all targets, all features, deny warnings)
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test (all features)
         run: cargo test --all-features
-      - name: Test (no default features: TCP only, manual dispatch)
+      - name: "Test (no default features: TCP only, manual dispatch)"
         run: cargo test --no-default-features
       - name: Test (macros without IPC)
         run: cargo test --no-default-features --features macros
@@ -40,6 +42,41 @@ jobs:
         run: cargo test --no-default-features --features ipc
       - name: Compile benchmarks
         run: cargo bench --no-run
+      - name: Rustdoc warnings denied
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+
+  hygiene:
+    name: MSRV 1.89, docs, licenses, advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Documentation version cross-reference check
+        run: python3 scripts/check_docs.py
+      - name: Rustdoc warnings denied
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: License, bans, sources and advisory policy
+        run: cargo deny check
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: RustSec advisory audit
+        run: cargo audit
+      - name: Package sanity (macros crate publish dry-run)
+        run: cargo publish --dry-run -p fh_rpc_macros
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.89.0"
+      - name: MSRV 1.89 workspace check
+        run: cargo +1.89.0 check --workspace --all-features --all-targets
 
   fuzz-smoke:
     name: fuzz smoke (nightly, bounded time)

@@ -414,6 +414,9 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     if service_name.is_empty() || service_name.contains('/') {
         return compile_error("service name must be non-empty and must not contain '/'");
     }
+    if service_name == "__fh_rpc" || service_name.starts_with("__fh_rpc/") {
+        return compile_error("service name must not use the reserved __fh_rpc/ route prefix");
+    }
     if register_override.is_none() {
         register_override = inner_register;
     }

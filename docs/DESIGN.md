@@ -406,7 +406,7 @@ pub trait DeviceControl {
   struct ServiceRegistry { methods: HashMap<String, MethodEntry> }
   ```
   同一完整路由名重复注册返回 `RegisterError::AlreadyRegistered(route)`（PRD FR-01.2）。
-- 以 `__fh_rpc/` 为前缀的方法名保留给框架（如健康检查），用户注册返回 `RegisterError::ReservedName`。
+- 以 `__fh_rpc/` 为前缀的方法名保留给框架（如健康检查），用户注册返回 `RegisterError::ReservedName`；`#[fh_rpc::service]` 在编译期拒绝服务名 `__fh_rpc`（保留路由前缀），并由 trybuild 反例覆盖。
 - 未知路由在派发时返回 `Unimplemented` 状态帧并关闭流。
 
 ### 4.4 消息类型的客户端/服务端映射
@@ -1393,7 +1393,8 @@ struct EndpointEntry {
 ### 13.2 安全 Rust 与 unsafe 策略
 
 - `fh_rpc` 与 `fh_rpc_macros` 禁止使用 `unsafe`（`#![forbid(unsafe_code)]`），除非有评审记录的底层绑定需要；当前设计无任何 unsafe 需求（tokio/fh_data 自身安全性由其各自保证）。
-- 压缩/依赖审计：`cargo deny` 检查依赖许可证与重复版本（CI 可选门禁）。
+- 评审记录（AC-03 分配计数测试）：`fh_rpc/tests/decode_alloc.rs` 为独立集成测试二进制，包含唯一 `unsafe impl GlobalAlloc for CountingAlloc`，仅将 `alloc/dealloc/alloc_zeroed/realloc` 委托给 `std::alloc::System` 并更新原子计数，不做裸指针算术、不读取/重解释内存；用于同步 `Decode`/`DecodeOwned` 热路径分配次数与零拷贝区间断言。核心库、宏 crate 与其他测试仍禁止 unsafe。
+- 依赖与供应链审计：`cargo deny check` 检查依赖许可证、重复版本与 advisory（CI 必跑），`cargo audit` 复核 RustSec 公告；CI 同时运行 MSRV 1.89 检查与 `cargo doc` 警告拒绝。
 
 ### 13.3 传输安全声明
 
@@ -1422,6 +1423,8 @@ struct EndpointEntry {
 | 单元测试 | TCP 连接前导与 MuxFrame 编解码往返、非法输入拒绝（非法 flags/控制帧长度/kind/流 ID 乱序/越窗）；流控信用计算、窗口更新、重置/丢弃信用回收；流状态机；STATUS/RESET 优先级；流内帧/PREAMBLE/STATUS 编解码往返（含 25 字节 trace_context 与总长 303 上限）；IPC 信封编解码与样本长度/版本/通道校验；**传输选择器**（模拟 Local/Remote/IPC 可用性/feature 平台矩阵/回退与显式覆盖，纯逻辑无真实 IPC）；类型映射；`DocBuf::as_doc`；错误构造轻量性与 `raw_code`；`Random::seed` 确定性分布 | AC-01/03/04/11/13 |
 | 集成测试（回环 TCP + 同主机真实 iceoryx2 IPC） | **双传输语义等价矩阵**：四种调用模式、空/多消息、背压阻塞与不丢消息、提前结束、取消感知、超时传播、状态码/详情、panic 兜底、tracing 关联在 TCP 与 IPC 下分别通过；TCP 额外覆盖连接窗口未耗尽/耗尽、重置信用回收、前导拒绝原因、重连退避；IPC 额外覆盖通道隔离（慢调用不阻塞其他调用）、通道池上限、进程/服务退出清理；**自动选择端到端**（同主机默认选 IPC、显式 Tcp 走回环 TCP、IPC 不可用回退或报错、跨主机判定走 TCP） | AC-02/05/06/07/08/13 |
 | 模糊测试 | 解码入口 fuzz + 位翻转测试 | AC-11 |
+| 分配计数测试 | `tests/decode_alloc.rs` 使用独立审查的计数 `GlobalAlloc` 直接断言 `Decode`/`DecodeOwned` 热路径分配次数与载荷零拷贝区间（标量 i64 0、String 1、典型小对象 `Doc` 2、`DocBuf::decode_owned` 3 次校验表分配） | AC-03 |
+| 宏编译失败反例 | `tests/macro_compile_fail.rs` + `tests/ui/*.rs`（trybuild）覆盖缺失 `RequestStream`/`ResponseSink` 泛型、非法返回类型、非法属性与保留 `__fh_rpc/` 路由名 | AC-01 |
 | 基准 | 第 12.4 节基准脚本 | AC-09 |
 | 文档一致性检查 | 公共 API 无元数据/拦截器/安全机制接口的编译期断言（`compile_fail` doctest 或 API 快照） | AC-10/12 |
 
@@ -1437,12 +1440,16 @@ struct EndpointEntry {
 ### 14.3 CI 门禁（对应 PRD 6.4）
 
 ```
+python3 scripts/check_docs.py
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 cargo test --all-features
 cargo test --no-default-features           # 无 macros/ipc：仅 TCP、手写分发路径
 cargo test --no-default-features --features macros  # 有宏无 IPC
 cargo test --no-default-features --features ipc     # 有 IPC 无宏
+cargo +1.89.0 check --workspace --all-features --all-targets  # MSRV 1.89
+cargo deny check && cargo audit
 cargo fuzz run frame_decode -- -max_total_time=60   # 定时任务中
 cargo fuzz run ipc_envelope_decode -- -max_total_time=60
 cargo bench --no-run && cargo bench ...（基准对比门槛）

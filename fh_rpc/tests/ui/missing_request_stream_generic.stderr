@@ -1,0 +1,5 @@
+error: RequestStream must carry a message type parameter: RequestStream<Req>
+ --> tests/ui/missing_request_stream_generic.rs:6:33
+  |
+6 |     async fn upload(&self, req: RequestStream) -> Result<String, RpcError>;
+  |                                 ^^^^^^^^^^^^^

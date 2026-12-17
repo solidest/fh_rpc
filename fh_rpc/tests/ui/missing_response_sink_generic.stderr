@@ -1,0 +1,5 @@
+error: ResponseSink must carry a message type parameter: ResponseSink<Resp>
+ --> tests/ui/missing_response_sink_generic.rs:6:32
+  |
+6 |     async fn stream(&self, tx: ResponseSink) -> Result<(), RpcError>;
+  |                                ^^^^^^^^^^^^

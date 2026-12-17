@@ -1,0 +1,7 @@
+error: service name must not use the reserved __fh_rpc/ route prefix
+ --> tests/ui/reserved_route.rs:4:1
+  |
+4 | #[fh_rpc::service(name = "__fh_rpc")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `fh_rpc::service` (in Nightly builds, run with -Z macro-backtrace for more info)

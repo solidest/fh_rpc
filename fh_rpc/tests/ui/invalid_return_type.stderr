@@ -1,0 +1,5 @@
+error: service methods must return Result<_, RpcError>
+ --> tests/ui/invalid_return_type.rs:6:38
+  |
+6 |     async fn bad(&self, req: i64) -> String;
+  |                                      ^^^^^^

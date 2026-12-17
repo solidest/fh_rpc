@@ -122,7 +122,7 @@ impl ProtoError {
     }
 }
 
-/// Convert an [`RpcError`] into the transport reset error code used to cancel
+/// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
 /// or abort a stream.
 pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
     use crate::error::StatusCode;

@@ -18,6 +18,8 @@
 - **IPC**：`channel_queue_capacity` 两端按服务静态上限 clamp 并协商 `min(local, peer)` 有效容量；未知控制版本映射 `Unimplemented` 并确保终态 STATUS 不被 FIN 超时/控制错误吞掉；终态 STATUS 超时仅覆盖 STATUS 发送；控制发送改有界有序队列与 500 ms 可取消重试，避免 FIN 超越 STOP_SENDING 与 slot 关闭后任务滞留；拒绝等待使用 `acquire_owned` + 关闭通知；响应 PREAMBLE 版本/模式映射对齐 TCP；非 OK STATUS 与延迟尾部样本检查；本地错误不失效端点缓存；deadline 取消码不再被 CANCELLED 覆盖。
 - **宏/门禁/测试**：宏 `ServerMessage::Owned` 对自定义生命周期类型省略生命周期参数；`bench_gate.py` 强制当前指标与基线键集合一致、每条目字段完整合法（codec 仅允许时间项，非 codec 必须有合法 throughput/unit，拒绝 null/布尔/非有限值）；测试改用通知/条件等待移除固定 sleep 与轮询等待，config_errors 统一外层超时，keepalive 先建连，DATA-after-FIN 单批写入，补充 `()` 旧空载荷、早期流式响应 STATUS、IPC 容量协商、终态发送拒绝、TCP 解码失败 Span、宏生命周期与超时越界回归测试。由于新增 `codec/rpc_*` 指标使旧基线键集合不完整，按严格门禁要求显式刷新基线。
 
+- **阶段 A 质量门禁与发布卫生**：完成 bench gate 根因修复与 3 次中位数复测（见 `BENCHMARKS.md §3.4`），并在严格键集合校验下显式刷新基线（新增 `codec/rpc_encode`/`codec/rpc_decode`）；新增 `tests/decode_alloc.rs` 使用独立评审的计数分配器直接断言 `Decode`/`DecodeOwned` 热路径分配（i64 0、String 1、小对象 `Doc` 2、预持有 Bytes 的 `DocBuf` 3 次校验表分配且载荷零拷贝）；新增 `trybuild` 宏编译失败反例（缺失泛型、非法返回类型、非法属性、保留 `__fh_rpc/` 路由名）并让宏编译期拒绝保留服务名；新增 `scripts/check_docs.py` 校验 PRD/DESIGN/README/BENCHMARKS/CLAUDE/CHANGELOG 版本交叉引用与许可证文件；补齐 `deny.toml`、`rust-toolchain.toml` 与 CI 的 docs/rustdoc/MSRV 1.89/cargo-deny/cargo-audit 步骤，修正 `BENCHMARKS.md §3` 标题与对比表轮次标识；`fh_rpc_macros` 通过 `cargo publish --dry-run`（`fh_rpc` 因外部本地 `fh_data` 路径依赖未发布于 crates.io 受限于发布前置条件）。
+
 ### 第三轮全量评审修复（PRD v1.20、DESIGN v1.19，2026-12-17）
 
 - **TCP 多路复用**：读任务对入站控制帧全部使用非阻塞/异步入队并在转交流前唤醒数据 waker，消除写队列满背压死锁；`release` 对服务端入站流提前结束发送 `STOP_SENDING`；`wait_reset` 仅将 reset 视为终态并在流已释放时返回错误；`finish` 通过 `LocalFinGuard` 在取消时回滚 `local_fin`；open-stream 用 `CreditGuard::mark_opened` 精确标记 OPEN 已入队；DATA-after-FIN 清空 assembler 并强制归还挂起连接信用；Uni 流终态按方向判定，活动流计数按未 reset 计数。
