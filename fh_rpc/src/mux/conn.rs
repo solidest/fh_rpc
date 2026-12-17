@@ -428,6 +428,7 @@ struct StreamState {
     local_fin: bool,
     remote_fin: bool,
     reset: Option<u32>,
+    received_reset: Option<u32>,
     stop_sending: Option<u32>,
     opened: bool,
     recv_buf: ChunkQueue,
@@ -1401,6 +1402,7 @@ fn allocate_stream_locked(
             local_fin: false,
             remote_fin: false,
             reset: None,
+            received_reset: None,
             stop_sending: None,
             opened: false,
             recv_buf: ChunkQueue::default(),
@@ -2790,7 +2792,7 @@ impl MuxStream {
                     return Err(err.clone());
                 }
                 if let Some(stream) = st.streams.get(&self.id) {
-                    if let Some(code) = stream.reset {
+                    if let Some(code) = stream.received_reset {
                         return Ok(code);
                     }
                 } else if st.completed.contains_key(&self.id)
@@ -3325,12 +3327,13 @@ async fn handle_inbound_frame(
                             local_fin: false,
                             remote_fin: false,
                             reset: None,
+                            received_reset: None,
                             stop_sending: None,
+                            opened: true,
                             recv_buf: ChunkQueue::default(),
                             assembler: FrameAssembler::default(),
                             recv_window: RecvWindow::new(stream_recv_window),
                             send_credit_stream: send_window,
-                            opened: true,
                             cancel: None,
                             recv_waker: None,
                         },
@@ -3561,7 +3564,8 @@ async fn handle_inbound_frame(
                 if st.closed.is_some() {
                     return Ok(());
                 }
-                if st.streams.contains_key(&stream_id) {
+                if let Some(stream) = st.streams.get_mut(&stream_id) {
+                    stream.received_reset = Some(error_code);
                     let (b, _, w) = abort_stream_locked(&mut st, stream_id, error_code, false);
                     buffered = b;
                     waker = w;

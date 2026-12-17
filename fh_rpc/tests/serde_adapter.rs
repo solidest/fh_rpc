@@ -1,6 +1,20 @@
 #![cfg(all(feature = "serde-adapter", feature = "macros"))]
 #![allow(clippy::field_reassign_with_default)]
 
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +77,7 @@ fn serde_wrapper_roundtrip_deterministic() {
     assert_eq!(decoded.0, p);
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serde_service_over_rpc() {
     let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default())
@@ -100,4 +115,5 @@ async fn serde_service_over_rpc() {
     assert_eq!(out.0, p);
     client.close().await;
     server.shutdown().await;
+}
 }

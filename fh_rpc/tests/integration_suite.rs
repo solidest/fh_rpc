@@ -1,6 +1,20 @@
 #![cfg(feature = "macros")]
 #![allow(clippy::field_reassign_with_default, dead_code)]
 
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -334,6 +348,7 @@ async fn wait_until(mut cond: impl FnMut() -> bool, timeout: Duration) -> bool {
     cond()
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_codes_and_details() {
     for tr in Tr::modes() {
@@ -383,7 +398,9 @@ async fn status_codes_and_details() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streaming_modes_and_early_error() {
     for tr in Tr::modes() {
@@ -443,7 +460,9 @@ async fn streaming_modes_and_early_error() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panic_is_isolated_and_followup_works() {
     for tr in Tr::modes() {
@@ -463,7 +482,9 @@ async fn panic_is_isolated_and_followup_works() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_cancel_and_drop_cleanup() {
     for tr in Tr::modes() {
@@ -540,7 +561,9 @@ async fn timeout_cancel_and_drop_cleanup() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrency_and_rate_rejection() {
     for tr in Tr::modes() {
@@ -586,6 +609,7 @@ async fn concurrency_and_rate_rejection() {
         env.shutdown().await;
     }
 }
+}
 
 fn big_doc(len: usize) -> Doc<'static> {
     let mut b = DocBuilder::new();
@@ -596,6 +620,7 @@ fn big_doc(len: usize) -> Doc<'static> {
     b.finish().unwrap()
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_backpressure_and_no_loss() {
     let env = Env::start(Tr::Tcp, |s, c| {
@@ -624,8 +649,10 @@ async fn tcp_backpressure_and_no_loss() {
     assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 60);
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_backpressure_queue_and_isolation() {
     // Queue backpressure
@@ -675,8 +702,10 @@ async fn ipc_backpressure_queue_and_isolation() {
     assert_eq!(slow.await.unwrap().unwrap(), 400);
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_channel_pool_limits_and_sample_limit() {
     // Server-side max_concurrent_channels rejection
@@ -749,8 +778,10 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
     env.stub.big_with(deadline_opts(), 10).await.unwrap();
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_peer_exit_maps_unavailable() {
     let mut env = Env::start(Tr::Ipc, |_, _| {}).await;
@@ -776,7 +807,9 @@ async fn ipc_peer_exit_maps_unavailable() {
     assert_eq!(err.code(), StatusCode::Unavailable);
     env.client.close().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_reconnect_with_backoff() {
     let ns = unique_ns();
@@ -839,7 +872,9 @@ async fn tcp_reconnect_with_backoff() {
     client.close().await;
     server2.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_fallback_to_tcp_and_disabled_fallback() {
     // Server with IPC disabled -> Auto must fall back to TCP when allowed.
@@ -866,8 +901,10 @@ async fn auto_fallback_to_tcp_and_disabled_fallback() {
     assert_eq!(err.code(), StatusCode::Unavailable);
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_mode_rejects_remote_target() {
     let mut cfg = ClientConfig::default();
@@ -887,7 +924,9 @@ async fn ipc_mode_rejects_remote_target() {
     assert_eq!(err.code(), StatusCode::Unavailable);
     client.close().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn load_balancing_and_active_health_recovery() {
     let ns1 = unique_ns();
@@ -981,7 +1020,9 @@ async fn load_balancing_and_active_health_recovery() {
     s1.shutdown().await;
     s2b.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_payload_and_status_detail_roundtrip() {
     for tr in Tr::modes() {
@@ -1033,7 +1074,9 @@ async fn large_payload_and_status_detail_roundtrip() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_concurrent_streams_and_reset_credit_recovery() {
     // Multiple logical streams share one connection without blocking each
@@ -1104,7 +1147,9 @@ async fn tcp_concurrent_streams_and_reset_credit_recovery() {
     assert_eq!(doc_value(&resp.as_doc()), 55);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_connection_window_backpressure_and_resume() {
     let env = Env::start(Tr::Tcp, |s, c| {
@@ -1133,7 +1178,9 @@ async fn tcp_connection_window_backpressure_and_resume() {
     assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 20);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_keepalive_preserves_idle_connection() {
     let env = Env::start(Tr::Tcp, |s, c| {
@@ -1152,7 +1199,9 @@ async fn tcp_keepalive_preserves_idle_connection() {
     assert_eq!(doc_value(&resp.as_doc()), 41);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graceful_shutdown_drains_inflight_call() {
     let mut env = Env::start(Tr::Tcp, |s, _| {
@@ -1191,8 +1240,10 @@ async fn graceful_shutdown_drains_inflight_call() {
     assert_eq!(err.code(), StatusCode::Unavailable);
     env.client.close().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
     let env = Env::start(Tr::Ipc, |s, c| {
@@ -1217,7 +1268,9 @@ async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
     assert_eq!(doc_value(&second.as_doc()), 2);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_stream_cancellation_keeps_credits_healthy() {
     for tr in Tr::modes() {
@@ -1247,7 +1300,9 @@ async fn repeated_stream_cancellation_keeps_credits_healthy() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batch_streaming_api_roundtrip() {
     for tr in Tr::modes() {
@@ -1295,8 +1350,10 @@ async fn batch_streaming_api_roundtrip() {
         env.shutdown().await;
     }
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_docbuf_samples_are_not_reused_while_held() {
     let env = Env::start(Tr::Ipc, |_, _| {}).await;
@@ -1327,8 +1384,10 @@ async fn ipc_docbuf_samples_are_not_reused_while_held() {
     assert_eq!(doc_value(&third.as_doc()), 303);
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_graceful_shutdown_drains_inflight_call() {
     let mut env = Env::start(Tr::Ipc, |s, _| {
@@ -1358,8 +1417,10 @@ async fn ipc_graceful_shutdown_drains_inflight_call() {
         .unwrap();
     env.client.close().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_request_credit_backpressure_no_loss() {
     let env = Env::start(Tr::Ipc, |s, c| {
@@ -1384,7 +1445,9 @@ async fn ipc_request_credit_backpressure_no_loss() {
     assert_eq!(total, expected);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_batch_validation_and_reuse() {
     for tr in Tr::modes() {
@@ -1431,7 +1494,9 @@ async fn encoded_batch_validation_and_reuse() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_streaming_frames_roundtrip() {
     for tr in Tr::modes() {
@@ -1464,7 +1529,9 @@ async fn large_streaming_frames_roundtrip() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_stream_unknown_method_and_drop_cleanup() {
     for tr in Tr::modes() {
@@ -1498,7 +1565,9 @@ async fn client_stream_unknown_method_and_drop_cleanup() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_small_send_buffer_partial_writes_roundtrip() {
     let env = Env::start(Tr::Tcp, |s, c| {
@@ -1528,7 +1597,9 @@ async fn tcp_small_send_buffer_partial_writes_roundtrip() {
     assert_eq!(total, expected);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_returns_unimplemented() {
     for tr in Tr::modes() {
@@ -1547,7 +1618,9 @@ async fn unknown_method_returns_unimplemented() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_batch_sends_are_chunked_and_complete() {
     for tr in Tr::modes() {
@@ -1623,7 +1696,9 @@ async fn large_batch_sends_are_chunked_and_complete() {
         env.shutdown().await;
     }
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn half_window_credit_flush_prevents_reassembly_deadlock() {
     let env = Env::start(Tr::Tcp, |s, c| {
@@ -1662,7 +1737,9 @@ async fn half_window_credit_flush_prevents_reassembly_deadlock() {
     assert_eq!(got, vec![first, second]);
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_stream_refused_wakes_waiter() {
     let env = Env::start(Tr::Tcp, |s, _| {
@@ -1689,8 +1766,10 @@ async fn server_stream_refused_wakes_waiter() {
     drop(first);
     env.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     let env = Env::start(Tr::Ipc, |s, c| {
@@ -1727,18 +1806,23 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     bidi.finish_send().await.unwrap();
     env.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_sink_finish_stops_response_and_rejects_post_finish_send() {
-    let env = Env::start(Tr::Tcp, |_, _| {}).await;
-    let bidi = env.stub.bidi().await.unwrap();
-    let mut sink: fh_rpc::RequestSink<String> = bidi.into_request_sink();
-    sink.send("x".to_string()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), sink.finish())
-        .await
-        .expect("RequestSink finish hung")
-        .unwrap();
-    let err = sink.send("late".to_string()).await.unwrap_err();
-    assert_eq!(err.code(), StatusCode::InvalidArgument);
-    env.shutdown().await;
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let bidi = env.stub.bidi().await.unwrap();
+        let mut sink: fh_rpc::RequestSink<String> = bidi.into_request_sink();
+        sink.send("x".to_string()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), sink.finish())
+            .await
+            .expect("RequestSink finish hung")
+            .unwrap();
+        let err = sink.send("late".to_string()).await.unwrap_err();
+        assert_eq!(err.code(), StatusCode::InvalidArgument);
+        env.shutdown().await;
+    }
+}
 }

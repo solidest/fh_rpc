@@ -1,6 +1,20 @@
 #![cfg(feature = "macros")]
 #![allow(clippy::field_reassign_with_default)]
 
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +89,7 @@ fn get_value(doc: &Doc<'_>) -> i64 {
     doc.get_path("value").and_then(|n| n.as_i64()).unwrap()
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn macro_all_four_modes_tcp() {
     let mut server = fh_rpc::Server::bind(
@@ -133,8 +148,10 @@ async fn macro_all_four_modes_tcp() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn macro_ipc_all_four_modes() {
     let ns = format!(
@@ -203,6 +220,7 @@ async fn macro_ipc_all_four_modes() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
 #[fh_rpc::service]
 #[fh_rpc(name = "RenamedService", register_fn = "register_renamed_svc")]
@@ -217,6 +235,7 @@ impl Renamed for RenamedImpl {
     }
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn macro_name_and_register_fn_override() {
     let mut server = fh_rpc::Server::bind(
@@ -238,6 +257,7 @@ async fn macro_name_and_register_fn_override() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
 #[fh_rpc::service]
 pub trait ExplicitLifetime {
@@ -251,6 +271,7 @@ impl ExplicitLifetime for ExplicitLifetimeImpl {
     }
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn macro_explicit_method_lifetime_declaration() {
     let mut server = fh_rpc::Server::bind(
@@ -276,6 +297,7 @@ async fn macro_explicit_method_lifetime_declaration() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
 #[fh_rpc::service]
 pub trait RawMethodName {
@@ -289,6 +311,7 @@ impl RawMethodName for RawMethodImpl {
     }
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn macro_raw_method_identifier_uses_plain_route() {
     let mut server = fh_rpc::Server::bind(
@@ -326,4 +349,5 @@ async fn macro_raw_method_identifier_uses_plain_route() {
     assert_eq!(<i64 as fh_rpc::Decode>::decode(out.as_slice()).unwrap(), 11);
     client.close().await;
     server.shutdown().await;
+}
 }

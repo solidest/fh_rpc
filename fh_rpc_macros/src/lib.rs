@@ -529,13 +529,9 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                     ) -> ::core::result::Result<#resp_owned, ::fh_rpc::RpcError> {
                         let __bytes = self.inner.encode_request(&req)?;
                         drop(req);
-                        let __msg = self
-                            .inner
-                            .call_unary_bytes(#route_lit, __bytes, opts)
-                            .await?;
-                        ::fh_rpc::message::decode_owned_message::<#resp_owned>(
-                            __msg.into_payload(),
-                        )
+                        self.inner
+                            .call_unary_decoded::<#resp_owned>(#route_lit, __bytes, opts)
+                            .await
                     }
                 });
             }

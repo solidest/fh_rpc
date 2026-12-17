@@ -516,7 +516,7 @@ impl ClientHandle {
         req: Vec<u8>,
         opts: CallOptions,
         record_health: bool,
-    ) -> Result<Message, RpcError> {
+    ) -> Result<(Message, Arc<crate::client::call::CallState>), RpcError> {
         let kind = match self.inner.select_transport(&entry) {
             Ok(k) => k,
             Err(e) => {
@@ -567,7 +567,42 @@ impl ClientHandle {
             ));
         }
         let entry = self.inner.pick_endpoint(route_service(route)).await?;
-        self.dispatch_unary(entry, route, req, opts, true).await
+        let (msg, state) = self.dispatch_unary(entry, route, req, opts, true).await?;
+        state.finish_ok();
+        Ok(msg)
+    }
+
+    /// Unary call decoded through the selected message type; decoding failures
+    /// are reflected in the call Span/state instead of reporting transport
+    /// success before decoding.
+    #[doc(hidden)]
+    pub async fn call_unary_decoded<T: DecodeOwned + Send + 'static>(
+        &self,
+        route: &str,
+        req: Vec<u8>,
+        opts: CallOptions,
+    ) -> Result<T, RpcError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(RpcError::unavailable().with_message("client is closed"));
+        }
+        if route.is_empty() || !route.contains('/') {
+            return Err(RpcError::local_message(
+                StatusCode::InvalidArgument,
+                "route must have the form Service/method",
+            ));
+        }
+        let entry = self.inner.pick_endpoint(route_service(route)).await?;
+        let (msg, state) = self.dispatch_unary(entry, route, req, opts, true).await?;
+        match crate::message::decode_owned_message::<T>(msg.into_payload()) {
+            Ok(value) => {
+                state.finish_ok();
+                Ok(value)
+            }
+            Err(e) => {
+                state.finish_err(&e);
+                Err(e)
+            }
+        }
     }
 
     /// Start a server-streaming call.
@@ -697,8 +732,11 @@ impl ClientHandle {
         opts: CallOptions,
         record_health: bool,
     ) -> Result<Message, RpcError> {
-        self.dispatch_unary(entry, route, req, opts, record_health)
-            .await
+        let (msg, state) = self
+            .dispatch_unary(entry, route, req, opts, record_health)
+            .await?;
+        state.finish_ok();
+        Ok(msg)
     }
 }
 

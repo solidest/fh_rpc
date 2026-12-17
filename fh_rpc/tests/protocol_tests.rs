@@ -1,4 +1,18 @@
 #![allow(clippy::field_reassign_with_default)]
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,6 +104,7 @@ async fn expect_closed(stream: &mut TcpStream) {
     }
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preface_reject_reasons() {
     let (server, addr) = bind_server(test_server_config()).await;
@@ -154,7 +169,9 @@ async fn preface_reject_reasons() {
 
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mux_protocol_violations() {
     let mut cfg = test_server_config();
@@ -399,6 +416,9 @@ async fn mux_protocol_violations() {
 
     server.shutdown().await;
 }
+}
+
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_timeout_closes_unresponsive_peer() {
     let mut cfg = test_server_config();
@@ -422,6 +442,7 @@ async fn keepalive_timeout_closes_unresponsive_peer() {
     }
     assert!(saw_ping, "expected at least one PING before timeout close");
     server.shutdown().await;
+}
 }
 
 fn dispatch_add(
@@ -492,6 +513,39 @@ async fn read_stream_status(stream: &mut TcpStream) -> Option<Status> {
     None
 }
 
+async fn expect_stream_fin(stream: &mut TcpStream, stream_id: u64) {
+    for _ in 0..32 {
+        let frame = match tokio::time::timeout(Duration::from_secs(2), read_mux_frame(stream)).await
+        {
+            Ok(Some(f)) => f,
+            _ => break,
+        };
+        match frame {
+            MuxFrame::StreamFin { stream_id: id } if id == stream_id => return,
+            MuxFrame::StreamData {
+                stream_id: id,
+                data,
+            } if id == stream_id => {
+                // Skip any remaining stream frames sharing the same delivery chunk.
+                let mut buf: &[u8] = &data;
+                while buf.len() >= 6 {
+                    let Ok(h) = FrameHeader::decode(buf) else {
+                        break;
+                    };
+                    let total = 6 + h.len as usize;
+                    if buf.len() < total {
+                        break;
+                    }
+                    buf = &buf[total..];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("stream {stream_id} did not receive STREAM_FIN");
+}
+
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preface_reject_flag_from_client_is_protocol_error() {
     let (server, addr) = bind_server(test_server_config()).await;
@@ -513,7 +567,9 @@ async fn preface_reject_flag_from_client_is_protocol_error() {
     assert_eq!(reply.reject_reason, RejectReason::ProtocolError.as_u16());
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_preamble_version_mode_and_mode_mismatch() {
     let mut cfg = test_server_config();
@@ -554,6 +610,7 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
         .await;
         let status = read_stream_status(&mut s).await.expect("status");
         assert_eq!(status.code, StatusCode::Unimplemented);
+        expect_stream_fin(&mut s, 2).await;
     }
     // Unknown call mode -> Unimplemented STATUS.
     {
@@ -577,6 +634,7 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
         .await;
         let status = read_stream_status(&mut s).await.expect("status");
         assert_eq!(status.code, StatusCode::Unimplemented);
+        expect_stream_fin(&mut s, 2).await;
     }
     // Declared mode does not match registered route -> InvalidArgument.
     {
@@ -600,6 +658,9 @@ async fn stream_preamble_version_mode_and_mode_mismatch() {
         .await;
         let status = read_stream_status(&mut s).await.expect("status");
         assert_eq!(status.code, StatusCode::InvalidArgument);
+        // Mode mismatch is sent on the server-opened response stream (id 3).
+        expect_stream_fin(&mut s, 3).await;
     }
     server.shutdown().await;
+}
 }

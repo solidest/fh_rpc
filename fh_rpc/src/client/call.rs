@@ -1553,7 +1553,7 @@ pub(crate) async fn unary_tcp(
     req: Vec<u8>,
     opts: super::CallOptions,
     suppress_span: bool,
-) -> Result<Message, RpcError> {
+) -> Result<(Message, Arc<CallState>), RpcError> {
     let opt = options_like(inner, &opts);
     let call_id = inner.next_call_id();
     let (state, trace_ctx) = make_client_state(
@@ -1714,12 +1714,15 @@ pub(crate) async fn unary_tcp(
         }
     }
     .await;
-    match &result {
-        Ok(_) => state.finish_ok(),
-        Err(e) => state.finish_err(e),
-    }
+    let out = match result {
+        Ok(msg) => Ok((msg, Arc::clone(&state))),
+        Err(e) => {
+            state.finish_err(&e);
+            Err(e)
+        }
+    };
     let _ = stream.release().await;
-    result
+    out
 }
 
 async fn await_pending_response(
@@ -2060,7 +2063,7 @@ pub(crate) async fn unary_ipc(
     req: Vec<u8>,
     opts: super::CallOptions,
     suppress_span: bool,
-) -> Result<Message, RpcError> {
+) -> Result<(Message, Arc<CallState>), RpcError> {
     crate::transport::ipc::client::client_unary(inner, entry, route, req, opts, suppress_span).await
 }
 

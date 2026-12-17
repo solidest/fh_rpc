@@ -1,6 +1,20 @@
 #![cfg(feature = "macros")]
 #![allow(clippy::field_reassign_with_default)]
 
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,6 +189,7 @@ async fn start_tcp_pair(
     (server, client, stub)
 }
 
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn spans_are_linked_and_levels_gated() {
     // Info default: spans exist, call.start/call.end events, no debug events.
@@ -252,7 +267,9 @@ async fn spans_are_linked_and_levels_gated() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn debug_event_level_and_disabled_propagation() {
     let collector = Collector::default();
@@ -307,7 +324,9 @@ async fn debug_event_level_and_disabled_propagation() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn event_level_off_silences_events() {
     let collector = Collector::default();
@@ -330,7 +349,9 @@ async fn event_level_off_silences_events() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn health_probes_emit_no_call_spans() {
     let collector = Collector::default();
@@ -374,8 +395,10 @@ async fn health_probes_emit_no_call_spans() {
     );
     server.shutdown().await;
 }
+}
 
 #[cfg(feature = "ipc")]
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn auto_transport_selects_ipc_and_traces_it() {
     // This test uses a current-thread runtime so the tracing dispatcher is
@@ -422,6 +445,7 @@ async fn auto_transport_selects_ipc_and_traces_it() {
     client.close().await;
     server.shutdown().await;
 }
+}
 
 #[derive(Clone, Default)]
 struct ErrorOnlyCollector {
@@ -452,6 +476,7 @@ impl Subscriber for ErrorOnlyCollector {
     fn exit(&self, _span: &Id) {}
 }
 
+timeout_test! {
 #[tokio::test(flavor = "current_thread")]
 async fn error_events_survive_disabled_info_spans() {
     let collector = ErrorOnlyCollector::default();
@@ -511,4 +536,5 @@ async fn error_events_survive_disabled_info_spans() {
     );
     client.close().await;
     server.shutdown().await;
+}
 }

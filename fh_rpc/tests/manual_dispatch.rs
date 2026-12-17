@@ -1,4 +1,18 @@
 #![allow(clippy::field_reassign_with_default)]
+macro_rules! timeout_test {
+    ($(#[$meta:meta])* async fn $name:ident() $body:block) => {
+        $(#[$meta])*
+        async fn $name() {
+            ::tokio::time::timeout(
+                ::std::time::Duration::from_secs(30),
+                async move $body,
+            )
+            .await
+            .expect(concat!(stringify!($name), " timed out"));
+        }
+    };
+}
+
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -128,6 +142,7 @@ impl ServiceSet for ManualSet {
     }
 }
 
+timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_dispatch_all_modes() {
     let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default())
@@ -213,4 +228,5 @@ async fn manual_dispatch_all_modes() {
 
     client.close().await;
     server.shutdown().await;
+}
 }

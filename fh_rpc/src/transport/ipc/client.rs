@@ -1432,7 +1432,7 @@ pub(crate) async fn client_unary(
     req: Vec<u8>,
     opts: CallOptions,
     suppress_span: bool,
-) -> Result<Message, RpcError> {
+) -> Result<(Message, Arc<CallState>), RpcError> {
     let call_id = inner.next_call_id();
     let (state, trace_ctx, opt) =
         make_state_and_options(inner, route, CallMode::Unary, call_id, &opts, suppress_span);
@@ -1496,11 +1496,13 @@ pub(crate) async fn client_unary(
         }
     }
     .await;
-    match &result {
-        Ok(_) => state.finish_ok(),
-        Err(e) => state.finish_err(e),
+    match result {
+        Ok(msg) => Ok((msg, Arc::clone(&state))),
+        Err(e) => {
+            state.finish_err(&e);
+            Err(e)
+        }
     }
-    result
 }
 
 pub(crate) async fn client_server_stream(
