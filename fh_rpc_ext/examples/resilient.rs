@@ -1,7 +1,7 @@
 //! Example: circuit breaker + concurrency/rate limits + retry budget around a
 //! generated fh_rpc service stub.
 //!
-//! Run with: `cargo run -p fh_rpc_ext --example resilient`
+//! Run with: `cargo run --manifest-path fh_rpc_ext/Cargo.toml --example resilient`
 #![allow(clippy::field_reassign_with_default)]
 
 use std::sync::atomic::{AtomicU32, Ordering};

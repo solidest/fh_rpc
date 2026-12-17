@@ -264,6 +264,15 @@ pub(crate) fn effective_queue_capacity(factory: &IpcServiceFactory, offered: usi
     offered.min(peer).max(1)
 }
 
+/// Effective borrow limit inherited by subscribers of an opened/created service.
+pub(crate) fn service_borrow_limit(factory: &IpcServiceFactory) -> usize {
+    use iceoryx2::prelude::PortFactory as _;
+    factory
+        .static_config()
+        .subscriber_max_borrowed_samples()
+        .max(1)
+}
+
 /// Owned iceoryx2 shared-memory sample backing a message payload.
 pub enum IpcSample {
     Raw {
@@ -434,6 +443,7 @@ pub(crate) fn decode_stream_frame_from_raw(
     limits: &FrameLimits,
     sample_payload_limit: usize,
     borrow_counter: Option<Arc<AtomicUsize>>,
+    borrow_limit: Option<usize>,
 ) -> Result<ReceivedFrame, ProtoError> {
     if raw.kind != FrameKind::StreamFrame {
         return Err(ProtoError::Inconsistent);
@@ -465,12 +475,23 @@ pub(crate) fn decode_stream_frame_from_raw(
     // Keep every frame payload as a view into the received shared-memory
     // sample; preamble/status decoding borrows the slice directly and drops
     // the sample immediately after, avoiding a copy per frame.
-    let result_payload = OwnedPayload::Ipc(IpcSample::from_raw_with_counter(
+    let mut result_payload = OwnedPayload::Ipc(IpcSample::from_raw_with_counter(
         raw.sample,
         data_start,
         len,
-        borrow_counter,
+        borrow_counter.clone(),
     ));
+    // Adaptive borrowing: when this sample fills the service's effective
+    // borrow limit, copy the payload into owned bytes and release the raw
+    // shared-memory sample immediately. Streaming callers that retain decoded
+    // values (DocBuf/Message) can then keep receiving indefinitely regardless
+    // of max_borrowed_samples (including 1), while the common case below the
+    // limit stays zero-copy.
+    if let (Some(counter), Some(limit)) = (&borrow_counter, borrow_limit) {
+        if limit > 0 && counter.load(Ordering::Acquire) >= limit {
+            result_payload = OwnedPayload::Bytes(result_payload.into_bytes());
+        }
+    }
     Ok(ReceivedFrame {
         ty: header.ty,
         payload: result_payload,

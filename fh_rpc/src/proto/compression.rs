@@ -32,6 +32,15 @@ impl CompressionError {
     }
 }
 
+#[cfg(feature = "compression-zstd")]
+fn zstd_window_log_for(len: usize) -> u32 {
+    if len <= 1 {
+        10
+    } else {
+        (usize::BITS - (len - 1).leading_zeros()).clamp(10, 27)
+    }
+}
+
 pub(crate) fn compress(
     algorithm: CompressionAlgorithm,
     input: &[u8],
@@ -61,7 +70,7 @@ pub(crate) fn compress(
             {
                 // Bound the encoder window to the input size (10..=27) so a
                 // tiny payload cannot advertise a large decoder window.
-                let window_log = (usize::BITS - input.len().max(1).leading_zeros()).clamp(10, 27);
+                let window_log = zstd_window_log_for(input.len());
                 let mut compressor = zstd::bulk::Compressor::new(1)
                     .map_err(|e| CompressionError::Compress(e.to_string()))?;
                 compressor
@@ -117,7 +126,7 @@ pub(crate) fn decompress(
                 // Bound the zstd window allocation to the configured output
                 // limit (clamped to the format's 10..=27 range) instead of
                 // accepting the decoder default of up to 128 MiB.
-                let window_log = (usize::BITS - max_output.max(1).leading_zeros()).clamp(10, 27);
+                let window_log = zstd_window_log_for(max_output);
                 let mut dctx = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
                     CompressionError::Decompress("zstd context allocation failed".into())
                 })?;
@@ -129,9 +138,20 @@ pub(crate) fn decompress(
                 let decoder = zstd::stream::read::Decoder::with_context(reader, &mut dctx);
                 let mut limited = decoder.take(max_output.saturating_add(1) as u64);
                 let mut out = Vec::new();
-                limited
-                    .read_to_end(&mut out)
-                    .map_err(|e| CompressionError::Decompress(e.to_string()))?;
+                limited.read_to_end(&mut out).map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("too much memory")
+                        || msg.contains("windowTooLarge")
+                        || msg.contains("Window")
+                    {
+                        CompressionError::TooLarge {
+                            len: max_output.saturating_add(1),
+                            max: max_output,
+                        }
+                    } else {
+                        CompressionError::Decompress(msg)
+                    }
+                })?;
                 if out.len() > max_output {
                     return Err(CompressionError::TooLarge {
                         len: out.len(),
@@ -199,7 +219,10 @@ mod tests {
         {
             let data = vec![b'a'; 2 * 1024 * 1024];
             let compressed = compress(CompressionAlgorithm::Zstd, &data).unwrap();
-            assert!(decompress(CompressionAlgorithm::Zstd, &compressed, 64 * 1024).is_err());
+            assert!(matches!(
+                decompress(CompressionAlgorithm::Zstd, &compressed, 64 * 1024),
+                Err(CompressionError::TooLarge { .. })
+            ));
             // Correct limit round-trips.
             let ok = decompress(CompressionAlgorithm::Zstd, &compressed, data.len()).unwrap();
             assert_eq!(ok, data);

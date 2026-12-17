@@ -254,7 +254,9 @@ def check_alloc_budgets(probe: dict) -> list[str]:
             )
     slot_mem = probe.get("_slot_mem", {})
     ipc_slot = slot_mem.get("ipc")
-    if ipc_slot is not None:
+    if ipc_slot is None:
+        failures.append("alloc_probe missing ipc active-slot measurement (slot_mem ipc)")
+    else:
         print(f"[mem] ipc active slot (client+server) ~{ipc_slot} B")
         if ipc_slot <= 0 or ipc_slot > ACTIVE_SLOT_LIMIT:
             failures.append(

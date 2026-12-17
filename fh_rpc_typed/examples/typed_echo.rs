@@ -1,6 +1,6 @@
 //! Strongly-typed service example using `fh_rpc_typed::Typed<T>`.
 //!
-//! Run with: `cargo run -p fh_rpc_typed --example typed_echo`
+//! Run with: `cargo run --manifest-path fh_rpc_typed/Cargo.toml --example typed_echo`
 #![allow(clippy::field_reassign_with_default)]
 
 use std::sync::Arc;
@@ -78,8 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         coupon: Some("SAVE".into()),
         status: Status::New,
     };
-    // Interop: the same strongly typed value can be converted to DocBuf and
-    // back without a document-tree intermediate.
+    // Interop: the strongly typed value is encoded to FhBin bytes and wrapped
+    // in a validated DocBuf (a copy/validation boundary, not zero-copy).
     let doc = Typed(&order).to_docbuf()?;
     let round: Typed<Order> = Typed::from_docbuf(&doc)?;
     assert_eq!(round.0.id, order.id);

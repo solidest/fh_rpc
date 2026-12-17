@@ -148,7 +148,24 @@ impl SelectError {
     }
 
     pub fn to_rpc_error(self) -> crate::error::RpcError {
-        crate::error::RpcError::unavailable().with_message(self.message())
+        use crate::error::Origin;
+        match self {
+            SelectError::IpcUnavailable => crate::error::RpcError::new(
+                crate::error::StatusCode::Unavailable,
+                Origin::Transport,
+            )
+            .with_message(self.message())
+            .mark_pre_send(),
+            // Deterministic configuration/platform mismatches are not
+            // endpoint failures and must not trigger passive health/outlier
+            // ejection or wait_for_ready retry loops.
+            SelectError::IpcUnsupported
+            | SelectError::IpcRequiresLocal
+            | SelectError::IpcFallbackDisallowed => {
+                crate::error::RpcError::new(crate::error::StatusCode::Unavailable, Origin::Local)
+                    .with_message(self.message())
+            }
+        }
     }
 }
 

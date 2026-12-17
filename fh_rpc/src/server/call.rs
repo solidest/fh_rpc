@@ -481,7 +481,6 @@ impl ServerCall {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
                 .with_message("response message too large"));
         }
-        self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let len = payload.len();
@@ -513,11 +512,18 @@ impl ServerCall {
                 b.response
                     .send_encoded_frame(header, payload, false)
                     .await?;
+                self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
                 trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                 Ok(())
             }
             #[cfg(feature = "ipc")]
-            CallBackend::Ipc(b) => b.send_stream_frame(&self.inner, payload).await,
+            CallBackend::Ipc(b) => {
+                let len = payload.len();
+                b.send_stream_frame(&self.inner, payload).await?;
+                self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
+                trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
+                Ok(())
+            }
         }
     }
 
@@ -577,15 +583,15 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => {
-                let mut count = 0u64;
                 for msg in msgs {
                     let payload =
                         crate::message::encode_message(&msg, self.inner.max_message_size)?;
+                    let len = payload.len();
                     b.send_stream_frame(&self.inner, Bytes::from(payload))
                         .await?;
-                    count += 1;
+                    self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
+                    trace::emit_response_decoded(&self.inner.span, self.inner.event_level, len);
                 }
-                self.inner.messages_sent.fetch_add(count, Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -646,7 +652,6 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => {
-                let mut count = 0u64;
                 for frame in frames {
                     let frame = frame.as_ref();
                     crate::message::validate_encoded_message_frame(
@@ -654,9 +659,8 @@ impl ServerCall {
                         self.inner.max_message_size,
                     )?;
                     b.send_preencoded_frame(&self.inner, frame).await?;
-                    count += 1;
+                    self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
                 }
-                self.inner.messages_sent.fetch_add(count, Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -788,6 +792,13 @@ impl ServerCall {
                     self.inner.terminal_sent.store(true, Ordering::Release);
                 }
                 b.status_done.store(true, Ordering::Release);
+                if res.is_ok()
+                    && self.inner.mode == CallMode::Unary
+                    && status_ok
+                    && self.inner.unary_response_buf.get().is_some()
+                {
+                    self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
+                }
                 res
             }
             #[cfg(feature = "ipc")]
@@ -835,12 +846,7 @@ impl ServerCall {
             }
         };
         if res.is_err() {
-            let reset = match status.code {
-                StatusCode::DeadlineExceeded => crate::proto::reset_code::DEADLINE_EXCEEDED,
-                StatusCode::Cancelled => crate::proto::reset_code::CANCELLED,
-                StatusCode::ResourceExhausted => crate::proto::reset_code::MESSAGE_TOO_LARGE,
-                _ => crate::proto::reset_code::INTERNAL,
-            };
+            let reset = crate::proto::reset_code_for_status(status.code);
             self.abort_response(reset).await;
         }
         res

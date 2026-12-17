@@ -1,0 +1,5 @@
+error: fh_rpc(idempotent) is only valid on unary methods
+ --> tests/ui/invalid_idempotent_server_streaming.rs:6:14
+  |
+6 |     #[fh_rpc(idempotent)]
+  |              ^^^^^^^^^^

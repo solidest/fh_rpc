@@ -26,9 +26,10 @@ use super::{
     create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
     encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
     parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes,
-    send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind, ControlMessage,
-    ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState,
-    IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, OrderedControlQueue, PollWaiter,
+    send_stream_frame_bytes, send_stream_frame_parts, service_borrow_limit, ChannelSlot,
+    ControlKind, ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery,
+    FrameKind, IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber,
+    OrderedControlQueue, PollWaiter,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -517,6 +518,13 @@ impl IpcClientResources {
                 state.finish_err(&err);
                 return Err(err);
             }
+            if self.ctl_state.is_remote_fin() {
+                // The peer finished the call early (for example an error
+                // response/rejection) and sent FIN; stop requesting credit so
+                // the caller can observe the queued response STATUS.
+                return Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                    .with_message("IPC request direction closed by peer"));
+            }
             if let Some(permit) = self.req_credits.try_take() {
                 return Ok(permit);
             }
@@ -652,6 +660,7 @@ async fn create_slot(
         }
     };
     let queue_capacity = effective_queue_capacity(&resp_factory, queue_capacity);
+    let resp_max_borrowed = service_borrow_limit(&resp_factory);
     let resp_sub = create_subscriber(&resp_factory, data_buffer).map_err(ipc_unavailable)?;
     let s2c_factory = loop {
         match open_service(&runtime.node, &names.s2c) {
@@ -680,7 +689,7 @@ async fn create_slot(
         max_message_size: cfg.max_message_size,
         max_status_detail_size: cfg.max_status_detail_size,
         sample_payload_limit,
-        max_borrowed_samples: cfg.ipc.max_borrowed_samples,
+        max_borrowed_samples: resp_max_borrowed,
         queue_capacity,
         current: Mutex::new(None),
         borrow_count: Arc::new(AtomicUsize::new(0)),
@@ -1184,6 +1193,7 @@ impl IpcResponseReader {
                         &self.resources.limits(),
                         self.resources.sample_payload_limit(),
                         Some(Arc::clone(&self.resources.slot.core.borrow_count)),
+                        Some(self.resources.max_borrowed_samples()),
                     ) {
                         Ok(f) => f,
                         Err(e) => {
@@ -1384,15 +1394,26 @@ impl IpcResponseReader {
                         return Err(err);
                     }
                 };
+                // Drop the STATUS sample before probing for trailing frames.
+                // Otherwise a full borrow budget would make the probe fail
+                // spuriously (and previously look like "no trailing frame").
+                drop(frame);
                 self.resources
                     .slot
                     .core
                     .status_terminated
                     .store(true, Ordering::Release);
                 // Any queued frame after the terminal STATUS is a protocol
-                // violation; never silently report success or a remote error
-                // while trailing data is waiting.
-                let trailing = matches!(super::try_receive(self.resources.resp_sub()), Ok(Some(_)));
+                // violation; any inability to verify (receive error) is also
+                // treated as unsafe rather than silently accepting success.
+                let trailing = match super::try_receive(self.resources.resp_sub()) {
+                    Ok(Some(sample)) => {
+                        drop(sample);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
                 if trailing {
                     let err = RpcError::local_message(
                         StatusCode::Internal,
@@ -1560,7 +1581,7 @@ pub(crate) async fn client_unary(
         return Err(err);
     }
     trace::emit_request_encoded(&state.span, state.event_level, req.len());
-    let runtime = ipc_runtime(inner)?;
+    let runtime = ipc_runtime(inner).map_err(|e| e.mark_pre_send())?;
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,
@@ -1570,7 +1591,11 @@ pub(crate) async fn client_unary(
         setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
-    .inspect_err(|e| state.finish_err(e))?;
+    .map_err(|e| {
+        let marked = e.mark_pre_send();
+        state.finish_err(&marked);
+        marked
+    })?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
     let send_res = async {
@@ -1583,8 +1608,13 @@ pub(crate) async fn client_unary(
     }
     .await;
     if let Err(e) = send_res {
-        state.finish_err(&e);
-        return Err(e);
+        // An early server response/rejection may FIN/stop the request side
+        // while its terminal STATUS is already queued. Continue to the
+        // response reader in that case so the real status is surfaced.
+        if !resources.ctl_state().is_remote_fin() {
+            state.finish_err(&e);
+            return Err(e);
+        }
     }
     let mut reader = IpcResponseReader::new(Arc::clone(&resources), Arc::clone(&state));
     let result = async {
@@ -1626,6 +1656,7 @@ pub(crate) async fn client_unary(
 pub(crate) async fn client_server_stream(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     req: Vec<u8>,
     opts: CallOptions,
@@ -1633,14 +1664,19 @@ pub(crate) async fn client_server_stream(
     let call_id = inner.next_call_id();
     let (state, trace_ctx, opt) =
         make_state_and_options(inner, route, CallMode::ServerStream, call_id, &opts, false);
-    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Ipc);
+    state.set_stream_outcome(
+        Arc::clone(inner),
+        Arc::clone(entry),
+        TransportKind::Ipc,
+        pick_token,
+    );
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
             .with_message("request message exceeds max_message_size");
         state.finish_err(&err);
         return Err(err);
     }
-    let runtime = ipc_runtime(inner)?;
+    let runtime = ipc_runtime(inner).map_err(|e| e.mark_pre_send())?;
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,
@@ -1650,7 +1686,11 @@ pub(crate) async fn client_server_stream(
         setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
-    .inspect_err(|e| state.finish_err(e))?;
+    .map_err(|e| {
+        let marked = e.mark_pre_send();
+        state.finish_err(&marked);
+        marked
+    })?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
     let send_res = async {
@@ -1686,14 +1726,20 @@ pub(crate) async fn client_server_stream(
 async fn start_ipc_streaming(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     mode: CallMode,
     opts: CallOptions,
 ) -> Result<(IpcRequestWriter, IpcResponseReader, Arc<CallState>), RpcError> {
     let call_id = inner.next_call_id();
     let (state, trace_ctx, opt) = make_state_and_options(inner, route, mode, call_id, &opts, false);
-    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Ipc);
-    let runtime = ipc_runtime(inner)?;
+    state.set_stream_outcome(
+        Arc::clone(inner),
+        Arc::clone(entry),
+        TransportKind::Ipc,
+        pick_token,
+    );
+    let runtime = ipc_runtime(inner).map_err(|e| e.mark_pre_send())?;
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,
@@ -1703,7 +1749,11 @@ async fn start_ipc_streaming(
         setup_channel(&runtime, &inner.config, entry, call_id, limits),
     )
     .await
-    .inspect_err(|e| state.finish_err(e))?;
+    .map_err(|e| {
+        let marked = e.mark_pre_send();
+        state.finish_err(&marked);
+        marked
+    })?;
     attach_channel(&state, &resources);
     let mut writer = IpcRequestWriter::new(Arc::clone(&resources), Arc::clone(&state));
     if let Err(e) = writer
@@ -1724,11 +1774,19 @@ async fn start_ipc_streaming(
 pub(crate) async fn client_client_stream(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: CallOptions,
 ) -> Result<RawClientStreamCall, RpcError> {
-    let (writer, reader, state) =
-        start_ipc_streaming(inner, entry, route, CallMode::ClientStream, opts).await?;
+    let (writer, reader, state) = start_ipc_streaming(
+        inner,
+        entry,
+        pick_token,
+        route,
+        CallMode::ClientStream,
+        opts,
+    )
+    .await?;
     let stream = IpcClientStream {
         writer,
         reader,
@@ -1740,11 +1798,12 @@ pub(crate) async fn client_client_stream(
 pub(crate) async fn client_bidi(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: CallOptions,
 ) -> Result<RawBidiCall, RpcError> {
     let (writer, reader, state) =
-        start_ipc_streaming(inner, entry, route, CallMode::Bidi, opts).await?;
+        start_ipc_streaming(inner, entry, pick_token, route, CallMode::Bidi, opts).await?;
     let bidi = IpcBidi {
         writer,
         reader,

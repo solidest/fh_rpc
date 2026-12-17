@@ -10,6 +10,17 @@
 
 ## [1.0.0-rc.1] - 2026-12-17
 
+### 第六轮全量评审 17 项整改（PRD v1.27、DESIGN v1.26，2026-12-17）
+
+- **IPC 流式借用与信用**：IPC 解码按实际打开服务的静态 `subscriber_max_borrowed_samples` 取有效借用上限，达到上限时自适应复制为自有 `Bytes` 并立即释放共享内存样本，流式持有 `DocBuf`/`Message` 超过 `max_borrowed_samples`（含默认 16、配置不一致）不再阻塞/失败；STATUS 后尾帧检测在借用预算耗尽时失败安全（先释放帧再校验）；客户端 `acquire_req_credit` 观察远端 FIN，一元早退/拒绝（含 `channel_queue_capacity=1` 与并发超限）不因信用等待死锁；服务端退出路径归还请求信用并发送 FIN。
+- **响应前导与挂起唤醒**：响应流首帧非 PREAMBLE、解码失败、错误类型/版本/模式均唤醒或拒绝对应 pending 调用并释放/重置流，不再永久挂起；服务端响应流强制 `StreamKind::Uni`；服务端响应流 open 保留调用截止时间/取消码；STATUS 编码失败回退最小固定载荷并在发送失败时重置流；STATUS 后尾帧显式 `STREAM_RESET(PROTOCOL_ERROR)`；`MuxStream::finish` 在收到 `STOP_SENDING` 时返回重置码；reset 码映射集中到 `proto`（未知版本/模式 → UNIMPLEMENTED、ResourceExhausted → REFUSED）。
+- **压缩与内存预算**：解压前按最大可能输出向连接级接收内存预算（`conn_recv_window`）预留、输出由共享所有权 `Bytes` 释放归还；解压输出纳入连接级硬上限；zstd 解码窗口超限归类 `TooLarge` → `ResourceExhausted`；新增真实客户端请求压缩 wire 断言（gzip/zstd FRAME_FLAG_COMPRESSED 与线长缩小）及真实服务端解压端到端测试；压缩 STATUS 与 bomb 回归测试保留。
+- **重试、截止时间与负载均衡**：`OutlierEjection` 以探针令牌+租约隔离半开探针，任意取消只释放匹配探针，旧调用失败不推进新冷却，端点移除清理状态，本地选择错误释放探针，非后端失败码复位被动失败，远端响应重置被动失败；客户端默认截止时间校验（`Duration::MAX` 拒绝）、流式/流式重试整体期限纳入策略 `total_budget` 并在每次选端点后按剩余时间更新尝试期限；关闭感知等待（重试退避/`wait_for_ready` 监听客户端关闭且关闭后拒绝新建端点条目并返回 Local Unavailable）；`wait_for_ready` 仅重放发送前或幂等调用；selector 配置错误为 Local Unavailable，不触发重试/健康剔除；resolver 移除端点同步清理 IPC 端点池/缓存。
+- **扩展韧性层（`fh_rpc_ext`）**：断路器窗口有界（4096 样本、增量失败率）、permit 中性结果、半开探针 epoch 与完成条件（A 成功 B 失败不误关闭）、`record_at` 遵守 `half_open`；RateLimiter 时钟回退不倒退补充基准；RetryBudget 等待前检查、等待成功后扣除，取消不泄漏；本地/准入/取消/超时/应用错误中性计数，仅传输或远端 Unavailable/Internal/DataLoss 计后端失败；ResilientClient 关闭快速失败并感知等待关闭、只重试幂等或发送前错误；集成测试去除端口 bind/drop 竞态与真实 sleep。
+- **协议/服务端细节**：健康检查仅跳过精确 `__fh_rpc` 或 `__fh_rpc/`；服务端 `messages_sent` 仅在发送成功后递增（含批量逐条与 unary 终态成功）；修复流式早退/尾帧/响应流打开边界；resolver 端点 churn 释放 IPC 资源。
+- **宏与工程/测试**：`#[fh_rpc::service]` 对每个 `'_` 输入生命周期独立生成生命周期参数（输出 `'_` 复用唯一输入或独立），新增 trybuild 诊断反例（服务端流 `idempotent`、压缩属性缺少 `=`、属性值语法）；`review_fixes` 去除墙钟断言/重命名并新增 IPC 低借用流式、配置不一致、queue=1 拒绝、畸形响应前导、压缩端到端回归；`stage_e` 随机工作调用断言返回值；`package_rc.sh` 工作区与 fh_data tar 排除 fuzz/corpus/artifacts/`__pycache__`；`bench_gate.py`/`alloc_probe` 缺失 IPC active-slot 测量硬失败；`soak --transport both` 无 `ipc` feature 显式报错；`check_docs.py` 校验 DEV_PLAN 的 BENCHMARKS 版本。
+- **文档一致性**：DESIGN 补全 `StatusCode` 全集、修正 `STOP_SENDING` 不响应 RESET 与入站 `Uni|Bidi` 释放语义，补充解压内存预算与 IPC 自适应借用；BENCHMARKS 6.17 统一当前分配/内存/CPU/编解码/空闲端点数值与分桶合计；RELEASE/COVERAGE/RELEASE_NOTES/COOKBOOK/DEV_PLAN/示例按当前行为与命令修正；PRD v1.27 ↔ DESIGN v1.26。
+
 ### 第五轮全量评审 19 项整改（PRD v1.26、DESIGN v1.25，2026-12-17）
 
 - **一元早退死锁与 STOP_SENDING**：客户端一元响应读取与请求写入并发进行，服务端提前拒绝/早退时为入站 Bidi 请求流发送 STOP_SENDING；STOP_SENDING 仅停止发送方向，不再重置或阻塞接收（Bidi 响应 STATUS 仍可读取）；新增 300 KiB 请求早退回归测试。

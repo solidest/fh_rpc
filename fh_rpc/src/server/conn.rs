@@ -94,19 +94,41 @@ async fn send_status_and_fin(
     limits: &FrameLimits,
 ) -> Result<(), RpcError> {
     let status = Status::new(code).with_message(message);
-    let payload = status
-        .encode(limits.max_status_detail_size)
-        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
-    let frame = Frame::status(Bytes::from(payload))
-        .encode()
-        .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
+    let payload = match status.encode(limits.max_status_detail_size) {
+        Ok(p) => p,
+        Err(_) => {
+            // Never leave the peer without a terminal frame when STATUS
+            // encoding is rejected by a tiny status limit: emit a minimal
+            // fixed-size STATUS payload with no message/detail.
+            let raw = status.raw_code;
+            let mut p = Vec::with_capacity(10);
+            p.extend_from_slice(&raw.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        }
+    };
+    let frame = match Frame::status(Bytes::from(payload)).encode() {
+        Ok(f) => f,
+        Err(e) => {
+            stream.reset(reset_code::INTERNAL).await;
+            return Err(RpcError::local_message(
+                StatusCode::Internal,
+                format!("status frame encode failed: {e}"),
+            ));
+        }
+    };
     let fut = async {
         stream.send_bytes(Bytes::from(frame)).await?;
         stream.finish().await?;
         Ok::<(), RpcError>(())
     };
     match tokio::time::timeout(std::time::Duration::from_millis(500), fut).await {
-        Ok(r) => r,
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            stream.reset(reset_code::INTERNAL).await;
+            Err(e)
+        }
         Err(_) => {
             stream.reset(reset_code::INTERNAL).await;
             Err(RpcError::deadline_exceeded())
@@ -265,7 +287,7 @@ async fn handle_incoming_stream(
         let open_fut = async {
             let opened = stream
                 .connection()
-                .open_stream_batch_split(StreamKind::Uni, [pre], false)
+                .open_stream_batch_split_with_policy(StreamKind::Uni, [pre], false, None, deadline)
                 .await?;
             match opened {
                 crate::mux::conn::OpenBatch::Ready(resp) => Ok(resp),
@@ -284,7 +306,10 @@ async fn handle_incoming_stream(
                     }
                 },
                 crate::mux::conn::OpenBatch::Fallback(frames) => {
-                    let resp = stream.connection().open_stream(StreamKind::Uni).await?;
+                    let resp = stream
+                        .connection()
+                        .open_stream_with_policy(StreamKind::Uni, None, deadline)
+                        .await?;
                     let pre = frames.into_iter().next().unwrap_or_default();
                     if !pre.is_empty() {
                         if let Err(e) = resp.send_bytes(pre).await {

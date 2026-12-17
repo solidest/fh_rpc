@@ -28,10 +28,10 @@ impl Inventory for InventoryImpl {
     async fn list<'a>(&self, req: fh_data::Doc<'a>) -> Result<fh_data::Doc<'a>, RpcError> {
         Ok(req)
     }
-    async fn watch<'a>(
+    async fn watch<'a, 'b>(
         &self,
         _req: fh_data::Doc<'a>,
-        _tx: fh_rpc::ResponseSink<fh_data::Doc<'a>>,
+        _tx: fh_rpc::ResponseSink<fh_data::Doc<'b>>,
     ) -> Result<(), RpcError> {
         Ok(())
     }

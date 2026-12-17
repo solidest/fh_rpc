@@ -138,6 +138,7 @@ impl std::error::Error for BreakerError {}
 struct BreakerInner {
     state: BreakerState,
     window: VecDeque<(Instant, bool)>,
+    window_failures: u32,
     consecutive_failures: u32,
     opened_at: Instant,
     half_open_in_flight: u32,
@@ -150,6 +151,7 @@ struct BreakerInner {
 impl BreakerInner {
     fn reset_counts(&mut self) {
         self.window.clear();
+        self.window_failures = 0;
         self.consecutive_failures = 0;
         self.half_open_in_flight = 0;
         self.half_open_successes = 0;
@@ -208,6 +210,12 @@ impl<'a> BreakerPermit<'a> {
             .record_permit_at(self.epoch, self.half_open, false, Instant::now());
     }
 
+    /// Release the permit without recording a backend success or failure
+    /// (used for local/admission/cancellation outcomes).
+    pub fn neutral(mut self) {
+        self.finished = true;
+    }
+
     /// Record a successful call outcome at an explicit timestamp.
     pub fn success_at(mut self, now: Instant) {
         self.finished = true;
@@ -240,6 +248,7 @@ impl CircuitBreaker {
             inner: Mutex::new(BreakerInner {
                 state: BreakerState::Closed,
                 window: VecDeque::new(),
+                window_failures: 0,
                 consecutive_failures: 0,
                 opened_at: Instant::now(),
                 half_open_in_flight: 0,
@@ -292,7 +301,9 @@ impl CircuitBreaker {
                 }
             }
             BreakerState::HalfOpen => {
-                if inner.half_open_in_flight >= self.config.half_open_max_probes {
+                if inner.half_open_in_flight >= self.config.half_open_max_probes
+                    || inner.half_open_successes >= self.config.half_open_success_threshold
+                {
                     Err(BreakerError::HalfOpenBusy)
                 } else {
                     inner.half_open_in_flight += 1;
@@ -321,7 +332,9 @@ impl CircuitBreaker {
                 inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
                 if ok {
                     inner.half_open_successes = inner.half_open_successes.saturating_add(1);
-                    if inner.half_open_successes >= self.config.half_open_success_threshold {
+                    if inner.half_open_successes >= self.config.half_open_success_threshold
+                        && inner.half_open_in_flight == 0
+                    {
                         inner.close();
                     }
                 } else {
@@ -337,11 +350,25 @@ impl CircuitBreaker {
     }
 
     fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
+        const MAX_WINDOW_SAMPLES: usize = 4096;
         inner.window.push_back((now, ok));
+        if !ok {
+            inner.window_failures = inner.window_failures.saturating_add(1);
+        }
+        while inner.window.len() > MAX_WINDOW_SAMPLES {
+            if let Some((_, was_fail)) = inner.window.pop_front() {
+                if was_fail {
+                    inner.window_failures = inner.window_failures.saturating_sub(1);
+                }
+            }
+        }
         let cutoff = now.checked_sub(self.config.window);
-        while let Some(&(ts, _)) = inner.window.front() {
+        while let Some(&(ts, was_fail)) = inner.window.front() {
             if cutoff.is_some_and(|c| ts < c) {
                 inner.window.pop_front();
+                if was_fail {
+                    inner.window_failures = inner.window_failures.saturating_sub(1);
+                }
             } else {
                 break;
             }
@@ -351,7 +378,7 @@ impl CircuitBreaker {
         } else {
             inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
         }
-        let failures = inner.window.iter().filter(|(_, ok)| !*ok).count() as f64;
+        let failures = f64::from(inner.window_failures);
         let total = inner.window.len() as f64;
         let rate_trip = total >= f64::from(self.config.minimum_calls)
             && total > 0.0
@@ -366,23 +393,29 @@ impl CircuitBreaker {
 
     /// Record an outcome directly (convenience for tests/tools). Prefer the
     /// RAII permit returned by [`Self::try_acquire`] in production paths.
-    pub fn record_at(&self, now: Instant, _half_open: bool, ok: bool) {
+    pub fn record_at(&self, now: Instant, half_open: bool, ok: bool) {
         let mut inner = self.lock();
+        if half_open || inner.state == BreakerState::HalfOpen {
+            if inner.state != BreakerState::HalfOpen {
+                return;
+            }
+            inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
+            if ok {
+                inner.half_open_successes = inner.half_open_successes.saturating_add(1);
+                if inner.half_open_successes >= self.config.half_open_success_threshold
+                    && inner.half_open_in_flight == 0
+                {
+                    inner.close();
+                }
+            } else {
+                let open_duration = self.config.open_duration;
+                inner.trip_open(now, open_duration);
+            }
+            return;
+        }
         match inner.state {
             BreakerState::Closed => self.observe_closed_locked(&mut inner, ok, now),
-            BreakerState::HalfOpen => {
-                inner.half_open_in_flight = inner.half_open_in_flight.saturating_sub(1);
-                if ok {
-                    inner.half_open_successes = inner.half_open_successes.saturating_add(1);
-                    if inner.half_open_successes >= self.config.half_open_success_threshold {
-                        inner.close();
-                    }
-                } else {
-                    let open_duration = self.config.open_duration;
-                    inner.trip_open(now, open_duration);
-                }
-            }
-            BreakerState::Open => {}
+            BreakerState::Open | BreakerState::HalfOpen => {}
         }
     }
 
@@ -521,7 +554,12 @@ impl RateLimiter {
     }
 
     fn refill(&self, bucket: &mut TokenBucket, now: Instant) {
-        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        if now <= bucket.last {
+            // Never move `last` backwards; a backwards timestamp would
+            // otherwise grant extra tokens on the following real-time call.
+            return;
+        }
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.rate_per_second).min(self.burst);
         bucket.last = now;
     }
@@ -797,10 +835,12 @@ impl ResilientClient {
     /// Perform a unary call through the resilience stack.
     ///
     /// Retries are performed by this wrapper (the inner handle is called with
-    /// retry/idempotency markers cleared to avoid double retries). Retries
-    /// require `opts.idempotent` to be set — either explicitly or via the
-    /// `#[fh_rpc(idempotent)]` method attribute — and a `RetryPolicy` from
-    /// `opts.retry` or [`ResilienceConfig::retry`].
+    /// retry/idempotency markers cleared to avoid double retries). Retry
+    /// policy retries require `opts.idempotent == true`; `wait_for_ready`
+    /// retries require either `opts.idempotent` or a pre-send error marked by
+    /// the core client. `#[fh_rpc(idempotent)]` applies to calls made through
+    /// the generated stub; callers using `ResilientClient::call_unary` should
+    /// pass `CallOptions::default().with_idempotent(true)` explicitly.
     pub async fn call_unary(
         &self,
         route: &str,
@@ -811,19 +851,26 @@ impl ResilientClient {
             validate_retry_policy_compat(p)
                 .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
         }
+        if self.handle.is_closed() {
+            return Err(client_closed_error());
+        }
         let now = Instant::now();
         let start = tokio::time::Instant::now();
-        let call_deadline = opts.deadline.and_then(|d| start.checked_add(d));
         let retry = opts.retry.clone().or_else(|| self.retry.clone());
         let retry_marked = opts.idempotent && retry.is_some();
         let wait_ready = opts.wait_for_ready;
+        let call_deadline = opts
+            .deadline
+            .or_else(|| self.handle.default_deadline())
+            .and_then(|d| start.checked_add(d));
         let budget_deadline = retry
             .as_ref()
             .and_then(|p| p.total_budget)
             .and_then(|b| start.checked_add(b));
+        let deadline = min_deadline(call_deadline, budget_deadline);
 
-        // Admission: breaker → rate limit → concurrency. Breaker rejection is
-        // immediate and does not consume admission tokens.
+        // Admission: breaker → rate limit → concurrency. Admission/cancel
+        // outcomes are neutral for the breaker.
         let permit = match self.breaker.try_acquire_at(now) {
             Ok(p) => p,
             Err(e) => {
@@ -834,20 +881,21 @@ impl ResilientClient {
             }
         };
 
-        // Rate limit and concurrency admission honor cancellation/deadline.
         if let Some(rate) = &self.rate {
-            let deadline = min_deadline(call_deadline, budget_deadline);
-            if let Err(e) = wait_rate(rate, deadline, opts.cancel_token.as_ref()).await {
-                permit.failure();
+            if let Err(e) =
+                wait_rate(rate, deadline, opts.cancel_token.as_ref(), &self.handle).await
+            {
+                permit.neutral();
                 return Err(e);
             }
         }
         let _guard = if let Some(limiter) = &self.concurrency {
-            let deadline = min_deadline(call_deadline, budget_deadline);
-            match wait_concurrency(limiter, deadline, opts.cancel_token.as_ref()).await {
+            match wait_concurrency(limiter, deadline, opts.cancel_token.as_ref(), &self.handle)
+                .await
+            {
                 Ok(g) => Some(g),
                 Err(e) => {
-                    permit.failure();
+                    permit.neutral();
                     return Err(e);
                 }
             }
@@ -855,17 +903,21 @@ impl ResilientClient {
             None
         };
 
-        let deadline = min_deadline(call_deadline, budget_deadline);
         let mut attempt: u32 = 1;
         let mut last_err: Option<RpcError> = None;
         loop {
+            if self.handle.is_closed() {
+                permit.neutral();
+                return Err(client_closed_error());
+            }
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
                 if now >= limit {
                     let err = last_err
+                        .take()
                         .filter(|e| e.code() == StatusCode::DeadlineExceeded)
                         .unwrap_or_else(RpcError::deadline_exceeded);
-                    permit.failure();
+                    finish_breaker(permit, &Err(err.clone()));
                     return Err(err);
                 }
             }
@@ -877,11 +929,11 @@ impl ResilientClient {
             if let Some(limit) = deadline {
                 inner_opts.deadline = Some(limit.saturating_duration_since(now));
             }
-            let result = self
+            match self
                 .handle
                 .call_unary_bytes(route, req.clone(), inner_opts)
-                .await;
-            let err = match result {
+                .await
+            {
                 Ok(v) => {
                     if let Some(budget) = &self.retry_budget {
                         budget.on_success();
@@ -889,7 +941,17 @@ impl ResilientClient {
                     permit.success();
                     return Ok(v);
                 }
-                Err(e) => e,
+                Err(e) => last_err = Some(e),
+            }
+            let err = match last_err.take() {
+                Some(e) => e,
+                None => {
+                    permit.neutral();
+                    return Err(RpcError::local_message(
+                        StatusCode::Internal,
+                        "resilience retry loop lost error",
+                    ));
+                }
             };
             let attempts_left = retry.as_ref().is_none_or(|p| attempt < p.max_attempts);
             let policy_retry = retry_marked
@@ -897,17 +959,31 @@ impl ResilientClient {
                 && err.origin() != fh_rpc::Origin::Local
                 && retry.as_ref().is_some_and(|p| p.should_retry(&err));
             let wait_retry = wait_ready
+                && attempts_left
                 && err.code() == StatusCode::Unavailable
                 && err.origin() == fh_rpc::Origin::Transport
-                && attempts_left;
-            let can_retry = policy_retry || wait_retry;
-            if !can_retry || opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
-                permit.failure();
+                && (opts.idempotent || err.is_pre_send());
+            if !(policy_retry || wait_retry) {
+                finish_breaker(permit, &Err(err.clone()));
                 return Err(err);
             }
+            if self.handle.is_closed() {
+                permit.neutral();
+                return Err(client_closed_error());
+            }
+            if opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                permit.neutral();
+                return Err(RpcError::local_message(
+                    StatusCode::Cancelled,
+                    "call cancelled",
+                ));
+            }
+            // Verify a retry token is available before waiting; consume it
+            // only after the backoff completes so cancellation/deadline/drop
+            // during the wait cannot leak budget tokens.
             if let Some(budget) = &self.retry_budget {
-                if !budget.try_acquire_retry() {
-                    permit.failure();
+                if budget.tokens() < 1.0 {
+                    finish_breaker(permit, &Err(err.clone()));
                     return Err(err);
                 }
             }
@@ -915,11 +991,18 @@ impl ResilientClient {
                 Some(p) => p.backoff(attempt.saturating_sub(1), jitter_sample()),
                 None => default_ready_backoff(attempt),
             };
-            last_err = Some(err);
             attempt = attempt.saturating_add(1);
-            if let Err(e) = wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await {
-                permit.failure();
-                return Err(e);
+            if let Err(wait_err) =
+                wait_retry_delay(&self.handle, delay, deadline, opts.cancel_token.as_ref()).await
+            {
+                finish_breaker(permit, &Err(wait_err.clone()));
+                return Err(wait_err);
+            }
+            if let Some(budget) = &self.retry_budget {
+                if !budget.try_acquire_retry() {
+                    finish_breaker(permit, &Err(err.clone()));
+                    return Err(err);
+                }
             }
         }
     }
@@ -927,6 +1010,39 @@ impl ResilientClient {
     /// Access the underlying client handle.
     pub fn handle(&self) -> &ClientHandle {
         &self.handle
+    }
+}
+
+fn client_closed_error() -> RpcError {
+    RpcError::local_message(StatusCode::Unavailable, "client is closed")
+}
+
+fn endpoint_failure_for_breaker(err: &RpcError) -> bool {
+    match err.origin() {
+        fh_rpc::Origin::Transport => matches!(
+            err.code(),
+            StatusCode::Unavailable
+                | StatusCode::Internal
+                | StatusCode::ResourceExhausted
+                | StatusCode::DataLoss
+                | StatusCode::Unknown
+        ),
+        // Remote Unavailable/Internal indicate backend unavailability; business
+        // statuses (NotFound/InvalidArgument/etc.) and client cancellations or
+        // deadlines are neutral.
+        fh_rpc::Origin::Remote => matches!(
+            err.code(),
+            StatusCode::Unavailable | StatusCode::Internal | StatusCode::DataLoss
+        ),
+        fh_rpc::Origin::Local => false,
+    }
+}
+
+fn finish_breaker(permit: BreakerPermit<'_>, result: &Result<(), RpcError>) {
+    match result {
+        Ok(()) => permit.success(),
+        Err(e) if endpoint_failure_for_breaker(e) => permit.failure(),
+        Err(_) => permit.neutral(),
     }
 }
 
@@ -946,26 +1062,31 @@ async fn wait_rate(
     rate: &RateLimiter,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&fh_rpc::CancelToken>,
+    handle: &ClientHandle,
 ) -> Result<(), RpcError> {
     let fut = rate.acquire();
     tokio::pin!(fut);
-    wait_until_ready(fut, deadline, cancel).await.map(|_| ())
+    wait_until_ready(fut, deadline, cancel, handle)
+        .await
+        .map(|_| ())
 }
 
 async fn wait_concurrency(
     limiter: &ConcurrencyLimiter,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&fh_rpc::CancelToken>,
+    handle: &ClientHandle,
 ) -> Result<ConcurrencyPermit, RpcError> {
     let fut = limiter.acquire();
     tokio::pin!(fut);
-    wait_until_ready(fut, deadline, cancel).await?
+    wait_until_ready(fut, deadline, cancel, handle).await?
 }
 
 async fn wait_until_ready<F, T>(
     fut: F,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&fh_rpc::CancelToken>,
+    handle: &ClientHandle,
 ) -> Result<T, RpcError>
 where
     F: std::future::Future<Output = T>,
@@ -985,6 +1106,7 @@ where
     };
     tokio::select! {
         biased;
+        _ = handle.closed() => Err(client_closed_error()),
         res = &mut fut => Ok(res),
         _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
         _ = deadline_sleep => Err(RpcError::deadline_exceeded()),
@@ -998,10 +1120,14 @@ fn default_ready_backoff(attempt: u32) -> Duration {
 }
 
 async fn wait_retry_delay(
+    handle: &ClientHandle,
     delay: Duration,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&fh_rpc::CancelToken>,
 ) -> Result<(), RpcError> {
+    if handle.is_closed() {
+        return Err(client_closed_error());
+    }
     if cancel.is_some_and(|t| t.is_cancelled()) {
         return Err(RpcError::local_message(
             StatusCode::Cancelled,
@@ -1016,6 +1142,9 @@ async fn wait_retry_delay(
     if delay.is_zero() {
         // Yield once instead of spinning in a single poll.
         tokio::task::yield_now().await;
+        if handle.is_closed() {
+            return Err(client_closed_error());
+        }
         if cancel.is_some_and(|t| t.is_cancelled()) {
             return Err(RpcError::local_message(
                 StatusCode::Cancelled,
@@ -1046,6 +1175,7 @@ async fn wait_retry_delay(
     };
     tokio::select! {
         biased;
+        _ = handle.closed() => Err(client_closed_error()),
         _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
         _ = deadline_fut => Err(RpcError::deadline_exceeded()),
         _ = &mut sleep => Ok(()),
@@ -1306,21 +1436,110 @@ mod tests {
 
     #[tokio::test]
     async fn retry_wait_honors_cancel_before_deadline_and_extreme_delay() {
-        let (handle, token) = fh_rpc::CancelToken::new();
-        handle.cancel();
+        let mut cfg = fh_rpc::ClientConfig {
+            transport_mode: fh_rpc::TransportMode::Tcp,
+            ..Default::default()
+        };
+        cfg.ipc.enabled = false;
+        let client = fh_rpc::Client::new(cfg).await.unwrap();
+        let handle = client.handle();
+        let (cancel, token) = fh_rpc::CancelToken::new();
+        cancel.cancel();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let err = wait_retry_delay(Duration::from_secs(10), Some(deadline), Some(&token))
-            .await
-            .unwrap_err();
+        let err = wait_retry_delay(
+            &handle,
+            Duration::from_secs(10),
+            Some(deadline),
+            Some(&token),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), StatusCode::Cancelled);
-        let err = wait_retry_delay(Duration::MAX, None, Some(&token))
+        let err = wait_retry_delay(&handle, Duration::MAX, None, Some(&token))
             .await
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::Cancelled);
         // Zero-delay path yields instead of spinning and checks cancellation.
-        let err = wait_retry_delay(Duration::ZERO, None, Some(&token))
+        let err = wait_retry_delay(&handle, Duration::ZERO, None, Some(&token))
             .await
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::Cancelled);
+        // Closing the client interrupts a retry backoff promptly.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wait_handle = handle.clone();
+        let task = tokio::spawn(async move {
+            let res = wait_retry_delay(&wait_handle, Duration::from_secs(60), None, None).await;
+            let _ = tx.send(res);
+        });
+        tokio::task::yield_now().await;
+        client.close().await;
+        let res = tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .expect("close did not wake retry wait")
+            .unwrap();
+        assert_eq!(res.unwrap_err().code(), StatusCode::Unavailable);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn rate_limiter_does_not_grant_extra_tokens_on_clock_regression() {
+        let r = RateLimiter::new(10, 2).unwrap();
+        let t0 = Instant::now();
+        assert!(r.try_acquire_at(t0).is_ok());
+        assert!(r.try_acquire_at(t0).is_ok());
+        assert!(r.try_acquire_at(t0 - Duration::from_secs(5)).is_err());
+        assert!(r.try_acquire_at(t0).is_err());
+        assert!(r.try_acquire_at(t0 + Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn half_open_multiple_probes_wait_for_outstanding_before_closing() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 2,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0, false, false);
+        let t1 = t0 + Duration::from_secs(1);
+        let p1 = b.try_acquire_at(t1).unwrap();
+        let p2 = b.try_acquire_at(t1).unwrap();
+        p1.success_at(t1);
+        // Threshold met but p2 is still in flight: state stays HalfOpen and no
+        // new probes are admitted.
+        assert_eq!(b.state_at(t1), BreakerState::HalfOpen);
+        assert!(matches!(
+            b.try_acquire_at(t1),
+            Err(BreakerError::HalfOpenBusy)
+        ));
+        p2.failure_at(t1);
+        assert_eq!(b.state_at(t1), BreakerState::Open);
+        // Next cooldown probe can close.
+        let t2 = t1 + Duration::from_secs(1);
+        let p3 = b.try_acquire_at(t2).unwrap();
+        p3.success_at(t2);
+        assert_eq!(b.state_at(t2), BreakerState::Closed);
+    }
+
+    #[test]
+    fn record_at_uses_half_open_parameter() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            open_duration: Duration::from_secs(1),
+            half_open_max_probes: 1,
+            half_open_success_threshold: 1,
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0, false, false);
+        let t1 = t0 + Duration::from_secs(1);
+        let permit = b.try_acquire_at(t1).unwrap();
+        std::mem::forget(permit);
+        b.record_at(t1, true, true);
+        assert_eq!(b.state_at(t1), BreakerState::Closed);
     }
 }

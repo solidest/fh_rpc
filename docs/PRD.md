@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.26 |
+| 文档版本 | v1.27 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.25）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.26）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -44,6 +44,7 @@
 | v1.24 | 2026-12-17 | 阶段 D（生态与体验）同步：新增可选独立 crate `fh_rpc_ext`（断路器失败率/连续失败阈值、半开探测、并发/速率限制、全局重试预算与 `ResilientClient` 重试联动；不修改核心 API）与 `fh_rpc_typed`（基于 serde/fh_data FhBin v2 的 `Typed<T>` 强类型消息，嵌套结构/枚举/Option 往返与 `DocBuf` 透明互转（复用 FhBin 字节，非零分配））；新增核心只读内省 `Server::services`/`Server::diagnostics` 与 `Client::diagnostics`（仅注册/端点摘要，不暴露 Preamble/TraceContext/私有字段、无元数据通道）；新增 OTel/Prometheus 指标导出、内省与横切包装 cookbook 示例及 `docs/COOKBOOK.md`；`#[fh_rpc::service]` 新增方法级 `idempotent`/`default_deadline_ms`/`compression` 属性并补齐 trybuild 正反例与 doctest 编译校验。核心公共边界不变（无元数据/拦截器/TLS/鉴权/IDL）。对应 DESIGN v1.23。 |
 | v1.25 | 2026-12-17 | 阶段 E（1.0 稳定化与可靠性加固）同步：1.0.0-rc.1 版本与 tag；故障注入矩阵（服务端流中 SIGKILL、客户端进程崩溃、半开连接、慢消费者背压恢复、IPC 槽位复用取消/超时交错、`max_inbox_publishers` 边界、随机交错信用/slot 池属性测试）与长稳示例 `examples/soak.rs`；只读公共 API 快照锁 `api/*.api` 与 `scripts/api_snapshot.py`、SemVer/弃用策略、发布检查清单（`docs/RELEASE.md`）、覆盖率基线与 CI 作业（`docs/COVERAGE.md`，行 76.92%）及 IPC 共享内存权限隔离部署说明（`docs/DEPLOYMENT.md`，不含 TLS 方案）；Windows 评估记录；新增 `quickstart`/`retry_and_transport` 示例与 README 快速开始编译校验测试；核心公共 API 边界、线协议与依赖清单不变；`fh_data` 本地路径+版本依赖约束下提供 1.0.0-rc.1 源码发布包脚本与宏 crate 独立打包。对应 DESIGN v1.24。 |
 | v1.26 | 2026-12-17 | 第五轮全量评审 19 项整改同步：修复一元大请求（>流窗口）服务端早退时的双向流死锁与 STOP_SENDING 接收中断；协议版本升至 2 显式版本化压缩能力；解压受接收窗口约束且移出全局锁、zstd 窗口限制；IPC 低借用上限、COMPRESSED 标志拒绝、控制码全空间与迟到样本忽略；重试/wait_for_ready 默认截止时间与预算/幂等/来源校验、本地错误不计端点失败；OutlierEjection 过滤应用错误并半开单探针；流式结果观测与 wait_for_ready；resolver 截止时间/取消、端点退役与连接自动关闭、诊断作用域与健康缓存修正、关闭 active_calls 门控；宏生命周期与接收者借用修复；fuzz 入口与 API 快照字段/变体锁；文档/基准/DEV_PLAN 一致性修正与覆盖率 CI 对齐。对应 DESIGN v1.25。 |
+| v1.27 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 流式按有效 `max_borrowed_samples` 自适应复制并释放共享内存样本（含服务实际静态配置不一致场景），修正 STATUS 后尾帧检测、early reject/queue=1 信用归还与远端 FIN 感知；响应 PREAMBLE 畸形/类型错误唤醒挂起流式调用；解压输出纳入连接级接收内存预算，zstd 窗口超限归类 `ResourceExhausted`；重试/LB 探针令牌租约、旧结果隔离、端点移除清理、远端响应重置被动失败；默认截止时间校验与流式/流式重试总预算执行、关闭感知等待、选择器本地配置错误不触发重试/剔除；扩展韧性层有界窗口、中性计数、半开探针与令牌预算/限流时钟修正；协议细节集中 reset 映射、响应流 Uni 校验、STATUS 失败兜底、尾帧 RESET 与 STOP_SENDING 修正、健康检查精确跳过、messages_sent 成功计数与 resolver 端点池清理；宏 `'_` 生命周期独立展开；文档、基准、脚本与测试门禁一致性修正。对应 DESIGN v1.26。 |
 
 ---
 
@@ -406,7 +407,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 
 > 评审裁决（阶段 C）：流式吞吐验收以 `send_batch`/`send_encoded_batch` 批量口径为准（逐消息 `send` 开销见 `BENCHMARKS.md §4.1` 偏差说明）；TCP 单连接顺序 RTT 吞吐保留既有显式偏差 waiver；IPC 空闲 CPU 阶段目标 < 0.2%，活跃 slot/分配/空闲内存目标见 `BENCHMARKS.md §3.6/§4.2`（空闲 IPC 已 ≤ 200 KB，其余差距记录于报告）。
 >
-> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–12 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~14.7 µs（~68k 次/秒顺序、32 并发 ~171k 次/秒）、回环 TCP 一元 ~31.7 µs（~31.5k 次/秒顺序、32 并发 ~104k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~499 MiB/s（~523 MB/s，达标）、预编码批量 ~514 MiB/s（~539 MB/s）、逐消息 ~307 MiB/s（~322 MB/s，waiver），客户端流 8×4 KiB `send_batch` ~540 MiB/s（~567 MB/s）、预编码批量 ~547 MiB/s（~574 MB/s）、逐消息 ~555 MiB/s（~582 MB/s，达标），TCP 大消息 ~1.37–2.78 GB/s，IPC 服务端流 ~1.20–1.42 GiB/s（8×16 KiB ~4.60 GiB/s）、客户端流 ~1.26–1.94 GiB/s（8×64 KiB ~7.27 GiB/s），TCP 服务端流预编码/批量与客户端流各口径、IPC 各流式口径达到 ≥500 MB/s 阶段线（TCP 服务端流逐消息 ~307 MiB/s ≈322 MB/s 仍低于 500 MB/s，已列入偏差 waiver，不宣称达标）；内存：空闲端点 TCP ~14.7 KB、IPC ~171.5 KB（均 <256 KB），IPC 活跃 slot ~4.05–4.15 MB（确定性 9 并发 hold 采样，紧贴 4 MiB 门禁），空闲 CPU ~0.00–0.66%，每调用总堆分配 TCP ~14.63 次 / IPC ~14.04 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁；`scripts/bench_gate.py` 除相对基线回归外还显式校验 PRD 6.1 绝对目标、编解码相对 fh_data 的 80% 基线以及缺失/损坏基线（`BENCHMARKS.md` §4.1 记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注），并在 pull request 上运行。
+> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–12 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~14.7 µs（~68k 次/秒顺序、32 并发 ~171k 次/秒）、回环 TCP 一元 ~31.7 µs（~31.5k 次/秒顺序、32 并发 ~104k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~499 MiB/s（~523 MB/s，达标）、预编码批量 ~514 MiB/s（~539 MB/s）、逐消息 ~307 MiB/s（~322 MB/s，waiver），客户端流 8×4 KiB `send_batch` ~540 MiB/s（~567 MB/s）、预编码批量 ~547 MiB/s（~574 MB/s）、逐消息 ~555 MiB/s（~582 MB/s，达标），TCP 大消息 ~1.37–2.78 GB/s，IPC 服务端流 ~1.20–1.42 GiB/s（8×16 KiB ~4.60 GiB/s）、客户端流 ~1.26–1.94 GiB/s（8×64 KiB ~7.27 GiB/s），TCP 服务端流预编码/批量与客户端流各口径、IPC 各流式口径达到 ≥500 MB/s 阶段线（TCP 服务端流逐消息 ~307 MiB/s ≈322 MB/s 仍低于 500 MB/s，已列入偏差 waiver，不宣称达标）；内存：空闲端点 TCP ~14.7 KB、IPC ~171.5 KB（均 <256 KB），IPC 活跃 slot ~4.149 MB（确定性 9 并发 hold 采样，紧贴 4 MiB 门禁），空闲 CPU ~0.00–0.66%，每调用总堆分配 TCP ~14.63 次 / IPC ~16.04 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁；`scripts/bench_gate.py` 除相对基线回归外还显式校验 PRD 6.1 绝对目标、编解码相对 fh_data 的 80% 基线以及缺失/损坏基线（`BENCHMARKS.md` §4.1 记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注），并在 pull request 上运行。
 
 ### 6.2 安全与鲁棒性
 
@@ -458,7 +459,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 |---|---|---|
 | AC-01 | 服务契约 | 使用 trait 宏与手写分发两种方式各实现一个服务；类型错误在编译期报错（含 trybuild 宏编译失败反例：缺失 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型、非法返回类型、非法属性、保留路由名）；方法注册与分发正确。 |
 | AC-02 | 四种调用模式 | 一元、服务端流、客户端流、双向流示例全部可运行并通过功能测试；流式背压行为符合 BR-03。 |
-| AC-03 | 编解码 | 往返等价、确定性输出、零拷贝访问通过测试；decode 热路径分配由 `tests/decode_alloc.rs` 计数分配器直接断言（标量 i64 0 次、String 仅结果 1 次、典型小对象 `Doc::decode` 2 次、预持有 `Bytes` 的 `DocBuf::decode_owned` 3 次校验表分配且载荷零拷贝），并与零拷贝引用区间断言及 `alloc_probe` 调用级总分配门禁（TCP ≤15 / IPC ≤20，当前 ~14.6 / ~12.0）共同验证。 |
+| AC-03 | 编解码 | 往返等价、确定性输出、零拷贝访问通过测试；decode 热路径分配由 `tests/decode_alloc.rs` 计数分配器直接断言（标量 i64 0 次、String 仅结果 1 次、典型小对象 `Doc::decode` 2 次、预持有 `Bytes` 的 `DocBuf::decode_owned` 3 次校验表分配且载荷零拷贝），并与零拷贝引用区间断言及 `alloc_probe` 调用级总分配门禁（TCP ≤15 / IPC ≤20，当前 ~14.6 / ~16.0）共同验证。 |
 | AC-04 | 错误与状态码 | gRPC 1–16 全部标准状态码可通过业务错误构造、跨双传输传播并保留未知原始码；应用错误详情可还原。 |
 | AC-05 | 超时与取消 | 截止时间到期返回 `DeadlineExceeded`；客户端取消后服务端处理器在限定时间内感知并释放资源。 |
 | AC-06 | 传输与连接 | TCP 下多并发 RPC 共享单连接，在连接级接收窗口充足时互不阻塞（单流背压不阻塞其他流）；IPC 下慢调用不影响其他调用；对端不可达返回 `Unavailable`；断线后按策略重连；IPC 进程退出后服务端资源释放。 |
@@ -574,6 +575,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.24 | 2026-12-17 | 阶段 D（生态与体验）同步：新增可选独立 crate `fh_rpc_ext`（断路器失败率/连续失败阈值、半开探测、并发/速率限制、全局重试预算与 `ResilientClient` 重试联动；不修改核心 API）与 `fh_rpc_typed`（基于 serde/fh_data FhBin v2 的 `Typed<T>` 强类型消息，嵌套结构/枚举/Option 往返与 `DocBuf` 透明互转（复用 FhBin 字节，非零分配））；新增核心只读内省 `Server::services`/`Server::diagnostics` 与 `Client::diagnostics`（仅注册/端点摘要，不暴露 Preamble/TraceContext/私有字段、无元数据通道）；新增 OTel/Prometheus 指标导出、内省与横切包装 cookbook 示例及 `docs/COOKBOOK.md`；`#[fh_rpc::service]` 新增方法级 `idempotent`/`default_deadline_ms`/`compression` 属性并补齐 trybuild 正反例与 doctest 编译校验。核心公共边界不变（无元数据/拦截器/TLS/鉴权/IDL）。对应 DESIGN v1.23。 |
 | v1.25 | 2026-12-17 | 阶段 E（1.0 稳定化与可靠性加固）同步：1.0.0-rc.1 版本与 tag；故障注入矩阵（服务端流中 SIGKILL、客户端进程崩溃、半开连接、慢消费者背压恢复、IPC 槽位复用取消/超时交错、`max_inbox_publishers` 边界、随机交错信用/slot 池属性测试）与长稳示例 `examples/soak.rs`；只读公共 API 快照锁 `api/*.api` 与 `scripts/api_snapshot.py`、SemVer/弃用策略、发布检查清单（`docs/RELEASE.md`）、覆盖率基线与 CI 作业（`docs/COVERAGE.md`，行 76.92%）及 IPC 共享内存权限隔离部署说明（`docs/DEPLOYMENT.md`，不含 TLS 方案）；Windows 评估记录；新增 `quickstart`/`retry_and_transport` 示例与 README 快速开始编译校验测试；核心公共 API 边界、线协议与依赖清单不变；`fh_data` 本地路径+版本依赖约束下提供 1.0.0-rc.1 源码发布包脚本与宏 crate 独立打包。对应 DESIGN v1.24。 |
 | v1.26 | 2026-12-17 | 第五轮全量评审 19 项整改同步：修复一元大请求（>流窗口）服务端早退时的双向流死锁与 STOP_SENDING 接收中断；协议版本升至 2 显式版本化压缩能力；解压受接收窗口约束且移出全局锁、zstd 窗口限制；IPC 低借用上限、COMPRESSED 标志拒绝、控制码全空间与迟到样本忽略；重试/wait_for_ready 默认截止时间与预算/幂等/来源校验、本地错误不计端点失败；OutlierEjection 过滤应用错误并半开单探针；流式结果观测与 wait_for_ready；resolver 截止时间/取消、端点退役与连接自动关闭、诊断作用域与健康缓存修正、关闭 active_calls 门控；宏生命周期与接收者借用修复；fuzz 入口与 API 快照字段/变体锁；文档/基准/DEV_PLAN 一致性修正与覆盖率 CI 对齐。对应 DESIGN v1.25。 |
+| v1.27 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 流式按有效 `max_borrowed_samples` 自适应复制并释放共享内存样本（含服务实际静态配置不一致场景），修正 STATUS 后尾帧检测、early reject/queue=1 信用归还与远端 FIN 感知；响应 PREAMBLE 畸形/类型错误唤醒挂起流式调用；解压输出纳入连接级接收内存预算，zstd 窗口超限归类 `ResourceExhausted`；重试/LB 探针令牌租约、旧结果隔离、端点移除清理、远端响应重置被动失败；默认截止时间校验与流式/流式重试总预算执行、关闭感知等待、选择器本地配置错误不触发重试/剔除；扩展韧性层有界窗口、中性计数、半开探针与令牌预算/限流时钟修正；协议细节集中 reset 映射、响应流 Uni 校验、STATUS 失败兜底、尾帧 RESET 与 STOP_SENDING 修正、健康检查精确跳过、messages_sent 成功计数与 resolver 端点池清理；宏 `'_` 生命周期独立展开；文档、基准、脚本与测试门禁一致性修正。对应 DESIGN v1.26。 |
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

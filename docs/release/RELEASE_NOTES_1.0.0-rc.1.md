@@ -29,6 +29,6 @@ fh_rpc 是一个纯 Rust、无 IDL 的 RPC 框架：同主机使用 iceoryx2 共
 
 - 性能目标与偏差记录于 `docs/BENCHMARKS.md §3.6`：TCP 单连接顺序延迟/吞吐与活跃 slot/每调用分配结构性目标尚未全部达到，保留显式 waiver。
 - Windows 未纳入 CI 矩阵；`ipc` feature 在 Windows 上的可用性依赖 iceoryx2 上游，建议关闭 `ipc` 仅使用 TCP 并自行验证。
-- 覆盖率基线机制已建立，数值由 CI `coverage` 作业填充（见 `docs/COVERAGE.md`）。
+- 覆盖率基线机制已建立，本地记录的 rc.1 基线数值见 `docs/COVERAGE.md`（CI `coverage` 作业按平台复测）。
 
 完整校验步骤与打包说明见 `docs/RELEASE.md`。

@@ -577,6 +577,54 @@ struct SharedState {
     pending_pings: u32,
 }
 
+struct DecompressionBudget {
+    limit: usize,
+    inflight: AtomicUsize,
+}
+
+impl DecompressionBudget {
+    fn try_reserve(&self, want: usize) -> Option<usize> {
+        loop {
+            let cur = self.inflight.load(Ordering::Acquire);
+            let avail = self.limit.saturating_sub(cur);
+            if avail == 0 || want == 0 {
+                return None;
+            }
+            let reserve = want.min(avail);
+            if self
+                .inflight
+                .compare_exchange(cur, cur + reserve, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(reserve);
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.inflight.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+struct DecompressedOwner {
+    data: Vec<u8>,
+    budget: Arc<DecompressionBudget>,
+}
+
+impl AsRef<[u8]> for DecompressedOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for DecompressedOwner {
+    fn drop(&mut self) {
+        self.budget.release(self.data.len());
+    }
+}
+
 struct MuxConn {
     state: Mutex<SharedState>,
     closed_flag: AtomicBool,
@@ -594,6 +642,7 @@ struct MuxConn {
     compression_threshold: usize,
     is_client: bool,
     handle_refs: AtomicUsize,
+    decompression_budget: Arc<DecompressionBudget>,
 }
 
 impl MuxConn {
@@ -686,22 +735,62 @@ impl MuxConn {
             }
         }
         .min(max_window_payload);
-        let payload = proto::compression::decompress(algorithm, &frame.payload, max_output)
-            .map_err(|e| match e {
-                proto::compression::CompressionError::TooLarge { .. } => {
-                    RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
-                        .with_message(e.message())
-                }
-                other => RpcError::new(StatusCode::Internal, Origin::Transport)
-                    .with_message(other.message()),
-            })?;
+        if max_output == 0 {
+            return Err(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("decompressed payload exceeds receive window"),
+            );
+        }
+        // Reserve the maximum possible decompressed size against the
+        // connection-level memory budget before allocating. The reservation is
+        // shrunk to the actual output size (and released when the payload's
+        // Bytes owner is dropped), so live decompressed payloads across all
+        // streams on this connection cannot exceed conn_recv_window.
+        let Some(reserved) = self.decompression_budget.try_reserve(max_output) else {
+            return Err(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("decompressed payload exceeds connection receive window budget"),
+            );
+        };
+        let payload = match proto::compression::decompress(algorithm, &frame.payload, reserved) {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.decompression_budget.release(reserved);
+                return Err(match e {
+                    proto::compression::CompressionError::TooLarge { .. } => {
+                        RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                            .with_message(e.message())
+                    }
+                    other => RpcError::new(StatusCode::Internal, Origin::Transport)
+                        .with_message(other.message()),
+                });
+            }
+        };
         if frame.ty == FrameType::Message.as_u8() && payload.len() > limits.max_message_size {
+            self.decompression_budget.release(reserved);
             return Err(
                 RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
                     .with_message("decompressed message exceeds max_message_size"),
             );
         }
-        Ok(Frame::new(frame.ty, 0, Bytes::from(payload)))
+        if payload.len() > reserved {
+            self.decompression_budget.release(reserved);
+            return Err(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Transport)
+                    .with_message("decompressed payload exceeds reservation"),
+            );
+        }
+        let actual = payload.len();
+        self.decompression_budget.release(reserved - actual);
+        if actual == 0 {
+            self.decompression_budget.release(actual);
+            return Ok(Frame::new(frame.ty, 0, Bytes::new()));
+        }
+        let owner = DecompressedOwner {
+            data: payload,
+            budget: Arc::clone(&self.decompression_budget),
+        };
+        Ok(Frame::new(frame.ty, 0, Bytes::from_owner(owner)))
     }
 
     fn is_closed(&self) -> bool {
@@ -1801,6 +1890,10 @@ impl MuxConnection {
             compression_threshold,
             is_client,
             handle_refs: AtomicUsize::new(1),
+            decompression_budget: Arc::new(DecompressionBudget {
+                limit: local.conn_recv_window as usize,
+                inflight: AtomicUsize::new(0),
+            }),
         });
         let write_timeout = local.write_timeout;
         let reader_conn = Arc::clone(&inner);
@@ -1854,6 +1947,15 @@ impl MuxConnection {
         kind: StreamKind,
         drop_code: Option<Arc<AtomicU32>>,
     ) -> Result<Arc<MuxStream>, RpcError> {
+        self.open_stream_with_policy(kind, drop_code, None).await
+    }
+
+    pub(crate) async fn open_stream_with_policy(
+        &self,
+        kind: StreamKind,
+        drop_code: Option<Arc<AtomicU32>>,
+        drop_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Arc<MuxStream>, RpcError> {
         let _open_guard = self.inner.open_lock.lock().await;
         let id = allocate_stream(&self.inner, kind)?;
         let mut open_guard = OpenStreamGuard::new(Arc::clone(&self.inner), id);
@@ -1877,6 +1979,7 @@ impl MuxConnection {
             local_initiator: true,
             released: AtomicBool::new(false),
             drop_code,
+            drop_deadline,
         }))
     }
 
@@ -1904,6 +2007,7 @@ impl MuxConnection {
             local_initiator: true,
             released: AtomicBool::new(false),
             drop_code: None,
+            drop_deadline: None,
         });
         let total: usize = payload_frames
             .iter()
@@ -2050,22 +2154,24 @@ impl MuxConnection {
     /// stream plus a receiver for the write-completion ack. The caller can
     /// attach cancellation before awaiting the ack; the writer task still
     /// completes the queued write even if the waiting future is dropped.
-    pub(crate) async fn open_stream_batch_split<const N: usize>(
+    pub(crate) async fn open_stream_batch_split_with_drop_code<const N: usize>(
         &self,
         kind: StreamKind,
         payload_frames: [Bytes; N],
         finish: bool,
+        drop_code: Option<Arc<AtomicU32>>,
     ) -> Result<OpenBatch<N>, RpcError> {
-        self.open_stream_batch_split_with_drop_code(kind, payload_frames, finish, None)
+        self.open_stream_batch_split_with_policy(kind, payload_frames, finish, drop_code, None)
             .await
     }
 
-    pub(crate) async fn open_stream_batch_split_with_drop_code<const N: usize>(
+    pub(crate) async fn open_stream_batch_split_with_policy<const N: usize>(
         &self,
         kind: StreamKind,
         mut payload_frames: [Bytes; N],
         finish: bool,
         drop_code: Option<Arc<AtomicU32>>,
+        drop_deadline: Option<tokio::time::Instant>,
     ) -> Result<OpenBatch<N>, RpcError> {
         if self.inner.compression.is_some() {
             for frame in payload_frames.iter_mut() {
@@ -2112,6 +2218,7 @@ impl MuxConnection {
             local_initiator: true,
             released: AtomicBool::new(false),
             drop_code,
+            drop_deadline,
         });
         let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
         let use_small = non_empty + 1 + usize::from(finish) <= SMALL_FRAMES
@@ -2417,6 +2524,7 @@ pub struct MuxStream {
     local_initiator: bool,
     released: AtomicBool,
     drop_code: Option<Arc<AtomicU32>>,
+    drop_deadline: Option<tokio::time::Instant>,
 }
 
 impl std::fmt::Debug for MuxStream {
@@ -3074,7 +3182,7 @@ impl MuxStream {
                     return Err(RpcError::new(StatusCode::Internal, Origin::Transport)
                         .with_message("stream no longer exists"));
                 };
-                if let Some(code) = stream.reset {
+                if let Some(code) = stream.reset.or(stream.stop_sending) {
                     return Err(RpcError::from_reset_code(code));
                 }
                 if stream.local_fin {
@@ -3566,7 +3674,16 @@ impl Drop for MuxStream {
                         .reset
                         .or(stream.stop_sending)
                         .or_else(|| self.drop_code.as_ref().map(|c| c.load(Ordering::Acquire)))
-                        .unwrap_or(proto::reset_code::CANCELLED);
+                        .unwrap_or_else(|| {
+                            if self
+                                .drop_deadline
+                                .is_some_and(|d| tokio::time::Instant::now() >= d)
+                            {
+                                proto::reset_code::DEADLINE_EXCEEDED
+                            } else {
+                                proto::reset_code::CANCELLED
+                            }
+                        });
                     drop_code_value = code;
                     stream.reset = Some(code);
                 }
@@ -3894,6 +4011,7 @@ async fn handle_inbound_frame(
                     local_initiator: false,
                     released: AtomicBool::new(false),
                     drop_code: None,
+                    drop_deadline: None,
                 });
                 for w in wakers.drain(..) {
                     w.wake();

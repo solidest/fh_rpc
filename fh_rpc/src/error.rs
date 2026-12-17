@@ -120,6 +120,7 @@ pub struct RpcError {
     message: Option<Arc<str>>,
     detail: Option<Bytes>,
     origin: Origin,
+    pre_send: bool,
 }
 
 // Compile-time size guard: the error stays compact on the hot path.
@@ -136,6 +137,7 @@ impl RpcError {
             message: None,
             detail: None,
             origin,
+            pre_send: false,
         }
     }
 
@@ -147,6 +149,7 @@ impl RpcError {
             message: None,
             detail: None,
             origin,
+            pre_send: false,
         }
     }
 
@@ -180,6 +183,7 @@ impl RpcError {
             message,
             detail,
             origin: Origin::Remote,
+            pre_send: false,
         }
     }
 
@@ -253,6 +257,18 @@ impl RpcError {
         self.origin
     }
 
+    /// True when this error was produced before any request bytes could have
+    /// been delivered to a remote handler (safe for wait_for_ready retries).
+    #[doc(hidden)]
+    pub fn is_pre_send(&self) -> bool {
+        self.pre_send
+    }
+
+    pub(crate) fn mark_pre_send(mut self) -> Self {
+        self.pre_send = true;
+        self
+    }
+
     /// Application detail bytes (FhBin v2 document), if present.
     pub fn detail_bytes(&self) -> Option<&Bytes> {
         self.detail.as_ref()
@@ -286,6 +302,7 @@ impl RpcError {
                 message: None,
                 detail: None,
                 origin: Origin::Transport,
+                pre_send: false,
             },
         }
     }

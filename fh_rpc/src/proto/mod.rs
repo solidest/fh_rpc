@@ -122,17 +122,21 @@ impl ProtoError {
     /// Reset error code to use when this protocol error aborts a logical stream.
     pub fn reset_code(&self) -> u32 {
         match self {
-            ProtoError::TooLarge { .. } => reset_code::MESSAGE_TOO_LARGE,
+            ProtoError::TooLarge { .. } | ProtoError::PreambleTooLarge { .. } => {
+                reset_code::MESSAGE_TOO_LARGE
+            }
+            ProtoError::UnsupportedVersion(_) | ProtoError::UnknownMode(_) => {
+                reset_code::UNIMPLEMENTED
+            }
             _ => reset_code::PROTOCOL_ERROR,
         }
     }
 }
 
-/// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
-/// or abort a stream.
-pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
+/// Single centralized status-code -> reset-code mapping (DESIGN 6.6).
+pub fn reset_code_for_status(code: crate::error::StatusCode) -> u32 {
     use crate::error::StatusCode;
-    match err.code() {
+    match code {
         StatusCode::Cancelled => reset_code::CANCELLED,
         StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
         StatusCode::ResourceExhausted => reset_code::REFUSED,
@@ -141,4 +145,10 @@ pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
         StatusCode::Unavailable => reset_code::INTERNAL,
         _ => reset_code::PROTOCOL_ERROR,
     }
+}
+
+/// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
+/// or abort a stream.
+pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
+    reset_code_for_status(err.code())
 }

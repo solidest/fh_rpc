@@ -62,7 +62,7 @@ cargo run -p fh_rpc --example metrics --all-features
 - `ConcurrencyLimiter`：信号量限流；`acquire().await` 等待许可，`try_acquire()` 立即返回 `ResourceExhausted`；许可 drop 自动释放。
 - `RateLimiter`：令牌桶；`try_acquire_at(now)` 可确定性测试，`acquire().await` 异步等待。
 - `RetryBudget`：全局重试令牌桶，每次重试消耗 1 token，成功调用按 `refill_per_success` 补充，防止重试风暴。
-- `ResilientClient`：包装 `ClientHandle` 的一元调用入口，按 `断路器 → 速率限制 → 并发许可` 顺序准入，并在内部执行重试循环：只在 `opts.idempotent == true`（可通过 `#[fh_rpc(idempotent)]` 方法属性自动设置）且有 `RetryPolicy` 时重试，调用内部 handle 时清除幂等/重试/`wait_for_ready` 标记避免双重重试；重试前检查 `RetryBudget`，遵守 `RetryPolicy.total_budget`、调用截止时间、取消令牌和指数退避；断路器的成功/失败按整次调用结果记录（含重试）。
+- `ResilientClient`：包装 `ClientHandle` 的一元调用入口，按 `断路器 → 速率限制 → 并发许可` 顺序准入，并在内部执行重试循环：只在 `opts.idempotent == true` 且有 `RetryPolicy` 时重试（`#[fh_rpc(idempotent)]` 仅设置核心生成 stub 的默认 `CallOptions`；`ResilientClient` 调用需由调用方显式传入 `CallOptions::default().with_idempotent(true)`），调用内部 handle 时清除幂等/重试/`wait_for_ready` 标记避免双重重试；重试前检查 `RetryBudget`，遵守 `RetryPolicy.total_budget`、调用截止时间、取消令牌和指数退避；断路器的成功/失败按整次调用结果记录（含重试）。
 
 ```bash
 cargo test --manifest-path fh_rpc_ext/Cargo.toml

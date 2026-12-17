@@ -658,6 +658,9 @@ pub fn validate_client_config(cfg: &ClientConfig) -> Result<(), ConfigError> {
         }
     }
     check_duration("connect_timeout", cfg.connect_timeout)?;
+    if let Some(default_deadline) = cfg.default_deadline {
+        check_duration("default_deadline", default_deadline)?;
+    }
     if let Some(retry) = &cfg.retry {
         validate_retry_policy(retry)?;
     }

@@ -148,9 +148,9 @@ def main() -> int:
         "BENCHMARKS DESIGN version",
     ).group(1)
     check_all_equal([("BENCHMARKS", design_heading)], design_version, "DESIGN")
-    require_match(
-        r"^\|\s*报告版本\s*\|\s*\d+\.\d+", benchmarks, "BENCHMARKS report version"
-    )
+    bench_version = require_match(
+        r"^\|\s*报告版本\s*\|\s*(\d+\.\d+)", benchmarks, "BENCHMARKS report version"
+    ).group(1)
 
     # DEV_PLAN must reference the current baseline versions (stage/plan drift).
     if f"PRD.md`（v{prd_version}）" not in dev_plan or f"DESIGN.md`（v{design_version}）" not in dev_plan:
@@ -158,8 +158,11 @@ def main() -> int:
             "DEV_PLAN.md does not reference current baseline versions "
             f"(PRD v{prd_version} / DESIGN v{design_version})"
         )
-    if f"BENCHMARKS.md`（" not in dev_plan:
-        fail("DEV_PLAN.md does not reference BENCHMARKS.md version")
+    if f"BENCHMARKS.md`（{bench_version}）" not in dev_plan:
+        fail(
+            "DEV_PLAN.md does not reference current BENCHMARKS version "
+            f"(expected 6.x = {bench_version})"
+        )
 
     # Latest CHANGELOG section should record the synchronized versions.
     latest_section = changelog.split("\n### ", 2)[1] if "\n### " in changelog else changelog
@@ -171,7 +174,7 @@ def main() -> int:
 
     print(
         "check_docs: OK "
-        f"(PRD v{prd_version}, DESIGN v{design_version}, "
+        f"(PRD v{prd_version}, DESIGN v{design_version}, BENCHMARKS {bench_version}, "
         f"{len(prd_revs)} PRD revisions, {len(design_revs)} DESIGN revisions)"
     )
     return 0

@@ -45,10 +45,10 @@ impl DeviceControl for Device {
         Ok(a + 1)
     }
 
-    async fn status_stream<'a>(
+    async fn status_stream<'a, 'b>(
         &self,
         req: Doc<'a>,
-        tx: ResponseSink<Doc<'a>>,
+        tx: ResponseSink<Doc<'b>>,
     ) -> Result<(), RpcError> {
         tx.send(&req).await?;
         tx.send(&req).await?;
@@ -63,10 +63,10 @@ impl DeviceControl for Device {
         Ok(out)
     }
 
-    async fn bidi<'a>(
+    async fn bidi<'a, 'b>(
         &self,
         mut req: RequestStream<Doc<'a>>,
-        tx: ResponseSink<Doc<'a>>,
+        tx: ResponseSink<Doc<'b>>,
     ) -> Result<(), RpcError> {
         while let Some(msg) = req.next().await {
             let doc = msg?;

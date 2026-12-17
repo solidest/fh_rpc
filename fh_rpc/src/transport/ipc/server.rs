@@ -26,10 +26,10 @@ use super::{
     create_service, create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
     encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
     parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes,
-    send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind, ControlMessage,
-    ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState,
-    IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, OrderedControlQueue, PollWaiter,
-    ReceivedFrame, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    send_stream_frame_bytes, send_stream_frame_parts, service_borrow_limit, ChannelSlot,
+    ControlKind, ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery,
+    FrameKind, IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber,
+    OrderedControlQueue, PollWaiter, ReceivedFrame, ENVELOPE_MAGIC, ENVELOPE_VERSION,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -454,6 +454,7 @@ struct ServerSlotCore {
     max_message_size: usize,
     sample_payload_limit: usize,
     max_borrowed_samples: usize,
+    req_borrow_count: Arc<AtomicUsize>,
     current: Mutex<Option<Arc<ServerCallControl>>>,
     control_pool: Mutex<Vec<Arc<ServerCallControl>>>,
     closed: AtomicBool,
@@ -533,6 +534,7 @@ async fn accept_channel(
         shared.config.max_message_size,
         shared.config.max_status_detail_size,
     );
+    let req_max_borrowed = service_borrow_limit(&req_factory);
     let core = Arc::new(ServerSlotCore {
         client_id: discovery.client_instance_id,
         req_sub,
@@ -544,7 +546,8 @@ async fn accept_channel(
         limits,
         max_message_size: shared.config.max_message_size,
         sample_payload_limit,
-        max_borrowed_samples: config.max_borrowed_samples,
+        max_borrowed_samples: req_max_borrowed,
+        req_borrow_count: Arc::new(AtomicUsize::new(0)),
         current: Mutex::new(None),
         control_pool: Mutex::new(Vec::new()),
         closed: AtomicBool::new(false),
@@ -736,7 +739,8 @@ async fn wait_next_first_frame(
                     raw,
                     &core.limits,
                     core.sample_payload_limit,
-                    None,
+                    Some(Arc::clone(&core.req_borrow_count)),
+                    Some(core.max_borrowed_samples),
                 ) {
                     Ok(f) => f,
                     Err(e) => {
@@ -1174,7 +1178,8 @@ impl IpcServerBackend {
                             raw,
                             &self.core.limits,
                             self.core.sample_payload_limit,
-                            None,
+                            Some(Arc::clone(&self.core.req_borrow_count)),
+                            Some(self.core.max_borrowed_samples),
                         ) {
                             Ok(frame) => return Ok(Some(frame)),
                             Err(e) => {
@@ -1453,13 +1458,31 @@ impl IpcServerBackend {
 
     pub(crate) async fn send_fin_control(&self) {
         let _ = self.send_control(ControlMessage::fin()).await;
+        self.finish_request_side();
+    }
+
+    /// Flush request credits for consumed/queued request samples and drain
+    /// samples left in the request queue after an early handler/rejection so
+    /// the client is not left blocked on request credit and no stale samples
+    /// remain for the next call on this slot.
+    fn finish_request_side(&self) {
+        // Flush consumed-sample request credit. Do not receive/drain the
+        // request subscriber here: the next call on a reused slot may already
+        // have published its PREAMBLE, and wait_next_first_frame safely
+        // discards stale non-PREAMBLE frames belonging to the previous call.
+        let pending = self.call.pending_req_credit.swap(0, Ordering::AcqRel);
+        if pending > 0 {
+            self.send_control_sync(ControlMessage::credit(pending));
+        }
     }
 
     pub(crate) fn reset_code(&self) -> Option<u32> {
         self.call.ctl_state.error()
     }
 
-    pub(crate) async fn cleanup(&self) {}
+    pub(crate) async fn cleanup(&self) {
+        self.finish_request_side();
+    }
 
     pub(crate) async fn abort_response(&self, code: u32) {
         self.send_control_sync(ControlMessage::stop_sending(code));

@@ -51,6 +51,33 @@ pub trait LoadBalancer: Send + Sync {
 
     /// Optional observability hook invoked after a call completes.
     fn on_result(&self, _endpoint: &EndpointEntry, _result: &CallOutcome) {}
+
+    /// Key-aware selection returning an opaque probe token used to correlate
+    /// half-open probe outcomes. Defaults to `pick_keyed` with token 0.
+    #[doc(hidden)]
+    fn pick_keyed_with_token(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<(Arc<EndpointEntry>, u64)> {
+        self.pick_keyed(endpoints, key).map(|e| (e, 0))
+    }
+
+    /// Correlate an outcome with the token returned by
+    /// `pick_keyed_with_token`.
+    #[doc(hidden)]
+    fn on_result_with_token(&self, endpoint: &EndpointEntry, result: &CallOutcome, _token: u64) {
+        self.on_result(endpoint, result);
+    }
+
+    /// Release probe/admission state associated with an endpoint removed from
+    /// the client's resolver cache.
+    fn on_endpoint_removed(&self, _addr: SocketAddr) {}
+
+    /// A local/non-endpoint error occurred after selecting `endpoint` with
+    /// `token`: release half-open probe state without changing health counts.
+    #[doc(hidden)]
+    fn on_local_error(&self, _endpoint: &EndpointEntry, _token: u64) {}
 }
 
 /// Round-robin strategy with an atomic cursor.
@@ -278,14 +305,6 @@ impl Default for OutlierEjectionConfig {
     }
 }
 
-#[derive(Debug, Default)]
-struct EjectState {
-    consecutive: u32,
-    ejections: u32,
-    ejected_until: Option<Instant>,
-    probe_in_flight: bool,
-}
-
 fn is_ejection_failure_code(code: StatusCode) -> bool {
     matches!(
         code,
@@ -297,15 +316,30 @@ fn is_ejection_failure_code(code: StatusCode) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProbeState {
+    token: u64,
+    started: Instant,
+}
+
+#[derive(Debug, Default)]
+struct EjectState {
+    consecutive: u32,
+    ejections: u32,
+    ejected_until: Option<Instant>,
+    probe: Option<ProbeState>,
+}
+
 /// Outlier ejection wrapper: consecutive failures eject an endpoint for an
-/// exponentially increasing cooldown; once the cooldown expires the endpoint
-/// is eligible again (half-open), and a success resets its state. If every
-/// candidate is currently ejected, the full set is offered as a fallback so a
-/// transient total outage remains recoverable.
+/// exponentially increasing cooldown; after the cooldown expires one half-open
+/// probe is admitted (identified by a token so late/non-probe outcomes cannot
+/// corrupt probe accounting). A success resets state; a failed probe
+/// immediately re-ejects with a longer cooldown.
 pub struct OutlierEjection {
     config: OutlierEjectionConfig,
     inner: Arc<dyn LoadBalancer>,
     state: Mutex<HashMap<SocketAddr, EjectState>>,
+    next_token: AtomicU64,
 }
 
 impl OutlierEjection {
@@ -314,6 +348,7 @@ impl OutlierEjection {
             config,
             inner,
             state: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(1),
         }
     }
 
@@ -323,6 +358,25 @@ impl OutlierEjection {
         let max_ms = self.config.max_ejection.as_secs_f64() * 1000.0;
         let ms = (base_ms * 2f64.powi(shift as i32)).min(max_ms).max(0.0);
         Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(self.config.max_ejection)
+    }
+
+    fn probe_lease(&self) -> Duration {
+        self.config.max_ejection.max(self.config.base_ejection)
+    }
+
+    fn probe_active(state: &EjectState, now: Instant, lease: Duration) -> bool {
+        state
+            .probe
+            .is_some_and(|p| now.saturating_duration_since(p.started) < lease)
+    }
+
+    fn next_token(&self) -> u64 {
+        loop {
+            let t = self.next_token.fetch_add(1, Ordering::Relaxed);
+            if t != 0 {
+                return t;
+            }
+        }
     }
 
     pub fn is_ejected(&self, addr: SocketAddr) -> bool {
@@ -337,6 +391,91 @@ impl OutlierEjection {
             .is_some_and(|until| now < until)
     }
 
+    /// Record a result with an explicit clock and probe token (tests use
+    /// deterministic timestamps). Token 0 is the legacy/direct-call path.
+    pub(crate) fn on_result_token_at(
+        &self,
+        endpoint: &EndpointEntry,
+        result: &CallOutcome,
+        token: u64,
+        now: Instant,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.entry(endpoint.addr()).or_default();
+        let lease = self.probe_lease();
+        if state
+            .probe
+            .is_some_and(|p| now.saturating_duration_since(p.started) >= lease)
+        {
+            state.probe = None;
+        }
+        let probe_token = state.probe.map(|p| p.token);
+        let is_probe = probe_token.is_some_and(|t| t == token);
+        if !result.success {
+            if matches!(
+                result.code,
+                StatusCode::Cancelled | StatusCode::DeadlineExceeded
+            ) {
+                // Inconclusive: release only a matching probe slot so another
+                // probe can run; never let another call's cancellation clear it.
+                if is_probe {
+                    state.probe = None;
+                }
+                return;
+            }
+            if !is_ejection_failure_code(result.code) {
+                // Reachable application response. Ignore stale non-probe
+                // outcomes while a half-open probe is outstanding.
+                if state.probe.is_some() && !is_probe {
+                    return;
+                }
+                *state = EjectState::default();
+                return;
+            }
+            // Endpoint failure.
+            if state.probe.is_some() {
+                if is_probe {
+                    state.probe = None;
+                    state.consecutive = 0;
+                    state.ejections = state.ejections.saturating_add(1);
+                    let cd = self.cooldown(state.ejections);
+                    state.ejected_until = now.checked_add(cd);
+                }
+                return;
+            }
+            if state.ejected_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if state.ejected_until.is_some_and(|until| now >= until) {
+                // Expired cooldown without a fresh probe token: only legacy
+                // direct callers (token 0) treat this as a failed probe;
+                // stale client calls from before ejection are ignored.
+                if token == 0 {
+                    state.consecutive = 0;
+                    state.ejections = state.ejections.saturating_add(1);
+                    let cd = self.cooldown(state.ejections);
+                    state.ejected_until = now.checked_add(cd);
+                }
+                return;
+            }
+            state.consecutive = state.consecutive.saturating_add(1);
+            if state.consecutive >= self.config.consecutive_failures.max(1) {
+                state.consecutive = 0;
+                state.ejections = state.ejections.saturating_add(1);
+                let cd = self.cooldown(state.ejections);
+                state.ejected_until = now.checked_add(cd);
+                state.probe = None;
+            }
+            return;
+        }
+        // Success resets state, except a stale non-probe success while a
+        // half-open probe is outstanding must not clear the probe.
+        if state.probe.is_some() && !is_probe {
+            return;
+        }
+        *state = EjectState::default();
+    }
+
     /// Record a result with an explicit clock (tests use deterministic times).
     pub(crate) fn on_result_at(
         &self,
@@ -344,56 +483,33 @@ impl OutlierEjection {
         result: &CallOutcome,
         now: Instant,
     ) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.entry(endpoint.addr()).or_default();
-        if result.success {
-            *state = EjectState::default();
-            return;
-        }
-        // Client-side cancellations/deadlines are inconclusive: release a
-        // half-open probe slot without changing consecutive failure state.
-        if matches!(
-            result.code,
-            StatusCode::Cancelled | StatusCode::DeadlineExceeded
-        ) {
-            state.probe_in_flight = false;
-            return;
-        }
-        if !is_ejection_failure_code(result.code) {
-            // The endpoint responded with an application-level status; this
-            // proves reachability and must not count as an endpoint failure.
-            *state = EjectState::default();
-            return;
-        }
-        let expired = state.ejected_until.is_some_and(|until| now >= until);
-        if state.probe_in_flight || expired {
-            // A failed half-open probe immediately re-ejects for a longer
-            // cooldown instead of requiring the full threshold again.
-            state.probe_in_flight = false;
-            state.consecutive = 0;
-            state.ejections = state.ejections.saturating_add(1);
-            state.ejected_until = now.checked_add(self.cooldown(state.ejections));
-            return;
-        }
-        state.consecutive = state.consecutive.saturating_add(1);
-        if state.consecutive >= self.config.consecutive_failures.max(1) {
-            state.consecutive = 0;
-            state.ejections = state.ejections.saturating_add(1);
-            state.ejected_until = now.checked_add(self.cooldown(state.ejections));
-            state.probe_in_flight = false;
-        }
+        self.on_result_token_at(endpoint, result, 0, now);
     }
-}
 
-impl OutlierEjection {
     pub(crate) fn pick_keyed_at(
         &self,
         endpoints: &[Arc<EndpointEntry>],
         key: Option<&str>,
         now: Instant,
     ) -> Option<Arc<EndpointEntry>> {
+        self.pick_keyed_token_at(endpoints, key, now, true)
+            .map(|(entry, _)| entry)
+    }
+
+    pub(crate) fn pick_keyed_token_at(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+        now: Instant,
+        legacy_zero_token: bool,
+    ) -> Option<(Arc<EndpointEntry>, u64)> {
+        let lease = self.probe_lease();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let any_probing = guard.values().any(|s| s.probe_in_flight);
+        let any_probing = endpoints.iter().any(|entry| {
+            guard
+                .get(&entry.addr())
+                .is_some_and(|s| Self::probe_active(s, now, lease))
+        });
         let available: Vec<Arc<EndpointEntry>> = endpoints
             .iter()
             .filter(|entry| {
@@ -403,7 +519,7 @@ impl OutlierEjection {
                 match state.ejected_until {
                     None => true,
                     Some(until) if now < until => false,
-                    Some(_) => !state.probe_in_flight,
+                    Some(_) => !Self::probe_active(state, now, lease),
                 }
             })
             .cloned()
@@ -416,12 +532,21 @@ impl OutlierEjection {
         } else {
             self.inner.pick_keyed(&available, key)
         }?;
-        if let Some(state) = guard.get_mut(&picked.addr()) {
-            if state.ejected_until.is_some_and(|until| now >= until) {
-                state.probe_in_flight = true;
-            }
+        let token = if legacy_zero_token {
+            0
+        } else {
+            self.next_token()
+        };
+        let state = guard.entry(picked.addr()).or_default();
+        if state.ejected_until.is_some_and(|until| now >= until)
+            && !Self::probe_active(state, now, lease)
+        {
+            state.probe = Some(ProbeState {
+                token,
+                started: now,
+            });
         }
-        Some(picked)
+        Some((picked, token))
     }
 }
 
@@ -438,9 +563,38 @@ impl LoadBalancer for OutlierEjection {
         self.pick_keyed_at(endpoints, key, Instant::now())
     }
 
+    fn pick_keyed_with_token(
+        &self,
+        endpoints: &[Arc<EndpointEntry>],
+        key: Option<&str>,
+    ) -> Option<(Arc<EndpointEntry>, u64)> {
+        self.pick_keyed_token_at(endpoints, key, Instant::now(), false)
+    }
+
     fn on_result(&self, endpoint: &EndpointEntry, result: &CallOutcome) {
         self.on_result_at(endpoint, result, Instant::now());
         self.inner.on_result(endpoint, result);
+    }
+
+    fn on_result_with_token(&self, endpoint: &EndpointEntry, result: &CallOutcome, token: u64) {
+        self.on_result_token_at(endpoint, result, token, Instant::now());
+        self.inner.on_result_with_token(endpoint, result, 0);
+    }
+
+    fn on_endpoint_removed(&self, addr: SocketAddr) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&addr);
+        self.inner.on_endpoint_removed(addr);
+    }
+
+    fn on_local_error(&self, endpoint: &EndpointEntry, token: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get_mut(&endpoint.addr()) {
+            if state.probe.is_some_and(|p| p.token == token) {
+                state.probe = None;
+            }
+        }
+        self.inner.on_local_error(endpoint, 0);
     }
 }
 

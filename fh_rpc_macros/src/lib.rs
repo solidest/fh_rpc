@@ -6,7 +6,7 @@ use syn::visit::{self, Visit};
 use syn::visit_mut::VisitMut;
 use syn::{
     parse_macro_input, Attribute, FnArg, GenericArgument, Ident, ItemTrait, LitStr, PatType,
-    PathArguments, ReturnType, Signature, TraitItem, TraitItemFn, Type,
+    PathArguments, ReturnType, TraitItem, TraitItemFn, Type,
 };
 
 struct ElidedLifetimeDetector {
@@ -44,6 +44,49 @@ impl VisitMut for ElideLifetimes {
     }
 }
 
+struct FreshLifetimes {
+    used: Vec<Ident>,
+    created: Vec<syn::Lifetime>,
+    next: u32,
+}
+
+impl FreshLifetimes {
+    fn with_used(used: Vec<Ident>) -> Self {
+        FreshLifetimes {
+            used,
+            created: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn fresh(&mut self) -> syn::Lifetime {
+        loop {
+            let name = if self.next == 0 {
+                "__fh_rpc_a".to_string()
+            } else {
+                format!("__fh_rpc_a{}", self.next)
+            };
+            self.next = self.next.saturating_add(1);
+            let ident = Ident::new(&name, Span::call_site());
+            if self.used.contains(&ident) {
+                continue;
+            }
+            self.used.push(ident.clone());
+            let lt = syn::Lifetime::new(&format!("'{}", ident), Span::call_site());
+            self.created.push(lt.clone());
+            return lt;
+        }
+    }
+}
+
+impl VisitMut for FreshLifetimes {
+    fn visit_lifetime_mut(&mut self, l: &mut syn::Lifetime) {
+        if l.ident == "_" {
+            *l = self.fresh();
+        }
+    }
+}
+
 fn elide_lifetimes_in_type(ty: &mut Type) {
     let mut e = ElideLifetimes;
     e.visit_type_mut(ty);
@@ -54,21 +97,6 @@ fn replace_lifetimes_in_type(ty: &mut Type, fresh: &Ident) {
         fresh: fresh.clone(),
     };
     r.visit_type_mut(ty);
-}
-
-fn replace_lifetimes_in_sig(sig: &mut Signature, fresh: &syn::Lifetime) {
-    for arg in &mut sig.inputs {
-        match arg {
-            // The receiver lifetime stays elided: binding `&self` to a
-            // method/request lifetime would prevent wrapper/delegating impls
-            // from calling the inner service with a different borrow.
-            FnArg::Receiver(_) => {}
-            FnArg::Typed(pat) => replace_lifetimes_in_type(&mut pat.ty, &fresh.ident),
-        }
-    }
-    if let ReturnType::Type(_, ty) = &mut sig.output {
-        replace_lifetimes_in_type(ty, &fresh.ident);
-    }
 }
 
 fn generic_type_arg(ty: &Type) -> Option<Type> {
@@ -335,37 +363,42 @@ fn parse_method(
         ReturnType::Type(_, ty) => *ty,
         ReturnType::Default => syn::parse_quote!(()),
     };
-    // Detect elided (`'_`) lifetimes in request/response types. Explicit
-    // method lifetimes (including `<'a, 'b>`) are left untouched; every `_`
-    // gets its own fresh lifetime parameter so unrelated explicit lifetimes
-    // are never conflated.
-    let mut detector = ElidedLifetimeDetector { found: false };
-    for arg in &sig.inputs {
+    // Desugar elided (`'_`) lifetimes independently per input type. Each
+    // input placeholder gets its own lifetime parameter, while return-position
+    // placeholders follow Rust elision: with exactly one input lifetime they
+    // reuse it, otherwise each gets a fresh lifetime. Explicit lifetimes are
+    // never rewritten.
+    let mut used: Vec<Ident> = trait_lifetimes.to_vec();
+    used.extend(method_lifetimes.iter().map(|l| l.ident.clone()));
+    let mut elider = FreshLifetimes::with_used(used);
+    for arg in &mut norm.sig.inputs {
         if let FnArg::Typed(pat) = arg {
-            detector.visit_type(&pat.ty);
+            elider.visit_type_mut(&mut pat.ty);
         }
     }
-    if let ReturnType::Type(_, ty) = &sig.output {
-        detector.visit_type(ty);
-    }
+    let mut ret_detector = ElidedLifetimeDetector { found: false };
+    ret_detector.visit_type(&orig_ret);
     let mut orig_ret_for_bound = orig_ret;
-    if detector.found {
-        let mut used: Vec<Ident> = trait_lifetimes.to_vec();
-        used.extend(method_lifetimes.iter().map(|l| l.ident.clone()));
-        let mut fresh_ident = Ident::new("__fh_rpc_a", Span::call_site());
-        let mut suffix = 0u32;
-        while used.contains(&fresh_ident) {
-            suffix += 1;
-            fresh_ident = Ident::new(&format!("__fh_rpc_a{suffix}"), Span::call_site());
+    if ret_detector.found {
+        let total_input_lifetimes = elider.created.len() + method_lifetimes.len();
+        if total_input_lifetimes == 1 {
+            let ident = if let Some(created) = elider.created.first() {
+                created.ident.clone()
+            } else {
+                method_lifetimes[0].ident.clone()
+            };
+            replace_lifetimes_in_type(&mut orig_ret_for_bound, &ident);
+        } else {
+            elider.visit_type_mut(&mut orig_ret_for_bound);
         }
-        let fresh = syn::Lifetime::new(&format!("'{}", fresh_ident), Span::call_site());
-        let lifetime = syn::LifetimeParam::new(fresh.clone());
+    }
+    for lt in &elider.created {
         norm.sig
             .generics
             .params
-            .insert(0, syn::GenericParam::Lifetime(lifetime));
-        replace_lifetimes_in_sig(&mut norm.sig, &fresh);
-        replace_lifetimes_in_type(&mut orig_ret_for_bound, &fresh_ident);
+            .push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(
+                lt.clone(),
+            )));
     }
     // Ensure the future is Send. RPITIT captures the method's lifetime
     // parameters; adding an artificial `+ 'a` bound here would incorrectly

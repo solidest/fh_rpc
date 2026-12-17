@@ -33,13 +33,13 @@ mkdir -p "$STAGE/$NAME"
 for item in Cargo.toml Cargo.lock README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE CLAUDE.md docs scripts api benchmarks fh_rpc fh_rpc_macros fh_rpc_ext fh_rpc_typed fuzz deny.toml rust-toolchain.toml .github; do
   if [ -e "$ROOT/$item" ]; then
     mkdir -p "$STAGE/$NAME/$(dirname "$item")"
-    tar -C "$ROOT" --exclude='target' --exclude='.git' -cf - "$item" | tar -C "$STAGE/$NAME" -xf -
+    tar -C "$ROOT" --exclude='target' --exclude='.git' --exclude='fuzz/target' --exclude='fuzz/corpus' --exclude='fuzz/artifacts' --exclude='__pycache__' --exclude='*.pyc' --exclude='*.profraw' -cf - "$item" | tar -C "$STAGE/$NAME" -xf -
   fi
 done
 # Include the local sibling fh_data dependency when available at ../fh_data.
 if [ -d "$ROOT/../fh_data" ]; then
   mkdir -p "$STAGE/fh_data-src"
-  tar -C "$ROOT/.." --exclude='target' --exclude='.git' --exclude='fuzz/target' --exclude='fuzz/corpus' --exclude='fuzz/artifacts' -cf - fh_data | tar -C "$STAGE/fh_data-src" -xf -
+  tar -C "$ROOT/.." --exclude='target' --exclude='.git' --exclude='fuzz/target' --exclude='fuzz/corpus' --exclude='fuzz/artifacts' --exclude='__pycache__' --exclude='*.pyc' -cf - fh_data | tar -C "$STAGE/fh_data-src" -xf -
   mv "$STAGE/fh_data-src/fh_data" "$STAGE/$NAME/fh_data"
   rmdir "$STAGE/fh_data-src"
   # Adjust the path dependency inside the archive copy to the bundled sibling.

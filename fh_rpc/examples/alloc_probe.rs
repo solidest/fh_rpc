@@ -387,12 +387,19 @@ fn main() {
             .collect();
         println!("{} buckets/call: {}", r.transport, values.join(" | "));
     }
+    let mut missing_slot = false;
     for r in &reports {
         if let Some(bytes) = r.active_slot_bytes {
             println!("slot_mem {} | {}", r.transport, bytes);
+        } else if r.transport == "ipc" {
+            eprintln!("alloc_probe: failed to measure IPC active slot (handlers did not start)");
+            missing_slot = true;
         }
         if let Some(pct_x100) = r.idle_cpu_percent_x100 {
             println!("idle_cpu {} | {:.2}", r.transport, pct_x100 as f64 / 100.0);
         }
+    }
+    if missing_slot {
+        std::process::exit(1);
     }
 }

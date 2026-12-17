@@ -18,4 +18,4 @@ cargo llvm-cov --workspace --all-features --doctests --summary-only
 
 | 版本 | 日期 | 命令 | Lines | Functions | Regions | 备注 |
 |---|---|---|---|---|---|---|
-| 1.0.0-rc.1 | 2026-12-17 | `cargo llvm-cov --workspace --all-features --summary-only`（cargo-llvm-cov 0.9.4，macOS arm64） | 76.92%（6414/27795 行） | 76.12%（427/1788） | 76.78%（4342/18701） | 本地实测基线；CI `coverage` 作业将按平台复测并上传 lcov 与摘要 |
+| 1.0.0-rc.1 | 2026-12-17 | `cargo llvm-cov --workspace --all-features --doctests --summary-only`（cargo-llvm-cov 0.9.4，macOS arm64） | 76.92%（6414/27795 行） | 76.12%（427/1788） | 76.78%（4342/18701） | 本地实测基线；CI `coverage` 作业将按平台复测并上传 lcov 与摘要 |

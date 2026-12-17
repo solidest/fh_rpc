@@ -459,6 +459,24 @@ async fn keepalive_timeout_closes_unresponsive_peer() {
 }
 }
 
+fn dispatch_len(
+    _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    call: fh_rpc::server::ServerCall,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), fh_rpc::RpcError> = async {
+            let msg = call.recv_unary_message().await?;
+            let len = msg.as_slice().len() as i64;
+            call.send_message(&len).await?;
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
 fn dispatch_add(
     _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     call: fh_rpc::server::ServerCall,
@@ -1059,6 +1077,167 @@ async fn compressed_message_and_status_set_flag_and_shrink_wire() {
             510,
         )
         .await;
+    }
+}
+}
+
+#[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_request_compression_and_server_decompression_end_to_end() {
+    use fh_rpc::mux::{
+        MuxFrameHeader, PREFACE_FLAG_COMPRESS_GZIP, PREFACE_FLAG_COMPRESS_ZSTD,
+    };
+    use fh_rpc::{
+        Client, ClientConfig, CompressionAlgorithm, CompressionConfig, TransportMode,
+    };
+
+    #[cfg(feature = "compression-gzip")]
+    let gzip_case = Some((CompressionAlgorithm::Gzip, PREFACE_FLAG_COMPRESS_GZIP));
+    #[cfg(not(feature = "compression-gzip"))]
+    let gzip_case = None;
+    #[cfg(feature = "compression-zstd")]
+    let zstd_case = Some((CompressionAlgorithm::Zstd, PREFACE_FLAG_COMPRESS_ZSTD));
+    #[cfg(not(feature = "compression-zstd"))]
+    let zstd_case = None;
+    let cases: Vec<_> = [gzip_case, zstd_case].into_iter().flatten().collect();
+
+    let big = "abcdefgh".repeat(4096);
+    for (alg, flag) in cases {
+        // 1. Wire assertion: a real client must set FRAME_FLAG_COMPRESSED on
+        // the request MESSAGE frame once the raw peer advertises capability.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big_len = big.len();
+        let raw_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut cp = [0u8; PREFACE_LEN];
+            sock.read_exact(&mut cp).await.unwrap();
+            let cpre = ConnectionPreface::decode(&cp).unwrap();
+            assert_ne!(cpre.flags & flag, 0, "client preface must advertise compression");
+            let mut sp =
+                ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode();
+            sp[6..8].copy_from_slice(&flag.to_le_bytes());
+            sock.write_all(&sp).await.unwrap();
+            let mut stream_bytes: Vec<u8> = Vec::new();
+            let mut found = None;
+            for _ in 0..64 {
+                let mut hdr = [0u8; MUX_FRAME_HEADER_LEN];
+                match tokio::time::timeout(Duration::from_secs(2), sock.read_exact(&mut hdr)).await {
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+                let header = MuxFrameHeader::decode(&hdr).unwrap();
+                header.validate().unwrap();
+                let mut payload = vec![0u8; header.payload_len as usize];
+                if !payload.is_empty() {
+                    sock.read_exact(&mut payload).await.unwrap();
+                }
+                if let Ok(MuxFrame::StreamData { data, .. }) =
+                    MuxFrame::decode_body(&header, &payload)
+                {
+                    stream_bytes.extend_from_slice(&data);
+                    while stream_bytes.len() >= 6 {
+                        let h = FrameHeader::decode(&stream_bytes).unwrap();
+                        let total = 6 + h.len as usize;
+                        if stream_bytes.len() < total {
+                            break;
+                        }
+                        if h.ty == FrameType::Message.as_u8() {
+                            found = Some((h.flags, h.len as usize));
+                            break;
+                        }
+                        stream_bytes.drain(..total);
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let _ = sock.shutdown().await;
+            (found.expect("client did not send a request MESSAGE"), big_len)
+        });
+
+        let resolver = std::sync::Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("Comp", vec![addr]);
+        let mut ccfg = ClientConfig::default();
+        ccfg.transport_mode = TransportMode::Tcp;
+        ccfg.mux.compression = CompressionConfig {
+            enabled: true,
+            algorithm: alg,
+            threshold: 1,
+        };
+        ccfg.resolver = resolver;
+        let client = Client::new(ccfg).await.unwrap();
+        let handle = client.handle();
+        let req_bytes = big.clone().into_bytes();
+        let call = tokio::spawn(async move {
+            handle
+                .call_unary_bytes(
+                    "Comp/len",
+                    req_bytes,
+                    fh_rpc::CallOptions::deadline(Duration::from_secs(3)),
+                )
+                .await
+        });
+        let ((flags, wire_len), orig_len) = tokio::time::timeout(Duration::from_secs(3), raw_task)
+            .await
+            .expect("raw peer timed out")
+            .unwrap();
+        assert_ne!(flags & FRAME_FLAG_COMPRESSED, 0, "request MESSAGE must be compressed");
+        assert!(
+            wire_len < orig_len,
+            "compressed request payload {wire_len} should be smaller than {orig_len}"
+        );
+        let res = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .expect("client call hung after raw peer close")
+            .unwrap();
+        assert!(res.is_err());
+        client.close().await;
+
+        // 2. Real server/client roundtrip: server must decompress the real
+        // client's compressed request and return its original length.
+        let mut scfg = test_server_config();
+        scfg.mux.compression = CompressionConfig {
+            enabled: true,
+            algorithm: alg,
+            threshold: 1,
+        };
+        let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        server
+            .register_descriptor(
+                fh_rpc::ServiceDescriptor::new("Comp", std::sync::Arc::new(()))
+                    .method("len", fh_rpc::CallMode::Unary, dispatch_len),
+            )
+            .unwrap();
+        let resolver = std::sync::Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("Comp", vec![addr]);
+        let mut ccfg = ClientConfig::default();
+        ccfg.transport_mode = TransportMode::Tcp;
+        ccfg.mux.compression = CompressionConfig {
+            enabled: true,
+            algorithm: alg,
+            threshold: 1,
+        };
+        ccfg.resolver = resolver;
+        let client = Client::new(ccfg).await.unwrap();
+        let handle = client.handle();
+        let resp = handle
+            .call_unary_bytes(
+                "Comp/len",
+                big.clone().into_bytes(),
+                fh_rpc::CallOptions::deadline(Duration::from_secs(3)),
+            )
+            .await
+            .unwrap();
+        let got: i64 = fh_rpc::Decode::decode(resp.as_slice()).unwrap();
+        assert_eq!(got, big.len() as i64);
+        client.close().await;
+        server.shutdown().await;
     }
 }
 }

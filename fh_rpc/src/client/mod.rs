@@ -212,6 +212,7 @@ pub(crate) struct ClientInner {
     pub(crate) selector: TransportSelector,
     pub(crate) cache: Mutex<HashMap<String, CachedEndpoints>>,
     pub(crate) closed: AtomicBool,
+    pub(crate) closed_notify: tokio::sync::Notify,
     pub(crate) next_call_id: AtomicU64,
     #[cfg(feature = "ipc")]
     pub(crate) ipc: Option<Arc<crate::transport::ipc::IpcClientRuntime>>,
@@ -273,6 +274,10 @@ impl ClientInner {
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&crate::cancel::CancelToken>,
     ) -> Result<Arc<Vec<Arc<EndpointEntry>>>, RpcError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
+        }
         {
             let cache = lock(&self.cache);
             if let Some(c) = cache.get(name) {
@@ -281,10 +286,19 @@ impl ClientInner {
                 }
             }
         }
-        let addrs = await_resolver(self.config.resolver.resolve(name), deadline, cancel).await?;
+        let addrs = await_resolver(self.config.resolver.resolve(name), deadline, cancel)
+            .await
+            .map_err(|e| {
+                if e.code() == StatusCode::Unavailable && e.origin() == Origin::Transport {
+                    e.mark_pre_send()
+                } else {
+                    e
+                }
+            })?;
         if addrs.is_empty() {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("resolver returned no endpoints for '{name}'")));
+                .with_message(format!("resolver returned no endpoints for '{name}'"))
+                .mark_pre_send());
         }
         let (entries, removed) = {
             let mut cache = lock(&self.cache);
@@ -316,6 +330,12 @@ impl ClientInner {
             (entries, removed)
         };
         for old in removed {
+            let addr = old.addr();
+            self.config.load_balancer.on_endpoint_removed(addr);
+            #[cfg(feature = "ipc")]
+            if let Some(rt) = &self.ipc {
+                rt.clear_endpoint_pool((addr.ip().to_canonical(), addr.port()));
+            }
             close_endpoint_entry(&old, "endpoint removed from resolver result", true).await;
         }
         Ok(entries)
@@ -327,9 +347,9 @@ impl ClientInner {
         key: &str,
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&crate::cancel::CancelToken>,
-    ) -> Result<Arc<EndpointEntry>, RpcError> {
+    ) -> Result<(Arc<EndpointEntry>, u64), RpcError> {
         let entries = self.resolve_entries_with(name, deadline, cancel).await?;
-        let reserved_route = name.starts_with("__fh_rpc");
+        let reserved_route = name == "__fh_rpc" || name.starts_with("__fh_rpc/");
         let all_serving = reserved_route || entries.iter().all(|e| e.accepts_service(name));
         let mut filtered_serving: Vec<Arc<EndpointEntry>> = Vec::new();
         let serving: &[Arc<EndpointEntry>] = if all_serving {
@@ -340,11 +360,14 @@ impl ClientInner {
         };
         if serving.is_empty() {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("no available endpoints for '{name}'")));
+                .with_message(format!("no available endpoints for '{name}'"))
+                .mark_pre_send());
         }
         let all_healthy = serving.iter().all(|e| e.is_healthy());
         let picked = if all_healthy {
-            self.config.load_balancer.pick_keyed(serving, Some(key))
+            self.config
+                .load_balancer
+                .pick_keyed_with_token(serving, Some(key))
         } else {
             let mut candidates: Vec<Arc<EndpointEntry>> =
                 serving.iter().filter(|e| e.is_healthy()).cloned().collect();
@@ -354,22 +377,32 @@ impl ClientInner {
             if candidates.is_empty() {
                 None
             } else {
-                self.config.load_balancer.pick_keyed(&candidates, Some(key))
+                self.config
+                    .load_balancer
+                    .pick_keyed_with_token(&candidates, Some(key))
             }
         }
         .ok_or_else(|| {
             RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message(format!("no available endpoints for '{name}'"))
+                .mark_pre_send()
         })?;
         Ok(picked)
     }
 
-    pub(crate) fn record_outcome(&self, entry: &EndpointEntry, result: &Result<(), RpcError>) {
+    pub(crate) fn record_outcome_token(
+        &self,
+        entry: &EndpointEntry,
+        result: &Result<(), RpcError>,
+        token: u64,
+    ) {
         // Local deterministic errors (configuration, encoding/size validation,
-        // cancellation before transport) say nothing about endpoint health and
-        // must not feed outlier ejection or passive failure accounting.
+        // client closed, cancellation before transport) release any pending
+        // probe slot via on_local_error but never feed health/outlier failure
+        // accounting.
         if let Err(e) = result {
             if e.origin() == Origin::Local {
+                self.config.load_balancer.on_local_error(entry, token);
                 return;
             }
         }
@@ -381,9 +414,15 @@ impl ClientInner {
                 }
             }
             Err(e) => {
-                if e.code() == StatusCode::Unavailable
-                    && e.origin() == crate::error::Origin::Transport
-                {
+                if e.origin() == Origin::Remote {
+                    // A remote application response proves the endpoint is
+                    // reachable; reset passive transport failure streaks even
+                    // when the application returned a non-OK status.
+                    entry.reset_passive_failures();
+                    if !entry.is_healthy() {
+                        entry.mark_healthy();
+                    }
+                } else if e.code() == StatusCode::Unavailable && e.origin() == Origin::Transport {
                     entry.record_passive_failure(self.config.passive_unhealthy_threshold);
                 }
             }
@@ -392,16 +431,19 @@ impl ClientInner {
             Ok(()) => CallOutcome::success(),
             Err(e) => CallOutcome::failure(e.code()),
         };
-        self.config.load_balancer.on_result(entry, &outcome);
+        self.config
+            .load_balancer
+            .on_result_with_token(entry, &outcome, token);
     }
 
-    pub(crate) fn record_call_outcome(
+    pub(crate) fn record_call_outcome_token(
         &self,
         entry: &EndpointEntry,
         kind: TransportKind,
         result: &Result<(), RpcError>,
+        token: u64,
     ) {
-        self.record_outcome(entry, result);
+        self.record_outcome_token(entry, result, token);
         if let Err(e) = result {
             if kind == TransportKind::Ipc
                 && e.code() == StatusCode::Unavailable
@@ -520,6 +562,7 @@ impl Client {
             selector,
             cache: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            closed_notify: tokio::sync::Notify::new(),
             next_call_id: AtomicU64::new(1),
             #[cfg(feature = "ipc")]
             ipc,
@@ -590,11 +633,16 @@ impl Client {
     /// Close all connections, abort health checks and release resources.
     pub async fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.closed_notify.notify_waiters();
         if let Some(handle) = lock(&self.health_task).take() {
             handle.abort();
         }
         let entries = self.inner.all_entries();
         for entry in entries {
+            self.inner
+                .config
+                .load_balancer
+                .on_endpoint_removed(entry.addr());
             close_endpoint_entry(&entry, "client closed", true).await;
         }
         let mut cache = lock(&self.inner.cache);
@@ -609,6 +657,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.closed_notify.notify_waiters();
         if let Some(handle) = lock(&self.health_task).take() {
             handle.abort();
         }
@@ -663,6 +712,25 @@ fn effective_deadline(
         .and_then(|d| start.checked_add(d))
 }
 
+fn overall_call_deadline(
+    inner: &ClientInner,
+    opts: &CallOptions,
+    start: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let call_deadline = effective_deadline(inner, opts, start);
+    let policy = opts.retry.clone().or_else(|| inner.config.retry.clone());
+    let budget_deadline = policy
+        .as_ref()
+        .and_then(|p| p.total_budget)
+        .and_then(|b| start.checked_add(b));
+    match (call_deadline, budget_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 async fn await_resolver<F>(
     fut: F,
     deadline: Option<tokio::time::Instant>,
@@ -712,27 +780,10 @@ fn wait_for_ready_retry_allowed(
     if opts.idempotent {
         return true;
     }
-    let Some(entry) = entry else {
-        // Failure before any endpoint was chosen: nothing was sent yet.
-        return true;
-    };
-    match entry.transport() {
-        None => true,
-        Some(TransportKind::Tcp) => match entry.tcp_conn.try_lock() {
-            Ok(guard) => !matches!(&*guard, endpoint::EndpointConnState::Ready(_)),
-            Err(_) => false,
-        },
-        Some(TransportKind::Ipc) => {
-            // Only pre-send IPC setup failures may be replayed for a
-            // non-idempotent call; remote handler Unavailable is
-            // Origin::Remote and already excluded above.
-            err.message().is_some_and(|m| {
-                m.contains("IPC transport unavailable")
-                    || m.contains("no available endpoints")
-                    || m.contains("max concurrent channels")
-            })
-        }
-    }
+    // For non-idempotent calls wait_for_ready may only retry failures that
+    // happened before any request bytes could have reached a handler.
+    let _ = entry;
+    err.is_pre_send()
 }
 
 async fn ready_retry_delay(
@@ -746,12 +797,39 @@ async fn ready_retry_delay(
         Some(p) => p.backoff(attempt.saturating_sub(1), backoff_jitter_sample()),
         None => inner.config.backoff.delay(attempt, backoff_jitter_sample()),
     };
-    wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await
+    wait_retry_delay(inner, delay, deadline, opts.cancel_token.as_ref()).await
 }
 
 impl ClientHandle {
     pub fn max_message_size(&self) -> usize {
         self.inner.config.max_message_size
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Future resolving when this client is closed.
+    pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
+        let inner = Arc::clone(&self.inner);
+        async move {
+            loop {
+                if inner.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let notified = inner.closed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    pub fn default_deadline(&self) -> Option<Duration> {
+        self.inner.config.default_deadline
     }
 
     /// Encode a message using the configured size limit.
@@ -762,6 +840,7 @@ impl ClientHandle {
     async fn dispatch_unary(
         &self,
         entry: Arc<EndpointEntry>,
+        pick_token: u64,
         route: &str,
         req: Vec<u8>,
         opts: CallOptions,
@@ -771,7 +850,13 @@ impl ClientHandle {
             Ok(k) => k,
             Err(e) => {
                 if record_health {
-                    self.inner.record_outcome(&entry, &Err(e.clone()));
+                    self.inner
+                        .record_outcome_token(&entry, &Err(e.clone()), pick_token);
+                } else {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, pick_token);
                 }
                 return Err(e);
             }
@@ -795,7 +880,13 @@ impl ClientHandle {
         };
         if record_health {
             let outcome = result.as_ref().map(|_| ()).map_err(|e| e.clone());
-            self.inner.record_call_outcome(&entry, kind, &outcome);
+            self.inner
+                .record_call_outcome_token(&entry, kind, &outcome, pick_token);
+        } else {
+            self.inner
+                .config
+                .load_balancer
+                .on_local_error(&entry, pick_token);
         }
         result
     }
@@ -819,7 +910,7 @@ impl ClientHandle {
         if !retry_marked && !wait_ready {
             let start = tokio::time::Instant::now();
             let deadline = effective_deadline(&self.inner, &opts, start);
-            let entry = self
+            let (entry, token) = self
                 .inner
                 .pick_endpoint_keyed_with(
                     service_for_route(route),
@@ -828,7 +919,13 @@ impl ClientHandle {
                     opts.cancel_token.as_ref(),
                 )
                 .await?;
-            return self.dispatch_unary(entry, route, req, opts, true).await;
+            let mut opts = opts;
+            if let Some(limit) = deadline {
+                opts.deadline = Some(limit.saturating_duration_since(tokio::time::Instant::now()));
+            }
+            return self
+                .dispatch_unary(entry, token, route, req, opts, true)
+                .await;
         }
         let start = tokio::time::Instant::now();
         let call_deadline = effective_deadline(&self.inner, &opts, start);
@@ -855,10 +952,7 @@ impl ClientHandle {
             }
             let mut attempt_opts = opts.clone();
             attempt_opts.attempt = attempt;
-            if let Some(limit) = deadline {
-                attempt_opts.deadline = Some(limit.saturating_duration_since(now));
-            }
-            let (entry, result) = match self
+            let (entry, token, result) = match self
                 .inner
                 .pick_endpoint_keyed_with(
                     service_for_route(route),
@@ -868,14 +962,31 @@ impl ClientHandle {
                 )
                 .await
             {
-                Ok(entry) => {
+                Ok((entry, token)) => {
+                    let after_pick = tokio::time::Instant::now();
+                    if let Some(limit) = deadline {
+                        if after_pick >= limit {
+                            return Err(last_err
+                                .filter(|e| e.code() == StatusCode::DeadlineExceeded)
+                                .unwrap_or_else(RpcError::deadline_exceeded));
+                        }
+                        attempt_opts.deadline = Some(limit.saturating_duration_since(after_pick));
+                    }
                     let result = self
-                        .dispatch_unary(entry.clone(), route, req.clone(), attempt_opts, true)
+                        .dispatch_unary(
+                            entry.clone(),
+                            token,
+                            route,
+                            req.clone(),
+                            attempt_opts,
+                            true,
+                        )
                         .await;
-                    (Some(entry), result)
+                    (Some(entry), token, result)
                 }
-                Err(e) => (None, Err(e)),
+                Err(e) => (None, 0, Err(e)),
             };
+            let _ = token;
             let err = match result {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
@@ -901,7 +1012,7 @@ impl ClientHandle {
             };
             last_err = Some(err);
             attempt = attempt.saturating_add(1);
-            wait_retry_delay(delay, deadline, opts.cancel_token.as_ref()).await?;
+            wait_retry_delay(&self.inner, delay, deadline, opts.cancel_token.as_ref()).await?;
         }
     }
 
@@ -913,7 +1024,8 @@ impl ClientHandle {
         opts: CallOptions,
     ) -> Result<Message, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(RpcError::unavailable().with_message("client is closed"));
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
@@ -942,7 +1054,8 @@ impl ClientHandle {
         opts: CallOptions,
     ) -> Result<T, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(RpcError::unavailable().with_message("client is closed"));
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
@@ -976,7 +1089,8 @@ impl ClientHandle {
         opts: CallOptions,
     ) -> Result<ResponseStream<T>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(RpcError::unavailable().with_message("client is closed"));
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
@@ -988,10 +1102,17 @@ impl ClientHandle {
                 .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
         }
         let start = tokio::time::Instant::now();
-        let deadline = effective_deadline(&self.inner, &opts, start);
+        let deadline = overall_call_deadline(&self.inner, &opts, start);
         let mut attempt: u32 = 1;
         loop {
-            let entry = match self
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                    .with_message("client is closed"));
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(RpcError::deadline_exceeded());
+            }
+            let (entry, token) = match self
                 .inner
                 .pick_endpoint_keyed_with(
                     service_for_route(route),
@@ -1001,7 +1122,7 @@ impl ClientHandle {
                 )
                 .await
             {
-                Ok(e) => e,
+                Ok(v) => v,
                 Err(e) => {
                     if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1013,8 +1134,11 @@ impl ClientHandle {
             };
             let kind = match self.inner.select_transport(&entry) {
                 Ok(k) => k,
-                Err(e) => {
-                    let err = e;
+                Err(err) => {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
                     {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1026,11 +1150,19 @@ impl ClientHandle {
             };
             let mut attempt_opts = opts.clone();
             attempt_opts.attempt = attempt;
+            let now = tokio::time::Instant::now();
+            if let Some(limit) = deadline {
+                if now >= limit {
+                    return Err(RpcError::deadline_exceeded());
+                }
+                attempt_opts.deadline = Some(limit.saturating_duration_since(now));
+            }
             let result = match kind {
                 TransportKind::Tcp => {
                     call::start_server_stream_tcp(
                         &self.inner,
                         &entry,
+                        token,
                         route,
                         req.clone(),
                         attempt_opts,
@@ -1043,6 +1175,7 @@ impl ClientHandle {
                         call::start_server_stream_ipc(
                             &self.inner,
                             &entry,
+                            token,
                             route,
                             req.clone(),
                             attempt_opts,
@@ -1051,7 +1184,7 @@ impl ClientHandle {
                     }
                     #[cfg(not(feature = "ipc"))]
                     {
-                        let _ = (&entry, route, &req, attempt_opts);
+                        let _ = (&entry, token, route, &req, attempt_opts);
                         Err(RpcError::unavailable().with_message("IPC not compiled in"))
                     }
                 }
@@ -1077,7 +1210,8 @@ impl ClientHandle {
         opts: CallOptions,
     ) -> Result<ClientStreamCall<R>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(RpcError::unavailable().with_message("client is closed"));
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
         }
         self.inner.check_compression_preference(&opts)?;
         if let Some(p) = &opts.retry {
@@ -1085,10 +1219,17 @@ impl ClientHandle {
                 .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
         }
         let start = tokio::time::Instant::now();
-        let deadline = effective_deadline(&self.inner, &opts, start);
+        let deadline = overall_call_deadline(&self.inner, &opts, start);
         let mut attempt: u32 = 1;
         loop {
-            let entry = match self
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                    .with_message("client is closed"));
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(RpcError::deadline_exceeded());
+            }
+            let (entry, token) = match self
                 .inner
                 .pick_endpoint_keyed_with(
                     service_for_route(route),
@@ -1098,7 +1239,7 @@ impl ClientHandle {
                 )
                 .await
             {
-                Ok(e) => e,
+                Ok(v) => v,
                 Err(e) => {
                     if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1110,8 +1251,11 @@ impl ClientHandle {
             };
             let kind = match self.inner.select_transport(&entry) {
                 Ok(k) => k,
-                Err(e) => {
-                    let err = e;
+                Err(err) => {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
                     {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1123,19 +1267,33 @@ impl ClientHandle {
             };
             let mut attempt_opts = opts.clone();
             attempt_opts.attempt = attempt;
+            let now = tokio::time::Instant::now();
+            if let Some(limit) = deadline {
+                if now >= limit {
+                    return Err(RpcError::deadline_exceeded());
+                }
+                attempt_opts.deadline = Some(limit.saturating_duration_since(now));
+            }
             let result = match kind {
                 TransportKind::Tcp => {
-                    call::start_client_stream_tcp(&self.inner, &entry, route, attempt_opts).await
+                    call::start_client_stream_tcp(&self.inner, &entry, token, route, attempt_opts)
+                        .await
                 }
                 TransportKind::Ipc => {
                     #[cfg(feature = "ipc")]
                     {
-                        call::start_client_stream_ipc(&self.inner, &entry, route, attempt_opts)
-                            .await
+                        call::start_client_stream_ipc(
+                            &self.inner,
+                            &entry,
+                            token,
+                            route,
+                            attempt_opts,
+                        )
+                        .await
                     }
                     #[cfg(not(feature = "ipc"))]
                     {
-                        let _ = (&entry, route, attempt_opts);
+                        let _ = (&entry, token, route, attempt_opts);
                         Err(RpcError::unavailable().with_message("IPC not compiled in"))
                     }
                 }
@@ -1161,7 +1319,8 @@ impl ClientHandle {
         opts: CallOptions,
     ) -> Result<BidiCall<Req, Resp>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
-            return Err(RpcError::unavailable().with_message("client is closed"));
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed"));
         }
         self.inner.check_compression_preference(&opts)?;
         if let Some(p) = &opts.retry {
@@ -1169,10 +1328,17 @@ impl ClientHandle {
                 .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
         }
         let start = tokio::time::Instant::now();
-        let deadline = effective_deadline(&self.inner, &opts, start);
+        let deadline = overall_call_deadline(&self.inner, &opts, start);
         let mut attempt: u32 = 1;
         loop {
-            let entry = match self
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                    .with_message("client is closed"));
+            }
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(RpcError::deadline_exceeded());
+            }
+            let (entry, token) = match self
                 .inner
                 .pick_endpoint_keyed_with(
                     service_for_route(route),
@@ -1182,7 +1348,7 @@ impl ClientHandle {
                 )
                 .await
             {
-                Ok(e) => e,
+                Ok(v) => v,
                 Err(e) => {
                     if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1194,8 +1360,11 @@ impl ClientHandle {
             };
             let kind = match self.inner.select_transport(&entry) {
                 Ok(k) => k,
-                Err(e) => {
-                    let err = e;
+                Err(err) => {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
                     {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
@@ -1207,18 +1376,25 @@ impl ClientHandle {
             };
             let mut attempt_opts = opts.clone();
             attempt_opts.attempt = attempt;
+            let now = tokio::time::Instant::now();
+            if let Some(limit) = deadline {
+                if now >= limit {
+                    return Err(RpcError::deadline_exceeded());
+                }
+                attempt_opts.deadline = Some(limit.saturating_duration_since(now));
+            }
             let result = match kind {
                 TransportKind::Tcp => {
-                    call::start_bidi_tcp(&self.inner, &entry, route, attempt_opts).await
+                    call::start_bidi_tcp(&self.inner, &entry, token, route, attempt_opts).await
                 }
                 TransportKind::Ipc => {
                     #[cfg(feature = "ipc")]
                     {
-                        call::start_bidi_ipc(&self.inner, &entry, route, attempt_opts).await
+                        call::start_bidi_ipc(&self.inner, &entry, token, route, attempt_opts).await
                     }
                     #[cfg(not(feature = "ipc"))]
                     {
-                        let _ = (&entry, route, attempt_opts);
+                        let _ = (&entry, token, route, attempt_opts);
                         Err(RpcError::unavailable().with_message("IPC not compiled in"))
                     }
                 }
@@ -1246,7 +1422,7 @@ impl ClientHandle {
         record_health: bool,
     ) -> Result<Message, RpcError> {
         let (msg, state) = self
-            .dispatch_unary(entry, route, req, opts, record_health)
+            .dispatch_unary(entry, 0, route, req, opts, record_health)
             .await?;
         state.finish_ok();
         Ok(msg)
@@ -1261,11 +1437,34 @@ fn backoff_jitter_sample() -> f64 {
     }
 }
 
+async fn client_closed_future(inner: &ClientInner) -> () {
+    loop {
+        if inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = inner.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn client_closed_error() -> RpcError {
+    RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+}
+
 async fn wait_retry_delay(
+    inner: &ClientInner,
     delay: Duration,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&crate::cancel::CancelToken>,
 ) -> Result<(), RpcError> {
+    if inner.closed.load(Ordering::Acquire) {
+        return Err(client_closed_error());
+    }
     if delay.is_zero() {
         if cancel.is_some_and(|t| t.is_cancelled()) {
             return Err(RpcError::cancelled());
@@ -1277,12 +1476,16 @@ async fn wait_retry_delay(
         }
         // Never spin in a single poll when a zero delay is configured.
         tokio::task::yield_now().await;
+        if inner.closed.load(Ordering::Acquire) {
+            return Err(client_closed_error());
+        }
         return Ok(());
     }
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     tokio::select! {
         biased;
+        _ = client_closed_future(inner) => Err(client_closed_error()),
         _ = async {
             match deadline {
                 Some(limit) => tokio::time::sleep_until(limit).await,

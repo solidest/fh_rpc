@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.26 |
-| 文档版本 | v1.25 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.27 |
+| 文档版本 | v1.26 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -39,6 +39,7 @@
 | v1.23 | 2026-12-17 | 阶段 D 实现同步：新增只读内省模块 `introspect`（`MethodInfo`/`ServiceInfo`/`ServerDiagnostics`/`EndpointDiagnostics` 与 `Server::{services,diagnostics}`、`Client::diagnostics`），不暴露连接内部/Preamble/TraceContext；方法级宏属性 `#[fh_rpc(idempotent | default_deadline_ms = N | compression = "gzip"\|"zstd"\|"none")]` 展开为生成客户端默认选项（`CallOptions.compression` 偏好校验连接协商 MuxConfig）；可选独立 crate `fh_rpc_ext`（断路器/并发/速率/重试预算/ResilientClient）与 `fh_rpc_typed`（`Typed<T>` 基于 serde-adapter 与 FhBin v2，支持 `DocBuf` 互转）；新增 `metrics`/`inspect`/`cookbook_wrappers` 示例与 `docs/COOKBOOK.md`。核心依赖、协议帧与公共边界不变。对应 PRD v1.24。 |
 | v1.24 | 2026-12-17 | 阶段 E 稳定化同步：版本 1.0.0-rc.1；新增故障注入（SIGKILL 服务端/客户端崩溃/半开连接/慢消费者/IPC 槽位取消超时交错/`max_inbox_publishers` 边界）、长稳 `examples/soak.rs`、随机交错信用窗口与 slot 池属性测试；新增 API 快照锁与 SemVer/弃用策略、发布检查清单、覆盖率 CI、IPC 权限隔离部署说明、Windows 评估；新增 `readme_quickstart` 校验与 `quickstart`/`retry_and_transport` 示例。核心协议、公共 API 边界与依赖集不变。对应 PRD v1.25。 |
 | v1.25 | 2026-12-17 | 第五轮全量评审 19 项整改同步：协议版本升至 `PROTOCOL_VERSION=2`（v2 起连接前导能力位协商压缩，v1 对端显式版本拒绝而非因未知 flags 误报协议错误）；解压移出连接全局锁并按接收窗口约束输出、zstd 窗口限制与编码器窗口绑定输入；IPC 拒绝 COMPRESSED 标志、低 `max_borrowed_samples=1/2` 支持、控制错误码全 u32 空间与未知码保留、迟到旧 `channel_id` 样本安全忽略、信封长度上溢校验；Mux 退休流 ID 下界校验、非法反向发送拒绝、STOP_SENDING 不中断接收、取消码随截止时间传播、STATUS 后迟到 RESET 忽略、连接句柄引用计数 Drop 自动关闭；客户端默认截止时间纳入重试总期限、wait_for_ready 仅重试发送前/传输可用性且受 max_attempts/预算约束、本地确定性错误不重试不记端点失败、OutlierEjection 失败码过滤与半开单探针、流式完成结果与 wait_for_ready、resolver 截止时间/取消与端点退役、诊断作用域与健康缓存修正、关闭与 active_calls 原子门控；宏保持接收者借用与显式生命周期独立；fuzz-support 隐藏入口与压缩 fuzz、API 快照字段/变体稳定化。对应 PRD v1.26。 |
+| v1.26 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 自适应借用（按实际打开服务静态 `subscriber_max_borrowed_samples` 上限复制并释放样本，覆盖流式持有 DocBuf/Message 与配置不一致）、STATUS 尾帧检测严格、远端 FIN/信用归还/queue=1 拒绝路径不死锁；响应首帧畸形/类型错误唤醒挂起调用；解压输出纳入连接级内存预算、zstd 窗口超限映射 ResourceExhausted；OutlierEjection 探针令牌+租约+旧结果隔离、端点移除清理与本地错误释放、远端响应重置被动失败；默认截止时间校验、流式重试总预算/尝试期限、关闭感知等待、选择器本地配置错误不重试；扩展韧性层有界窗口/中性计数/半开探针/令牌预算/限流时钟；reset 映射集中、响应流必须 Uni、服务端响应流保留截止时间/重置码、STATUS 编码失败兜底、STATUS 后尾帧显式 RESET、MuxStream::finish 检查 STOP_SENDING、健康检查精确匹配保留前缀、messages_sent 成功后计数、resolver 移除清理 IPC 端点池；宏 `'_` 生命周期独立展开。对应 PRD v1.27。 |
 
 ---
 
@@ -230,10 +231,17 @@ pub enum StatusCode {
     InvalidArgument = 3,
     DeadlineExceeded = 4,
     NotFound = 5,
+    AlreadyExists = 6,
+    PermissionDenied = 7,
     ResourceExhausted = 8,
+    FailedPrecondition = 9,
+    Aborted = 10,
+    OutOfRange = 11,
     Unimplemented = 12,
     Internal = 13,
     Unavailable = 14,
+    DataLoss = 15,
+    Unauthenticated = 16,
 }
 ```
 
@@ -822,12 +830,13 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
 ```
 打开(Open) ──(本端 STREAM_FIN)──▶ HalfClosedLocal
            ──(对端 STREAM_FIN)──▶ HalfClosedRemote
-           ──(任一端 STREAM_RESET / 收到 STOP_SENDING 后响应 RESET)──▶ Reset(终态，回收缓冲)
+           ──(任一端 STREAM_RESET)──▶ Reset(终态，回收缓冲)
+           ──(本端收到 STOP_SENDING)──▶ 仅停止发送方向（接收方向继续可读）
 双向流两侧独立半关闭；两个方向均关闭后进入 Closed 并回收流状态。
 ```
 
 - `STREAM_OPEN` 首帧必须为合法的 `STREAM_OPEN`；未打开即收到数据/控制操作按 6.2.2 处理。
-- 流状态回收由 RAII 守卫触发；重置流时丢弃该流所有未消费缓冲并向等待中的读写方广播错误。服务端 `release` 仅对入站单向请求流（`StreamKind::Uni`）且对端尚未 FIN 时发送 `STOP_SENDING`；客户端流式 `finish` 与响应前导等待容忍该 `STOP_SENDING` 并继续读取响应流 STATUS；`wait_reset` 在收到 `STREAM_RESET`、`STOP_SENDING` 或本地协议 reset 时以首个错误码完成；重复 `STREAM_RESET` 保留首个错误码。
+- 流状态回收由 RAII 守卫触发；重置流时丢弃该流所有未消费缓冲并向等待中的读写方广播错误。服务端 `release` 对入站单向请求流与未完成的一元双向请求流（`StreamKind::Uni | StreamKind::Bidi`）且对端尚未 FIN 时发送 `STOP_SENDING`（不发送 RESET、不中断接收）；客户端流式 `finish` 与响应前导等待容忍该 `STOP_SENDING` 并继续读取响应流 STATUS；`MuxStream::finish` 在收到 `STOP_SENDING` 后返回对应重置码错误；`wait_reset` 在收到 `STREAM_RESET`、`STOP_SENDING` 或本地协议 reset 时以首个错误码完成；重复 `STREAM_RESET` 保留首个错误码。
 
 #### 6.9.2 窗口信用流控
 
@@ -854,7 +863,7 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
 - 通道容量协商：目录服务创建方声明的 `subscriber_max_buffer_size` 作为上限，对端创建订阅者时按 `min(请求值, 服务上限)` clamp；两端据对向服务静态配置协商有效队列容量 `min(local, peer)` 并用于信用限流与半窗口阈值，允许服务端与客户端配置不同 `ipc.channel_queue_capacity`。控制消息发送使用有界（256）FIFO 队列与单一冲刷任务保序并在 slot 关闭后快速退出（重试上限 500 ms）。
 - 通道复用：实现维护一个有界通道 slot 池（`ipc.max_concurrent_channels`，默认 256），对已结束调用及时回收/复用 slot 资源；超过上限时拒绝新调用并返回 `ResourceExhausted`（与 TCP 并发流上限语义一致）。客户端与服务端均按 slot 持久化端口与订阅者，slot 空闲超过 `ipc.channel_idle_timeout`（默认 30s）或对端发布者消失时回收；客户端在等待响应期间持有共享内存样本（`DocBuf`）时通过借用计数阻止该 slot 被复用，并在检出时校验发布者存活。
 - 数据面与控制面分离：数据面为共享内存样本（`PREAMBLE`/`MESSAGE`/`STATUS` 流内帧）；控制面为小型固定结构控制消息（调用打开/取消/停止发送/通道关闭），使用同一 slot 的独立控制端点样本，保证取消可及时送达。
-- 实现说明（v1.8）：每个物理 slot 建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、请求 `FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、响应 `FIN`、取消）；slot 服务名为 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/s<slot_id>/{req|resp|c2s|s2c}`。客户端在 `fh_rpc/<namespace>/<port>/inbox` 发送 28 字节发现消息 `Discovery { magic, client_instance_id: u64, call_id: u64, slot_id: u64 }`，服务端按 `(client_instance_id, slot_id)` 去重接入并创建/打开 slot；达到 `max_concurrent_channels` 时以 `ResourceExhausted` 状态拒绝（不建立持久 slot）。数据面与控制面通过每调用原子 `CreditLimiter` 实现异步等待背压（初始令牌数 = `channel_queue_capacity`，接收端按半窗口批量归还 `CREDIT`（队列容量为 1/2 时逐样本归还），发送端在无可用 token 时异步挂起）；跨控制/数据通道的 `FIN` 与数据样本采用到达竞态重查，服务端对 slot 切换窗口内提前到达的控制消息做有界暂存并在下一调用匹配后应用，避免丢失 `FIN`/`CREDIT`；控制任务持续排空控制通道，不因调用间切换而积压。所有 IPC 流内帧（含 PREAMBLE/STATUS）均保持共享内存样本零拷贝视图；信封与流内帧头直接写入 loaned 样本，避免中间缓冲复制。iceoryx2 节点配置 `subscriber_expired_connection_buffer=4`，inbox 服务 `subscriber_max_borrowed_samples=4` 且 `max_publishers = ipc.max_inbox_publishers`（默认 32），数据服务（`req`/`resp`）借用样本上限绑定 `ipc.max_borrowed_samples`（默认 16，1..=4096；控制服务 `c2s`/`s2c` 固定 4），使空闲 IPC 服务端框架+iceoryx2 元数据堆占用约 162.3 KB、含客户端约 171.5 KB（< 200 KB 阶段目标且 < 256 KB 预算），活跃 slot（客户端+服务端）约 4.06–4.15 MB（紧贴 4 MiB 门禁，偏差见基准报告）。每调用 `ServerCallControl` 的 `Arc` 在无其他引用时回收到 slot 池复用；取消/超时/丢弃的调用标记 slot 不可复用，避免旧服务端管线与新调用跨调用前言竞态。控制发送端与接收端均使用原子信用限流器（`CreditLimiter`，无竞争零分配）与全局控制通知（无每调用 `Notify` 分配）；服务端取消经 `IpcControlState` 状态传播（不再为 IPC 每调用分配 `CancelToken`），关闭时通过通道控制表向在途调用置 `CANCELLED`。控制/接受循环采用短活跃轮询窗口（1 ms 内 `yield_now`）后指数退避空闲睡眠（控制循环上限 256 ms、槽位接受循环上限 128 ms），在保持连续调用低延迟的同时将空闲 CPU 降至 ~0.00%–0.66%（阶段 C 复测 0.00%）；客户端 slot 池在检出时惰性移除关闭/超时/发布者失效 slot（仅对候选空闲 slot 做发布者存活检查），池满时再清理过期项，避免每次归还全表扫描带来的并发开销。
+- 实现说明（v1.8）：每个物理 slot 建立四个 iceoryx2 发布-订阅服务：`.../req`（客户端→服务端数据）、`.../resp`（服务端→客户端数据）、`.../c2s`（客户端→服务端控制：响应信用 `CREDIT`、请求 `FIN`、`CANCEL`/`STOP_SENDING`）与 `.../s2c`（服务端→客户端控制：请求信用 `CREDIT`、响应 `FIN`、取消）；slot 服务名为 `fh_rpc/<namespace>/<port>/c/<client_instance_id>/s<slot_id>/{req|resp|c2s|s2c}`。客户端在 `fh_rpc/<namespace>/<port>/inbox` 发送 28 字节发现消息 `Discovery { magic, client_instance_id: u64, call_id: u64, slot_id: u64 }`，服务端按 `(client_instance_id, slot_id)` 去重接入并创建/打开 slot；达到 `max_concurrent_channels` 时以 `ResourceExhausted` 状态拒绝（不建立持久 slot）。数据面与控制面通过每调用原子 `CreditLimiter` 实现异步等待背压（初始令牌数 = `channel_queue_capacity`，接收端按半窗口批量归还 `CREDIT`（队列容量为 1/2 时逐样本归还），发送端在无可用 token 时异步挂起）；跨控制/数据通道的 `FIN` 与数据样本采用到达竞态重查，服务端对 slot 切换窗口内提前到达的控制消息做有界暂存并在下一调用匹配后应用，避免丢失 `FIN`/`CREDIT`；控制任务持续排空控制通道，不因调用间切换而积压。IPC 流内帧（含 PREAMBLE/STATUS）在未达到服务有效 `subscriber_max_borrowed_samples`（取自实际打开服务静态配置）时保持共享内存样本零拷贝视图；达到借用上限时自适应复制为自有 Bytes 并立即释放样本，保证持有 DocBuf/Message 的流式接收可持续；信封与流内帧头直接写入 loaned 样本，避免中间缓冲复制。iceoryx2 节点配置 `subscriber_expired_connection_buffer=4`，inbox 服务 `subscriber_max_borrowed_samples=4` 且 `max_publishers = ipc.max_inbox_publishers`（默认 32），数据服务（`req`/`resp`）借用样本上限绑定 `ipc.max_borrowed_samples`（默认 16，1..=4096；控制服务 `c2s`/`s2c` 固定 4），使空闲 IPC 服务端框架+iceoryx2 元数据堆占用约 162.3 KB、含客户端约 171.5 KB（< 200 KB 阶段目标且 < 256 KB 预算），活跃 slot（客户端+服务端）约 4.149 MB（紧贴 4 MiB 门禁，偏差见基准报告）。每调用 `ServerCallControl` 的 `Arc` 在无其他引用时回收到 slot 池复用；取消/超时/丢弃的调用标记 slot 不可复用，避免旧服务端管线与新调用跨调用前言竞态。控制发送端与接收端均使用原子信用限流器（`CreditLimiter`，无竞争零分配）与全局控制通知（无每调用 `Notify` 分配）；服务端取消经 `IpcControlState` 状态传播（不再为 IPC 每调用分配 `CancelToken`），关闭时通过通道控制表向在途调用置 `CANCELLED`。控制/接受循环采用短活跃轮询窗口（1 ms 内 `yield_now`）后指数退避空闲睡眠（控制循环上限 256 ms、槽位接受循环上限 128 ms），在保持连续调用低延迟的同时将空闲 CPU 降至 ~0.00%–0.66%（阶段 C 复测 0.00%）；客户端 slot 池在检出时惰性移除关闭/超时/发布者失效 slot（仅对候选空闲 slot 做发布者存活检查），池满时再清理过期项，避免每次归还全表扫描带来的并发开销。
 
 #### 6.10.2 调用信封（IPC Envelope）
 
@@ -909,7 +918,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 - **帧格式**：流内帧头 `flags` 的 `0x01` 位表示 MESSAGE/STATUS 载荷已压缩；PREAMBLE、PONG、多路复用控制帧不受影响；每帧仍按压缩后线上长度计入流/连接窗口信用与 64 KiB MuxFrame 分片。
 - **阈值与选择**：仅当 MESSAGE/STATUS 载荷长度 ≥ `compression.threshold`（默认 1024 字节）且压缩后严格变小时才置位压缩标记，否则发送原样载荷。
 - **协议版本**：压缩能力位要求 `PROTOCOL_VERSION=2`；v1 对端收到版本 2 时按 `version_unsupported` 显式拒绝，不会把能力位误判为协议错误或静默降级。IPC 无压缩协商，收到 `FRAME_FLAG_COMPRESSED` 的 MESSAGE/STATUS 按协议错误处理。
-- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流），解压输出同时受 `max_message_size`/`STATUS` 上限与流的接收窗口上限约束，超限返回 `ResourceExhausted`；zstd 解码设置 `WindowLogMax` 且编码窗口绑定输入规模（最大 128 MiB，默认实际远小于此），gzip 使用流式受限读取。所有路径零 panic、受检长度。
+- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流），解压前按最大可能输出向连接级接收内存预算 `conn_recv_window` 预留、解压后按实际长度释放/收缩（共享所有权 Bytes 释放即归还），输出同时受流的接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`；zstd 解码设置 `WindowLogMax`（解码窗口超限归类 `CompressionError::TooLarge` → `ResourceExhausted`）且编码窗口绑定输入规模（最大 128 MiB，默认实际远小于此），gzip 使用流式受限读取。所有路径零 panic、受检长度。
 - **基准结论**：`examples/compression_probe.rs` 记录可压缩载荷的压缩比、编解码 CPU 代价与跨主机收益评估（见 `BENCHMARKS.md §4.6`）；默认关闭避免回环/同主机 CPU 放大。
 
 ## 7. 端点、连接与调用运行时
@@ -1386,8 +1395,8 @@ struct EndpointEntry {
 | 对象 | 策略 | 目标 |
 |---|---|---|
 | 空闲端点 | `Server`/`Client` 仅持有 `TcpListener`/可选 iceoryx2 端点句柄、注册表、配置、LB/Resolver/选择器状态；无预分配大缓冲（IPC slot 池按需创建，受 `max_concurrent_channels` 约束；inbox 发现连接表受 `max_inbox_publishers` 约束；数据服务借用样本受 `max_borrowed_samples` 约束）；空闲控制轮询指数退避 | 空闲端点 < 256 KB（实测：TCP ~14.7 KB，IPC 服务端+客户端 ~171.5 KB，不含进程外共享内存）；空闲 CPU ≤ 2%（阶段实测 ~0.00–0.66%） |
-| IPC 活跃 slot | 每个 slot 的 iceoryx2 服务/端口与样本连接表受 `max_borrowed_samples`（数据 16 / 控制 4）与 `channel_queue_capacity` 约束 | 每活跃调用 slot（客户端+服务端）≤ 4 MiB（实测 ~4.05–4.15 MB，确定性 9 并发 hold 采样；阶段 C ≤3 MB 目标未达，见基准报告） |
-| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.63 / ~14.04 次，保持门禁预算） |
+| IPC 活跃 slot | 每个 slot 的 iceoryx2 服务/端口与样本连接表受 `max_borrowed_samples`（数据 16 / 控制 4）与 `channel_queue_capacity` 约束 | 每活跃调用 slot（客户端+服务端）≤ 4 MiB（实测 ~4.149 MB，确定性 9 并发 hold 采样；阶段 C ≤3 MB 目标未达，见基准报告） |
+| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.63 / ~16.04 次，保持门禁预算） |
 | 编码缓冲 | 一元调用将 PREAMBLE/MESSAGE/STATUS 等帧合并为单次写入批次；后续可复用连接/任务级 `BufferPool`（`Vec<u8>`） | 稳态尽量 0 新增（当前每批次分配，偏差见基准报告） |
 | 解码 | `Doc`/`DocBuf` 零拷贝借用 `Bytes` 帧负载，无中间 `Vec` | 0 拷贝 |
 | 帧读缓冲 | 多路复用层读任务将 `STREAM_DATA` 载荷以 `Bytes` 片段挂入逻辑流的受窗口约束缓冲；流内帧读取直接消费片段，跨片段帧用 `BytesMut` 拼接一次 | 仅跨片段时 1 次 |

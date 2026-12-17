@@ -196,7 +196,7 @@ pub(crate) struct CallState {
     cancel: std::sync::OnceLock<CancelAction>,
     cancel_code: Arc<AtomicU32>,
     max_message_size: AtomicUsize,
-    stream_outcome: std::sync::OnceLock<(Arc<ClientInner>, Arc<EndpointEntry>, TransportKind)>,
+    stream_outcome: std::sync::OnceLock<(Arc<ClientInner>, Arc<EndpointEntry>, TransportKind, u64)>,
 }
 
 impl CallState {
@@ -231,13 +231,14 @@ impl CallState {
         inner: Arc<ClientInner>,
         entry: Arc<EndpointEntry>,
         kind: TransportKind,
+        token: u64,
     ) {
-        let _ = self.stream_outcome.set((inner, entry, kind));
+        let _ = self.stream_outcome.set((inner, entry, kind, token));
     }
 
     fn report_stream_outcome(&self, result: &Result<(), RpcError>) {
-        if let Some((inner, entry, kind)) = self.stream_outcome.get() {
-            inner.record_call_outcome(entry, *kind, result);
+        if let Some((inner, entry, kind, token)) = self.stream_outcome.get() {
+            inner.record_call_outcome_token(entry, *kind, result, *token);
         }
     }
 
@@ -510,11 +511,15 @@ pub(crate) async fn get_tcp_client(
     entry: &Arc<EndpointEntry>,
 ) -> Result<MuxConnection, RpcError> {
     if inner.closed.load(Ordering::Acquire) {
-        return Err(RpcError::unavailable().with_message("client is closed"));
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
     }
     let mut guard = entry.tcp_conn.lock().await;
     if inner.closed.load(Ordering::Acquire) {
-        return Err(RpcError::unavailable().with_message("client is closed"));
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
     }
     if entry.is_retired() {
         return Err(
@@ -529,12 +534,14 @@ pub(crate) async fn get_tcp_client(
             let until = schedule_backoff(inner, 1);
             *guard = EndpointConnState::Backoff { attempt: 1, until };
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("connection closed; backing off"));
+                .with_message("connection closed; backing off")
+                .mark_pre_send());
         }
         EndpointConnState::Backoff { attempt, until } => {
             if tokio::time::Instant::now() < *until {
                 return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                    .with_message("endpoint is in reconnect backoff"));
+                    .with_message("endpoint is in reconnect backoff")
+                    .mark_pre_send());
             }
             *attempt
         }
@@ -581,7 +588,7 @@ pub(crate) async fn get_tcp_client(
             let attempt = prior_attempt.saturating_add(1).max(1);
             let until = schedule_backoff(inner, attempt);
             *guard = EndpointConnState::Backoff { attempt, until };
-            return Err(e);
+            return Err(e.mark_pre_send());
         }
     };
     let (tx, rx) = incoming_stream_channel(timeout);
@@ -598,7 +605,9 @@ pub(crate) async fn get_tcp_client(
             RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message("client is closed"),
         );
-        return Err(RpcError::unavailable().with_message("client is closed"));
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
     }
     let pending = entry.reset_pending();
     let conn2 = conn.clone();
@@ -681,11 +690,15 @@ async fn tcp_incoming_loop(
                                 }
                             };
                             if frame.ty != FrameType::Preamble.as_u8() {
-                                // Malformed/unattributable response streams may
-                                // be late responses from cancelled calls; reset
-                                // only this stream instead of failing every
-                                // pending call or tearing down the connection.
                                 let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                // Wake pending streaming waiters; otherwise a
+                                // malformed first response frame would leave
+                                // them waiting forever without a deadline.
+                                fail_unidentified_pending(
+                                    &pending,
+                                    &stream_conn,
+                                    "malformed response stream preamble",
+                                );
                                 let _ = stream.release().await;
                                 return;
                             }
@@ -693,10 +706,27 @@ async fn tcp_incoming_loop(
                                 Ok(p) => p,
                                 Err(_) => {
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "invalid response preamble",
+                                    );
                                     let _ = stream.release().await;
                                     return;
                                 }
                             };
+                            if stream.kind() != StreamKind::Uni {
+                                let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                let sender = { lock(&pending).remove(&pre.call_id) };
+                                if let Some(item) = sender {
+                                    let _ = item.tx.send(Err(RpcError::new(
+                                        StatusCode::Internal,
+                                        Origin::Remote,
+                                    )
+                                    .with_message("server response stream must be unidirectional")));
+                                }
+                                return;
+                            }
                             let expected_mode = match pre.call_mode() {
                                 Some(mode) => mode,
                                 None => {
@@ -897,6 +927,7 @@ impl TcpResponseReader {
                             StatusCode::Internal,
                             "trailing response frame after STATUS",
                         );
+                        let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
                         self.state.cancel_now(reset_code::PROTOCOL_ERROR);
                         self.state.finish_err(&err);
                         self.stream.release().await;
@@ -922,6 +953,7 @@ impl TcpResponseReader {
                         StatusCode::Internal,
                         "trailing response frame after STATUS",
                     );
+                    let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
                     self.state.cancel_now(reset_code::PROTOCOL_ERROR);
                     self.state.finish_err(&err);
                     self.stream.release().await;
@@ -1953,6 +1985,7 @@ async fn await_pending_response(
 pub(crate) async fn start_server_stream_tcp(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     req: Vec<u8>,
     opts: super::CallOptions,
@@ -1968,7 +2001,12 @@ pub(crate) async fn start_server_stream_tcp(
         &opt,
         false,
     );
-    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Tcp);
+    state.set_stream_outcome(
+        Arc::clone(inner),
+        Arc::clone(entry),
+        TransportKind::Tcp,
+        pick_token,
+    );
     state.set_max_message_size(inner.config.max_message_size);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
@@ -2099,6 +2137,7 @@ struct StreamingTcpRequest {
 async fn open_streaming_tcp_request(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     mode: CallMode,
     opts: super::CallOptions,
@@ -2107,7 +2146,12 @@ async fn open_streaming_tcp_request(
     let call_id = inner.next_call_id();
     let (state, trace_ctx) =
         make_client_state(inner, route, mode, call_id, TransportKind::Tcp, &opt, false);
-    state.set_stream_outcome(Arc::clone(inner), Arc::clone(entry), TransportKind::Tcp);
+    state.set_stream_outcome(
+        Arc::clone(inner),
+        Arc::clone(entry),
+        TransportKind::Tcp,
+        pick_token,
+    );
     state.set_max_message_size(inner.config.max_message_size);
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
@@ -2227,11 +2271,12 @@ async fn open_streaming_tcp_request(
 async fn start_streaming_tcp(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     mode: CallMode,
     opts: super::CallOptions,
 ) -> Result<(TcpRequestWriter, TcpResponseReader, Arc<CallState>), RpcError> {
-    let req = open_streaming_tcp_request(inner, entry, route, mode, opts).await?;
+    let req = open_streaming_tcp_request(inner, entry, pick_token, route, mode, opts).await?;
     let response = match await_pending_response(&req.state, req.response_rx, &req.stream).await {
         Ok(r) => r,
         Err(e) => {
@@ -2250,10 +2295,19 @@ async fn start_streaming_tcp(
 pub(crate) async fn start_client_stream_tcp(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: super::CallOptions,
 ) -> Result<RawClientStreamCall, RpcError> {
-    let req = open_streaming_tcp_request(inner, entry, route, CallMode::ClientStream, opts).await?;
+    let req = open_streaming_tcp_request(
+        inner,
+        entry,
+        pick_token,
+        route,
+        CallMode::ClientStream,
+        opts,
+    )
+    .await?;
     let writer = TcpRequestWriter::new(req.stream, Arc::clone(&req.state));
     Ok(RawClientStreamCall {
         backend: ClientStreamBackend::Tcp(TcpClientStream {
@@ -2271,11 +2325,12 @@ pub(crate) async fn start_client_stream_tcp(
 pub(crate) async fn start_bidi_tcp(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: super::CallOptions,
 ) -> Result<RawBidiCall, RpcError> {
     let (writer, reader, state) =
-        start_streaming_tcp(inner, entry, route, CallMode::Bidi, opts).await?;
+        start_streaming_tcp(inner, entry, pick_token, route, CallMode::Bidi, opts).await?;
     Ok(RawBidiCall {
         backend: BidiBackend::Tcp(TcpBidi {
             writer,
@@ -2304,29 +2359,33 @@ pub(crate) async fn unary_ipc(
 pub(crate) async fn start_server_stream_ipc(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     req: Vec<u8>,
     opts: super::CallOptions,
 ) -> Result<RawResponseStream, RpcError> {
-    crate::transport::ipc::client::client_server_stream(inner, entry, route, req, opts).await
+    crate::transport::ipc::client::client_server_stream(inner, entry, pick_token, route, req, opts)
+        .await
 }
 
 #[cfg(feature = "ipc")]
 pub(crate) async fn start_client_stream_ipc(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: super::CallOptions,
 ) -> Result<RawClientStreamCall, RpcError> {
-    crate::transport::ipc::client::client_client_stream(inner, entry, route, opts).await
+    crate::transport::ipc::client::client_client_stream(inner, entry, pick_token, route, opts).await
 }
 
 #[cfg(feature = "ipc")]
 pub(crate) async fn start_bidi_ipc(
     inner: &Arc<ClientInner>,
     entry: &Arc<EndpointEntry>,
+    pick_token: u64,
     route: &str,
     opts: super::CallOptions,
 ) -> Result<RawBidiCall, RpcError> {
-    crate::transport::ipc::client::client_bidi(inner, entry, route, opts).await
+    crate::transport::ipc::client::client_bidi(inner, entry, pick_token, route, opts).await
 }

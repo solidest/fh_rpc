@@ -142,8 +142,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         run_transport("ipc", TransportMode::Ipc, iterations).await?;
     }
     #[cfg(not(feature = "ipc"))]
-    if which == "ipc" {
-        return Err("--transport ipc requires the `ipc` feature".into());
+    if which == "ipc" || which == "both" {
+        return Err(format!("--transport {which} requires the `ipc` feature").into());
     }
     Ok(())
 }

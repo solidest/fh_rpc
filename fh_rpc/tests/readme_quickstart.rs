@@ -24,10 +24,10 @@ impl DeviceControl for MyDevice {
         Ok(req)
     }
 
-    async fn status_stream<'a>(
+    async fn status_stream<'a, 'b>(
         &self,
         req: Doc<'a>,
-        tx: ResponseSink<Doc<'a>>,
+        tx: ResponseSink<Doc<'b>>,
     ) -> Result<(), RpcError> {
         tx.send(&req).await
     }

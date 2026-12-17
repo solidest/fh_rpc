@@ -84,7 +84,7 @@ cargo publish --dry-run -p fh_rpc
 ```
 
 > **fh_data 依赖说明**：按用户要求 `fh_rpc` 使用 `fh_data = { path = "../../fh_data", version = "0.2.0" }` 指向本地项目库。Cargo 在 `cargo package` / `cargo publish --dry-run` 阶段即会向 registry 解析该版本约束，因此在 `fh_data 0.2.0` 尚未发布时（包括 `--no-verify`）核心 crate 无法直接生成 registry `.crate`；这是本地路径依赖约束的已知发布前置条件。`scripts/package_rc.sh` 生成包含 `fh_rpc` 与 `fh_data` 同级目录的 `dist/fh_rpc-<version>-src.tar.gz`（源码包内路径调整为 `../fh_data`）作为 1.0.0-rc.1 本地可发布包；`fh_rpc_macros` 无此外部依赖，可完整打包与 `cargo publish --dry-run`。发布到 crates.io 前须先发布 `fh_data 0.2.0`。
-- 覆盖率：按 `docs/COVERAGE.md` 的 CI 命令生成并记录基线（`scripts/coverage.sh`）。
+- 覆盖率：按 `docs/COVERAGE.md` 的 CI 命令生成并记录基线（`scripts/coverage.sh`，与 CI 一致启用 `--doctests`）。
 - 打 tag 并推送：`git tag -a v<version> -m "fh_rpc v<version>"`；发布公告见 `docs/release/`。
 - 发布后验证：从发布包/新目录构建 quickstart 示例，确认 `cargo doc` 与版本号一致。
 
@@ -92,7 +92,7 @@ cargo publish --dry-run -p fh_rpc
 
 - `test` 作业：Ubuntu + macOS，stable 1.95.0；fmt、clippy（all targets/all features, `-D warnings`）、全 feature 矩阵测试、可选扩展 crate 测试、bench 编译、`RUSTDOCFLAGS="-D warnings" cargo doc`、API 快照检查、docs 版本检查。
 - `hygiene` 作业：Ubuntu + MSRV 1.89.0 全 workspace check、`cargo-deny check`、`cargo-audit`、macros crate `cargo publish --dry-run`、文档检查、API 快照检查。
-- `fuzz-smoke` 作业：nightly，主分支/定时任务运行 300 秒、PR 30 秒的 4 个解码 fuzz 目标（`frame_decode`、`ipc_envelope_decode`、`mux_decode`、`doc_decode`）。
+- `fuzz-smoke` 作业：nightly，主分支/定时任务运行 300 秒、PR 30 秒的 5 个解码/压缩 fuzz 目标（`frame_decode`、`ipc_envelope_decode`、`mux_decode`、`doc_decode`、`compression_decode`）。
 - `coverage` 作业：Ubuntu，`cargo-llvm-cov` 生成 lcov 与文本摘要并上传 artifact；基线记录见 `docs/COVERAGE.md`。
 - `bench-gate` 作业：platform 基线 + 绝对性能/分配预算门禁，PR 相对回归告警、主干硬门禁。
 - **Windows 评估**：当前 1.0.0-rc.1 的受支持/验证平台为 Linux 与 macOS（iceoryx2 0.10.1 构建与共享内存语义在两大平台有 CI 覆盖）。Windows 未纳入 CI；`ipc` feature 在 Windows 上是否可用取决于 iceoryx2 上游支持（受限/未验证），TCP 路径理论上可移植但未验证，使用 Windows 建议关闭默认 feature `ipc` 或显式使用 `TransportMode::Tcp`，并自行验证。后续在 iceoryx2 明确 Windows 支持后纳入矩阵。

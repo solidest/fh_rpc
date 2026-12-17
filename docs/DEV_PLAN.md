@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.26）、`docs/DESIGN.md`（v1.25）、`docs/BENCHMARKS.md`（6.16）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.27）、`docs/DESIGN.md`（v1.26）、`docs/BENCHMARKS.md`（6.17）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |
@@ -30,7 +30,7 @@
 | G2（已解决：阶段 A `decode_alloc` 测试） | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
 | G3（已解决：阶段 A trybuild 反例，阶段 D/E 扩充） | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
 | G4（已解决：阶段 A 补齐 LICENSE 文件） | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
-| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本 6.10 不一致 | WP-A3 |
+| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.17 当前口径同步） | WP-A3 |
 
 ### 1.3 对标 gRPC 的能力差距（规划时点；阶段 B–E 已完成全部对应工作包并同步 PRD/DESIGN）
 
@@ -53,7 +53,7 @@
 
 | ID | 任务 | 交付物 | 验收 |
 |---|---|---|---|
-| WP-A1 | 排查并修复 bench gate IPC 流式回归：对比 `34d9b29^..83047bb` 的 IPC 控制/信用/槽位改动；用 3 次中位数在干净环境复测；区分真实退化与基线过期，禁止直接覆盖基线 | 回归根因说明；修复提交；必要时重存基线并更新 `BENCHMARKS.md` | `python3 scripts/bench_gate.py`（3 runs）退出码 0；CI bench-gate 通过 |
+| WP-A1 | 排查并修复 bench gate IPC 流式回归：对比回归引入前后的 IPC 控制/信用/槽位改动；用 3 次中位数在干净环境复测；区分真实退化与基线过期，禁止直接覆盖基线 | 回归根因说明；修复提交；必要时重存基线并更新 `BENCHMARKS.md` | `python3 scripts/bench_gate.py`（3 runs）退出码 0；CI bench-gate 通过 |
 | WP-A2 | 补齐验收测试缺口：① AC-03 使用计数分配器对典型小文档 `Decode` 断言热路径分配次数；② AC-01 使用 `trybuild` 增加宏编译失败反例（缺失 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型、非法返回类型、非法属性、保留路由名） | 新增测试文件/`trybuild` 依赖；CI 运行 | 新测试纳入 `cargo test --all-features` 且全绿；对应 AC-01/AC-03 证据链完整 |
 | WP-A3 | 发布与文档卫生：补齐 `LICENSE-MIT`、`LICENSE-APACHE`；新增 `scripts/check_docs.py` 校验 PRD/DESIGN/README/BENCHMARKS/CLAUDE 版本交叉引用；修正 `BENCHMARKS.md` §3 轮次标题与表格；CI 增加 `cargo doc --all-features --no-deps -D warnings`、MSRV 1.89 检查、`cargo-deny`、`cargo audit` | 脚本与 CI 变更；文档修正 | CI 全绿；`cargo publish --dry-run` 通过；文档检查通过 |
 
@@ -82,7 +82,7 @@
 | WP-C1 | 建立与 gRPC Rust（tonic）的对照基准 | 同机同负载：一元 P50/P99 延迟与吞吐（顺序/32 并发）、1 KiB/64 KiB 流式吞吐、CPU 与内存；输出对照脚本与 `BENCHMARKS.md` 章节；明确 fh_rpc IPC 与 TCP 相对 gRPC 的定位结论 |
 | WP-C2 | TCP 写路径与一元热路径优化 | 实现连接级写批处理（group commit：短窗口聚合多流/多调用帧，`writev` 一次写出，`send()` 仍等待批次完成）；一元路径 profiling 后减少任务跳转/通道唤醒；验证不破坏取消安全、背压与部分写回归 | TCP 顺序一元 ≤ 20 µs / ≥ 50k/s；TCP 服务端流 32×1 KiB 逐消息 ≥ 500 MB/s（或经 PRD 评审明确将 `send_batch` 定为该口径并更新验收表）；bench gate 无回归 |
 | WP-C3 | IPC 事件驱动化 | 评估 iceoryx2 `Listener`/`WaitSet` 替代 1 ms 活跃轮询（或分层退避）；保持跨进程退出检测时延（~0.3 s 映射 `Unavailable`） | IPC 空闲 CPU < 0.2%；空闲/退出检测集成测试通过 |
-| WP-C4 | 内存与分配余量优化 | 优化 IPC 活跃 slot（当前 ~4.14 MB，门禁上限 4 MiB，余量 1.3%）与空闲端点（当前 IPC ~232 KB，上限 256 KB）：slot 常驻复用小对象、惰性初始化、共享 inbox/发现端点评估；改善每调用总分配 | 目标：空闲 IPC ≤ 200 KB；活跃 slot ≤ 3 MB（或门禁保留 ≥20% 余量）；每调用总分配 TCP ≤ 10–11 次、IPC ≤ 8–9 次；硬预算不放宽 |
+| WP-C4 | 内存与分配余量优化 | 优化 IPC 活跃 slot（当前 ~4.149 MB，门禁上限 4 MiB，余量约 1.2%）与空闲端点（当前 IPC ~171.5 KB，上限 256 KB）：slot 常驻复用小对象、惰性初始化、共享 inbox/发现端点评估；改善每调用总分配 | 目标：空闲 IPC ≤ 200 KB；活跃 slot ≤ 3 MB（或门禁保留 ≥20% 余量）；每调用总分配 TCP ≤ 10–11 次、IPC ≤ 8–9 次；硬预算不放宽 |
 | WP-C5 | 跨平台基准基线 | 引入 Linux x86_64 专用基准 runner 与按平台区分的基线文件；PR 使用软告警、定时/主干使用硬门禁；记录环境快照模板 | 至少 Darwin arm64 与 Linux x86_64 双基线；CI 报告可按平台复现比较 |
 
 **阶段 C 退出标准**：对照报告完成；PRD 6.1 所有指标达标或经评审确认偏差口径；bench gate 在双平台基线稳定通过。
@@ -97,7 +97,7 @@
 | WP-D2 | 客户端韧性策略 | 可选 crate 或可组合客户端层：断路器（失败率/连续失败阈值、半开探测）、客户端并发/速率限制、与重试预算联动；提供配置与示例 | 单测覆盖状态转换；集成测试验证故障隔离与恢复；文档同步 |
 | WP-D3 | 只读内省/调试工具 | 导出已注册服务/方法/模式的服务列表工具（类似 reflection 的 Rust 侧只读内省）与连接/端点诊断 dump；不提供元数据通道、不暴露 Preamble/TraceContext | 示例 CLI/库接口；测试验证只读且不泄漏私有字段 |
 | WP-D4 | 横切逻辑范例（无拦截器 API） | 提供官方 cookbook 示例：包装生成客户端 stub 实现“调用前注入/调用后记录/鉴权断言”；包装服务端实现统一错误映射；说明与重试/取消的交互 | 示例与文档；不新增拦截器公共 API |
-| WP-D5 | 类型化消息辅助层 | 可选 crate（如 `fh_rpc_typed`）：基于 fh_data 的派生/宏生成强类型请求/响应；与 `Doc`/`DocBuf` 零成本互转；示例覆盖嵌套结构、枚举、可选字段；保持核心无 IDL 定位 | 示例可运行；往返/确定性/错误测试；不影响无类型 API 与现有性能 |
+| WP-D5 | 类型化消息辅助层 | 可选 crate（如 `fh_rpc_typed`）：基于 fh_data 的派生/宏生成强类型请求/响应；与 `Doc`/`DocBuf` 透明互转（复用 FhBin 字节并校验，非零拷贝）；示例覆盖嵌套结构、枚举、可选字段；保持核心无 IDL 定位 | 示例可运行；往返/确定性/错误测试；不影响无类型 API 与现有性能 |
 | WP-D6 | 宏增强与诊断测试 | `#[fh_rpc::service]` 方法级属性（幂等标记、默认截止时间、压缩策略）；完善宏错误信息；补齐 `trybuild` 正反例与 doctest 编译校验；`cargo doc` 警告清零 | 新属性有单元/集成测试；非法用法编译错误清晰；文档示例全部可编译 |
 
 **阶段 D 退出标准**：可观测性与韧性扩展可用；typed 层与宏增强有完整测试和文档。

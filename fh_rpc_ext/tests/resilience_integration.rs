@@ -242,14 +242,15 @@ async fn wait_for_ready_respects_retry_budget_and_remote_origin() {
 
         // Transport-level wait_for_ready consumes the shared retry budget and
         // stops once it is exhausted instead of waiting/spinning forever.
-        let unused = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        // Keep the listener bound but never accept: connect succeeds while the
+        // preface handshake times out as a pre-send transport failure.
+        let _blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused = _blackhole.local_addr().unwrap();
         let resolver = Arc::new(fh_rpc::StaticResolver::new());
         resolver.insert("Flaky", vec![unused]);
         let mut ccfg = ClientConfig::default();
         ccfg.transport_mode = TransportMode::Tcp;
+        ccfg.connect_timeout = Duration::from_millis(50);
         ccfg.resolver = resolver;
         let client2 = Client::new(ccfg).await.unwrap();
         let resilient2 = ResilientClient::new(

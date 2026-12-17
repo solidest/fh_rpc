@@ -418,58 +418,108 @@ async fn seeded_concurrent_cancel_interleaving_keeps_tcp_clean() {
         let (server, client, _addr, flow, _, _, _) = start_tcp(|_, _| {}).await;
         let stub = StageEClient::new(client.handle());
 
-        // Normal work calls interleaved according to the seeded order.
-        let order: Vec<i64> = (0..8).map(|_| (next_order() % 8) as i64).collect();
-        let mut handles = Vec::new();
-        for i in order {
-            let stub = stub.clone();
-            handles.push(tokio::spawn(async move {
-                stub.work_with(CallOptions::deadline(Duration::from_secs(3)), i)
-                    .await
-            }));
+        // Seeded shuffle of work, zero-deadline and gate-cancel operations so
+        // cancellation interleaves with in-flight work deterministically while
+        // still covering every outcome.
+        #[derive(Clone, Copy)]
+        enum Op {
+            Work(i64),
+            ZeroDeadline(i64),
+            CancelGate(i64),
         }
-        for t in handles {
-            assert!(t.await.unwrap().is_ok());
+        let mut ops = vec![
+            Op::Work(1),
+            Op::Work(2),
+            Op::Work(3),
+            Op::Work(4),
+            Op::Work(5),
+            Op::ZeroDeadline(6),
+            Op::ZeroDeadline(7),
+            Op::CancelGate(8),
+            Op::CancelGate(9),
+        ];
+        for i in (1..ops.len()).rev() {
+            let j = next_order() % (i + 1);
+            ops.swap(i, j);
         }
-
-        // Cancellation must propagate to the in-flight server handler.
-        let (cancel_handle, token) = CancelToken::new();
-        let stub_gate = stub.clone();
-        let gate_task = tokio::spawn(async move {
-            stub_gate
-                .gate_with(
-                    CallOptions::deadline(Duration::from_secs(5)).with_cancel_token(token),
-                    21,
-                )
+        let mut work_tasks = Vec::new();
+        let mut deadline_tasks = Vec::new();
+        for op in ops {
+            match op {
+                Op::Work(n) => {
+                    let stub = stub.clone();
+                    work_tasks.push((
+                        n,
+                        tokio::spawn(async move {
+                            stub.work_with(CallOptions::deadline(Duration::from_secs(3)), n)
+                                .await
+                        }),
+                    ));
+                }
+                Op::ZeroDeadline(n) => {
+                    let stub = stub.clone();
+                    deadline_tasks.push((
+                        n,
+                        tokio::spawn(async move {
+                            stub.work_with(CallOptions::deadline(Duration::ZERO), n)
+                                .await
+                        }),
+                    ));
+                }
+                Op::CancelGate(n) => {
+                    let (cancel_handle, token) = CancelToken::new();
+                    let stub_gate = stub.clone();
+                    let gate_task = tokio::spawn(async move {
+                        stub_gate
+                            .gate_with(
+                                CallOptions::deadline(Duration::from_secs(5))
+                                    .with_cancel_token(token),
+                                n,
+                            )
+                            .await
+                    });
+                    wait_until(
+                        || flow.gate_live.load(Ordering::SeqCst),
+                        Duration::from_secs(2),
+                        "server gate handler start",
+                    )
+                    .await;
+                    cancel_handle.cancel();
+                    let res = tokio::time::timeout(Duration::from_secs(2), gate_task)
+                        .await
+                        .expect("cancelled call hung")
+                        .unwrap();
+                    let err = res.expect_err("cancelled gate call must fail");
+                    assert_eq!(err.code(), StatusCode::Cancelled);
+                    wait_until(
+                        || !flow.gate_live.load(Ordering::SeqCst),
+                        Duration::from_secs(2),
+                        "server gate handler drop",
+                    )
+                    .await;
+                }
+            }
+            // Allow spawned work to race with the next seeded operation.
+            tokio::task::yield_now().await;
+        }
+        for (n, task) in work_tasks {
+            assert_eq!(
+                task.await.unwrap().unwrap(),
+                n * 2,
+                "seeded work call {n} returned wrong result"
+            );
+        }
+        for (n, task) in deadline_tasks {
+            let err = task
                 .await
-        });
-        wait_until(
-            || flow.gate_live.load(Ordering::SeqCst),
-            Duration::from_secs(2),
-            "server gate handler start",
-        )
-        .await;
-        cancel_handle.cancel();
-        let res = tokio::time::timeout(Duration::from_secs(2), gate_task)
-            .await
-            .expect("cancelled call hung")
-            .unwrap();
-        let err = res.expect_err("cancelled gate call must fail");
-        assert_eq!(err.code(), StatusCode::Cancelled);
-        wait_until(
-            || !flow.gate_live.load(Ordering::SeqCst),
-            Duration::from_secs(2),
-            "server gate handler drop",
-        )
-        .await;
-
-        // Zero-deadline call is rejected locally/server-side with
-        // DeadlineExceeded and does not leak an active call.
-        let err = stub
-            .work_with(CallOptions::deadline(Duration::ZERO), 3)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), StatusCode::DeadlineExceeded);
+                .unwrap()
+                .expect_err("zero-deadline call must fail");
+            assert_eq!(
+                err.code(),
+                StatusCode::DeadlineExceeded,
+                "seeded zero-deadline call {n}"
+            );
+        }
 
         assert_eq!(
             stub.add_with(CallOptions::deadline(Duration::from_secs(2)), 1)
