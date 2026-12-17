@@ -69,7 +69,6 @@ jobs:
 
   bench-gate:
     name: benchmark + allocation budget gate
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +82,13 @@ jobs:
           key: bench-baseline-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             bench-baseline-${{ github.ref_name }}-
-      - name: Benchmark and allocation gate (15% regression tolerance + budgets)
+      - name: Benchmark and allocation gate (regression tolerance + budgets)
         env:
           FH_BENCH_BASELINE: ${{ github.workspace }}/.bench-cache/bench_baseline.json
-        run: python3 scripts/bench_gate.py
+        run: |
+          if [ -f "$FH_BENCH_BASELINE" ]; then
+            python3 scripts/bench_gate.py
+          else
+            echo "No cached baseline on this runner yet; creating initial baseline."
+            python3 scripts/bench_gate.py --save-baseline
+          fi

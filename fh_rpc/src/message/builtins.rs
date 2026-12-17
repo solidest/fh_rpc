@@ -159,22 +159,41 @@ macro_rules! int_impl {
     ($ty:ty, $as:ident, $variant:ident) => {
         impl Encode for $ty {
             fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-                encode_int_scalar(out, *self as i64)
+                let v = i64::try_from(*self).map_err(|_| {
+                    EncodeError::Other(format!(
+                        "{} value exceeds FhBin signed integer range",
+                        stringify!($ty)
+                    ))
+                })?;
+                encode_int_scalar(out, v)
             }
         }
 
         impl<'de> Decode<'de> for $ty {
             fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
                 if let Some(FastScalar::Int(v)) = try_fast_scalar(src) {
-                    return Ok(v as $ty);
+                    return <$ty>::try_from(v)
+                        .map_err(|_| DecodeError::InvalidType(stringify!($ty)));
                 }
                 let doc = decode_doc(src)?;
                 let root = doc.root();
-                if let Some(v) = root.as_i64() {
-                    return Ok(v as $ty);
+                if root.is_int() {
+                    if let Some(v) = root.as_i64() {
+                        return <$ty>::try_from(v)
+                            .map_err(|_| DecodeError::InvalidType(stringify!($ty)));
+                    }
+                    return Err(DecodeError::InvalidType(stringify!($ty)));
                 }
-                if let Some(v) = root.as_f64() {
-                    return Ok(v as $ty);
+                if root.is_dec() {
+                    if let Some(f) = root.as_f64() {
+                        if !f.is_finite() || f.fract() != 0.0 {
+                            return Err(DecodeError::InvalidType(stringify!($ty)));
+                        }
+                        if f < <$ty>::MIN as f64 || f >= <$ty>::MAX as f64 + 1.0 {
+                            return Err(DecodeError::InvalidType(stringify!($ty)));
+                        }
+                        return Ok(f as $ty);
+                    }
                 }
                 Err(DecodeError::InvalidType(stringify!($ty)))
             }
@@ -514,18 +533,29 @@ impl DecodeOwned for Vec<u8> {
 }
 
 impl Encode for () {
-    fn encode(&self, _out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        Ok(())
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        out.clear();
+        // Exact capacity keeps `Bytes::from(Vec)` allocation-free (one
+        // allocation total for the canonical 11-byte empty object).
+        out.reserve_exact(FHBIN_HEADER.len() + 1);
+        out.extend_from_slice(&FHBIN_HEADER);
+        out.push(0x39);
+        finish_scalar(out)
     }
 }
 
 impl<'de> Decode<'de> for () {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
-        if src.is_empty() {
+        // Canonical empty-object encoding is by far the common case; avoid
+        // building an fh_data document (and its node table) for it.
+        if src == EMPTY_DOC {
+            return Ok(());
+        }
+        let doc = decode_doc(src)?;
+        if doc.root().as_object().is_some_and(|o| o.is_empty()) {
             Ok(())
         } else {
-            // Accept a valid empty-ish FhBin document gracefully.
-            decode_doc(src).map(|_| ())
+            Err(DecodeError::InvalidType("()"))
         }
     }
 }
@@ -630,6 +660,19 @@ mod tests {
             assert!(Vec::<u8>::decode(bad).is_err());
             assert!(i64::decode(bad).is_err());
         }
+        let mut unit = Vec::new();
+        ().encode(&mut unit).unwrap();
+        let mut owned_unit = Vec::new();
+        let mut b = fh_data::DocBuilder::new();
+        b.begin_object().unwrap();
+        b.end_object().unwrap();
+        b.finish()
+            .unwrap()
+            .encode_fhbin_into(&mut owned_unit)
+            .unwrap();
+        assert_eq!(unit, owned_unit);
+        <()>::decode(&unit).unwrap();
+        assert!(<()>::decode(&[0x39]).is_err());
         // Non-canonical scalar encodings must be rejected by the fast path
         // (falling back to fh_data::decode, which reports InvalidStructure).
         let mk = |node: &[u8]| {
@@ -678,6 +721,41 @@ mod tests {
             b.finish().unwrap().encode_fhbin_into(&mut owned).unwrap();
             assert_eq!(got, owned);
             assert_eq!(f64::decode(&got).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn integer_decoding_is_range_checked() {
+        let enc_i64 = |v: i64| {
+            let mut out = Vec::new();
+            v.encode(&mut out).unwrap();
+            out
+        };
+        // Out-of-range signed/unsigned values must fail, never truncate.
+        assert!(i32::decode(&enc_i64(i64::from(i32::MAX) + 1)).is_err());
+        assert!(i32::decode(&enc_i64(i64::from(i32::MIN) - 1)).is_err());
+        assert!(u32::decode(&enc_i64(-1)).is_err());
+        assert!(u32::decode(&enc_i64(i64::from(u32::MAX) + 1)).is_err());
+        assert!(u64::decode(&enc_i64(-1)).is_err());
+        for v in [i32::MIN, i32::MAX, 0] {
+            assert_eq!(i32::decode(&enc_i64(i64::from(v))).unwrap(), v);
+        }
+        for v in [0u32, 1, u32::MAX] {
+            assert_eq!(u32::decode(&enc_i64(i64::from(v))).unwrap(), v);
+        }
+        for v in [0u64, 1, u64::MAX] {
+            let mut out = Vec::new();
+            match v.encode(&mut out) {
+                Ok(()) => assert_eq!(u64::decode(&out).unwrap(), v),
+                Err(_) => assert!(v > i64::MAX as u64),
+            }
+        }
+        // Non-finite / fractional floats cannot decode into integers.
+        for v in [1.5f64, f64::NAN, f64::INFINITY, -1e30] {
+            let mut out = Vec::new();
+            v.encode(&mut out).unwrap();
+            assert!(i64::decode(&out).is_err());
+            assert!(u64::decode(&out).is_err());
         }
     }
 }

@@ -1504,6 +1504,10 @@ async fn tcp_small_send_buffer_partial_writes_roundtrip() {
     let env = Env::start(Tr::Tcp, |s, c| {
         s.tcp.send_buffer_size = Some(4096);
         c.tcp.send_buffer_size = Some(4096);
+        s.mux.stream_recv_window = 1024 * 1024;
+        c.mux.stream_recv_window = 1024 * 1024;
+        s.mux.conn_recv_window = 4 * 1024 * 1024;
+        c.mux.conn_recv_window = 4 * 1024 * 1024;
     })
     .await;
     let mut call = env.stub.upload().await.unwrap();
@@ -1540,6 +1544,82 @@ async fn unknown_method_returns_unimplemented() {
             .await
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::Unimplemented);
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_batch_sends_are_chunked_and_complete() {
+    for tr in Tr::modes() {
+        // The final client-stream response is a single >1 MiB MESSAGE frame, so
+        // both directions need a stream window large enough to reassemble it.
+        let env = Env::start(tr, |s, c| {
+            for cfg in [&mut s.mux, &mut c.mux] {
+                cfg.stream_recv_window = 2 * 1024 * 1024;
+                cfg.conn_recv_window = 8 * 1024 * 1024;
+            }
+        })
+        .await;
+        // >1 MiB server-stream batch (260 x 4 KiB) exercises bounded chunking.
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            env.stub.stream_n_batch("260,4096".to_string()),
+        )
+        .await
+        .expect("start batch stream")
+        .unwrap();
+        let mut count = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), stream.message()).await {
+                Ok(Some(m)) => {
+                    assert_eq!(m.unwrap().len(), 4096);
+                    count += 1;
+                }
+                Ok(None) => break,
+                Err(_) => panic!("batch stream timed out ({tr:?})"),
+            }
+        }
+        assert_eq!(count, 260, "transport {tr:?}");
+        assert_eq!(env.c.stream_sent.load(Ordering::SeqCst), 260);
+
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            env.stub.stream_n_encoded("260,4096".to_string()),
+        )
+        .await
+        .expect("start encoded batch stream")
+        .unwrap();
+        let mut count = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), stream.message()).await {
+                Ok(Some(m)) => {
+                    assert_eq!(m.unwrap().len(), 4096);
+                    count += 1;
+                }
+                Ok(None) => break,
+                Err(_) => panic!("encoded batch stream timed out ({tr:?})"),
+            }
+        }
+        assert_eq!(count, 260, "transport {tr:?}");
+
+        // Client-streaming batch >1 MiB.
+        let mut call = env.stub.upload().await.unwrap();
+        let msgs: Vec<String> = (0..260)
+            .map(|i| {
+                let mut s = format!("{i:04}");
+                s.push_str(&"b".repeat(4092));
+                s
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(10), call.send_batch(msgs))
+            .await
+            .expect("send_batch hung")
+            .unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(10), call.finish())
+            .await
+            .expect("finish hung")
+            .unwrap();
+        assert_eq!(out.len(), 260 * 4096, "transport {tr:?}");
         env.shutdown().await;
     }
 }

@@ -203,27 +203,38 @@ impl ClientInner {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message(format!("resolver returned no endpoints for '{name}'")));
         }
-        let mut cache = lock(&self.cache);
-        let previous = cache
-            .get(name)
-            .map(|c| Arc::clone(&c.entries))
-            .unwrap_or_default();
-        let mut entries = Vec::with_capacity(addrs.len());
-        for addr in addrs {
-            if let Some(existing) = previous.iter().find(|e| e.addr() == addr) {
-                entries.push(Arc::clone(existing));
-            } else {
-                entries.push(Arc::new(EndpointEntry::new(addr)));
+        let (entries, removed) = {
+            let mut cache = lock(&self.cache);
+            let previous = cache
+                .get(name)
+                .map(|c| Arc::clone(&c.entries))
+                .unwrap_or_default();
+            let mut entries = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                if let Some(existing) = previous.iter().find(|e| e.addr() == addr) {
+                    entries.push(Arc::clone(existing));
+                } else {
+                    entries.push(Arc::new(EndpointEntry::new(addr)));
+                }
             }
+            let removed: Vec<Arc<EndpointEntry>> = previous
+                .iter()
+                .filter(|old| !entries.iter().any(|e| e.addr() == old.addr()))
+                .cloned()
+                .collect();
+            let entries = Arc::new(entries);
+            cache.insert(
+                name.to_owned(),
+                CachedEndpoints {
+                    entries: Arc::clone(&entries),
+                    fetched_at: Instant::now(),
+                },
+            );
+            (entries, removed)
+        };
+        for old in removed {
+            close_endpoint_entry(&old, "endpoint removed from resolver result", true).await;
         }
-        let entries = Arc::new(entries);
-        cache.insert(
-            name.to_owned(),
-            CachedEndpoints {
-                entries: Arc::clone(&entries),
-                fetched_at: Instant::now(),
-            },
-        );
         Ok(entries)
     }
 
@@ -275,6 +286,31 @@ impl ClientInner {
             out.extend(cached.entries.iter().cloned());
         }
         out
+    }
+}
+
+async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear_pending: bool) {
+    {
+        let mut guard = entry.tcp_conn.lock().await;
+        if let endpoint::EndpointConnState::Ready(conn) = &*guard {
+            conn.close(
+                RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(reason),
+            );
+        }
+        *guard = endpoint::EndpointConnState::Idle;
+    }
+    if clear_pending {
+        let drained: Vec<_> = {
+            let mut pending = lock(&entry.pending_streams);
+            pending.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in drained {
+            let _ = tx.send(Err(RpcError::new(
+                StatusCode::Unavailable,
+                Origin::Transport,
+            )
+            .with_message(reason)));
+        }
     }
 }
 
@@ -380,27 +416,7 @@ impl Client {
         }
         let entries = self.inner.all_entries();
         for entry in entries {
-            {
-                let mut guard = entry.tcp_conn.lock().await;
-                if let endpoint::EndpointConnState::Ready(conn) = &*guard {
-                    conn.close(
-                        RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                            .with_message("client closed"),
-                    );
-                }
-                *guard = endpoint::EndpointConnState::Idle;
-            }
-            let drained: Vec<_> = {
-                let mut pending = lock(&entry.pending_streams);
-                pending.drain().map(|(_, tx)| tx).collect()
-            };
-            for tx in drained {
-                let _ = tx.send(Err(RpcError::new(
-                    StatusCode::Unavailable,
-                    Origin::Transport,
-                )
-                .with_message("client closed")));
-            }
+            close_endpoint_entry(&entry, "client closed", true).await;
         }
         let mut cache = lock(&self.inner.cache);
         cache.clear();
@@ -416,6 +432,28 @@ impl Drop for Client {
         self.inner.closed.store(true, Ordering::Release);
         if let Some(handle) = lock(&self.health_task).take() {
             handle.abort();
+        }
+        let entries = self.inner.all_entries();
+        if !entries.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                for entry in entries {
+                    handle.spawn(async move {
+                        close_endpoint_entry(&entry, "client dropped", true).await;
+                    });
+                }
+            } else {
+                for entry in &entries {
+                    if let Ok(mut guard) = entry.tcp_conn.try_lock() {
+                        if let endpoint::EndpointConnState::Ready(conn) = &*guard {
+                            conn.close(
+                                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                                    .with_message("client dropped"),
+                            );
+                        }
+                        *guard = endpoint::EndpointConnState::Idle;
+                    }
+                }
+            }
         }
         #[cfg(feature = "ipc")]
         if let Some(rt) = &self.inner.ipc {

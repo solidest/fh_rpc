@@ -2,17 +2,13 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use tokio::sync::Notify;
 
 struct Shared {
     cancelled: AtomicBool,
-}
-
-fn cancel_notify() -> &'static Notify {
-    static NOTIFY: OnceLock<Notify> = OnceLock::new();
-    NOTIFY.get_or_init(Notify::new)
+    notify: Notify,
 }
 
 /// Token passed to a call; resolves when cancelled.
@@ -32,6 +28,7 @@ impl CancelToken {
     pub fn new() -> (CancelHandle, CancelToken) {
         let shared = Arc::new(Shared {
             cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
         });
         (
             CancelHandle {
@@ -60,13 +57,12 @@ impl CancelToken {
     /// Future that completes when the token is cancelled.
     pub fn cancelled(&self) -> impl Future<Output = ()> + Send + 'static {
         let inner = Arc::clone(&self.inner);
-        let notify = cancel_notify();
         async move {
             loop {
                 if inner.cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let notified = notify.notified();
+                let notified = inner.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if inner.cancelled.load(Ordering::Acquire) {
@@ -87,7 +83,7 @@ impl CancelHandle {
     /// Trigger cancellation. Idempotent.
     pub fn cancel(&self) {
         if !self.inner.cancelled.swap(true, Ordering::AcqRel) {
-            cancel_notify().notify_waiters();
+            self.inner.notify.notify_waiters();
         }
     }
 }

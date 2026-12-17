@@ -259,7 +259,13 @@ impl RpcError {
             0x05 => RpcError::new(StatusCode::Internal, Origin::Transport),
             0x06 => RpcError::new(StatusCode::ResourceExhausted, Origin::Transport),
             0x07 => RpcError::new(StatusCode::Unimplemented, Origin::Transport),
-            other => RpcError::with_raw_code(other, Origin::Transport),
+            other => RpcError {
+                code: StatusCode::Unknown,
+                raw_code: other,
+                message: None,
+                detail: None,
+                origin: Origin::Transport,
+            },
         }
     }
 }
@@ -352,6 +358,14 @@ mod tests {
             RpcError::from_reset_code(0x07).code(),
             StatusCode::Unimplemented
         );
+        // Unknown reset codes must map to Unknown (not gRPC status value 12)
+        // while preserving the raw wire code.
+        let unknown = RpcError::from_reset_code(0x0C);
+        assert_eq!(unknown.code(), StatusCode::Unknown);
+        assert_eq!(unknown.raw_code(), 0x0C);
+        let unknown2 = RpcError::from_reset_code(0xDEAD_BEEF);
+        assert_eq!(unknown2.code(), StatusCode::Unknown);
+        assert_eq!(unknown2.raw_code(), 0xDEAD_BEEF);
     }
 
     #[test]

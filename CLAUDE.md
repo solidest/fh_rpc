@@ -11,12 +11,12 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 - `docs/PRD.md`（v1.17）是需求基线：功能需求 FR-xx、行为规格 BR-xx、验收标准 AC-xx。
 - `docs/DESIGN.md`（v1.16）是技术设计基线：trait 宏展开、调用协议与流帧格式、TCP 多路复用绑定与 iceoryx2 IPC 绑定（6.10）、传输自动选择算法（8.5）、状态码映射、超时取消、负载均衡、tracing、资源预算；第 15 章为开放问题与传输层裁决，第 16 章为需求追溯矩阵。
 - `README.md` 面向用户（概览、示例、不包含项声明、安全警示）；`CHANGELOG.md` 记录版本与文档变更。
-- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.17 ↔ DESIGN v1.16）。
+- **文档一致性是硬性验收项（AC-12）**：实现与文档不一致时，应先修订 PRD/DESIGN 并记入 CHANGELOG，再改代码；需求变更须同步 README 与验收标准。版本号交叉引用需保持一致（当前 PRD v1.18 ↔ DESIGN v1.17）。
 - 实现新能力前先查 DESIGN 对应章节与 PRD 追溯矩阵，不要自行发明与设计冲突的 API 或线格式。
 
 ## 公共 API 边界（不可越线）
 
-- **不提供**：元数据（Header/Trailer）、拦截器、TLS 证书校验/鉴权/授权/证书管理、IDL 与代码生成工具链、跨语言 SDK、浏览器端调用、内置注册中心、TCP 回退。公共 API 中不得出现对应接口（AC-10）。
+- **不提供**：元数据（Header/Trailer）、拦截器、TLS 证书校验/鉴权/授权/证书管理、IDL 与代码生成工具链、跨语言 SDK、浏览器端调用、内置注册中心、其他传输协议栈（QUIC/UDP/HTTP/2 等）。公共 API 中不得出现对应接口（AC-10）；同主机 IPC 不可用时的 IPC→TCP 回退属于自适应选择能力（AC-13），不属于被禁止的额外传输协议。
 - **安全模型**：跨主机默认明文 TCP，同主机 IPC 数据位于共享内存（隔离依赖操作系统用户权限与 iceoryx2 访问控制）；不内置 TLS/证书校验/鉴权/加密，也不提供 `CryptoConfig` 之类开关；文档必须显眼声明，不得将其描述为"安全传输"。安全由部署层（TLS 终止代理/服务网格/VPN）或应用层承担。
 - 协议帧中除固定字段（方法名、模式、截止时间、框架私有 `trace_context`）外无用户可读写扩展位；`trace_context` 只由框架读写，不得暴露给业务，也不得用于传递业务参数（BR-12）。
 - 核心运行时依赖仅限 DESIGN 2.4 清单（iceoryx2、tokio、fh_data、bytes、tracing、getrandom、if-addrs）；不引入 HTTP/2、QUIC 等额外传输协议栈，也不引入 `tracing-subscriber`。Cargo features：默认 `["macros", "ipc"]`；`macros` 启用可选依赖 `fh_rpc_macros`；`ipc` 启用可选依赖 `iceoryx2`/`if-addrs`（关闭或不支持平台时 Auto 自动仅用 TCP、`TransportMode::Ipc` 报错）；`serde-adapter` 非默认、启用可选 `serde`。
@@ -32,14 +32,14 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 7. **panic 隔离**：每个服务端调用在独立 tokio 任务中执行并捕获 panic → 映射 `Internal`；框架关键任务同样兜底（DESIGN 9.4）。
 8. **状态码映射集中且唯一**：按 DESIGN 3.3 与 6.5/6.6 的表映射，调用层错误（`Transport`/`Local`）与应用层错误（`Remote` + fh_data 详情）分离；未知线上状态码映射为 `Unknown` 并在 `RpcError::raw_code` 保留原始数值；`RpcError` 保持轻量可克隆（`size_of` 断言约束，目标 ≤ 64 字节），常见调用层错误不产生堆分配，`message`/`detail` 仅在存在时以共享引用分配。
 9. **测试门禁覆盖鲁棒性**：畸形/截断/位翻转输入测试、`cargo-fuzz` 覆盖连接前导/MuxFrame/流内帧与 PREAMBLE/STATUS 解码入口、回环集成测试覆盖取消/超时/背压/重置信用回收/连接窗口边界/提前结束/重连、配置越界报错、公共 API 无禁用接口的编译期断言（AC-10/11，DESIGN 14.1–14.3）。
-10. **性能与分配预算**：每在途调用额外堆分配 ≤ 2 次（框架调用状态口径）；空闲端点 < 256 KB；IPC 活跃 slot ≤ 4 MiB（`max_borrowed_samples` 默认 16）；空闲 CPU ≤ 2%；稳态每调用总堆分配 TCP ≤ 15 / IPC ≤ 20（当前实测 ~12.2 / ~10.0）；解码热路径零拷贝（`Doc<'a>`/`DocBuf` 借用 `Bytes`；IPC 下直接借用 iceoryx2 共享内存样本切片）；编码缓冲用连接/任务级池、预编码帧或 IPC loaned 样本；基准在 M1 建立并覆盖 IPC 与回环 TCP，`alloc_probe`/`bench_gate.py`（默认 3 次重复取中位数，基线 1–100 µs 指标延迟使用 25% 相对或最多 40% 的 8 µs 绝对抖动容差、吞吐使用 25% 相对容差，其余 15%）校验上述预算与回归容差，守住 6.1 节达标线（超限需书面说明）。
+10. **性能与分配预算**：每在途调用额外堆分配 ≤ 2 次（框架调用状态口径）；空闲端点 < 256 KB；IPC 活跃 slot ≤ 4 MiB（`max_borrowed_samples` 默认 16）；空闲 CPU ≤ 2%；稳态每调用总堆分配 TCP ≤ 15 / IPC ≤ 20（当前实测 ~14.2 / ~11.0）；解码热路径零拷贝（`Doc<'a>`/`DocBuf` 借用 `Bytes`；IPC 下直接借用 iceoryx2 共享内存样本切片）；编码缓冲用连接/任务级池、预编码帧或 IPC loaned 样本；基准在 M1 建立并覆盖 IPC 与回环 TCP，`alloc_probe`/`bench_gate.py`（默认 3 次重复取中位数，基线 1–100 µs 指标延迟使用 25% 相对或最多 40% 的 8 µs 绝对抖动容差、吞吐使用 25% 相对容差，其余 15%）校验上述预算与回归容差，守住 6.1 节达标线（超限需书面说明）。
 11. **传输选择与 IPC 鲁棒性**：`TransportMode::Auto` 下同主机判定基于 loopback + 本机地址集（`if-addrs`/`local_ips` 覆盖），不确定或远端目标保守走 TCP；`Local` 目标使用 IPC 前必须经 iceoryx2 服务发现探测，失败按 `allow_ipc_fallback_to_tcp` 回退 TCP 或返回 `Unavailable`；`Ipc` 模式对远程目标/无 feature/不支持平台返回明确错误；IPC 信封与样本长度/版本/通道 ID 全部受检，非法样本丢弃并记录错误、不得 panic；通道/样本/共享内存资源在成功、取消、超时、错误、对端进程退出时由 RAII 与空闲超时清理释放，不得泄漏；IPC 通道队列有界且阻塞投递，不丢弃最旧样本、不无界缓冲（PRD FR-04、BR-15、DESIGN 6.10/8.4–8.6）。
 
 ## 实现时需遵守的关键设计约定
 
 - 服务 trait 经 `#[fh_rpc::service]` 属性宏规范化为 RPITIT（`impl Future + Send`）并生成客户端 stub 与服务端分发器；四种调用模式由方法签名判定，流式消息类型由 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型参数携带（不得缺失；DESIGN 4.1）；同时必须支持**不用宏的手工注册与分发**（AC-01，`macros` feature 关闭路径）。
 - 客户端返回值类型由服务端返回类型映射：`Doc<'a>` → `DocBuf`（通过 `as_doc(&self) -> Doc<'_>` 访问，不实现 `Deref`），裸类型不变，自定义类型需实现 `Encode`/`Decode`/`DecodeOwned`/`ServerMessage`（DESIGN 4.4、5.1、5.4）。客户端流式句柄的 `send`/`finish`/`finish_send`/`message` 均为 `async fn`。
-- 流式发送端除 `send_batch` 外提供预编码批量 API：`ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink` 的 `encode_frame`（返回完整 MESSAGE 流内帧 `Bytes`）与 `send_encoded_batch`；发送前必须重新校验每个帧（MESSAGE、flags=0、`len ≤ max_message_size`、总长精确匹配），`ResponseSink` 对 Unary 模式拒绝预编码批量；线格式保持逐消息流内帧。TCP 直写快路径必须保持与 writer 任务的字节顺序（`pending_outbound` 仅在写完成后递减）并在 pending/部分写/失败时正确回退或关闭连接；TCP 流接收等待通过每流 `recv_waker` 在读批次末定向唤醒，不能退回连接级全局广播；单块消息帧使用 `send_encoded_frame`/`fast_write_encoded_frame`（双 `IoSlice` 零拷贝 `try_write_vectored`，仅 `WouldBlock` 才等待 `writable()`），退回通用分段路径前必须归还本地信用；`MuxConn` 关闭状态以原子 `closed_flag` 快速判断；内置标量 `Encode` 直接写 FhBin v2 标量记录并需与 `fh_data::DocBuilder` owned 编码逐字节一致；内置标量快速解码必须拒绝非规范编码（短长度必须短标签、fixint 范围必须 fixint）并回退 `fh_data` 错误；IPC 取消/超时/丢弃的调用不得将 slot 归还复用池（防止旧服务端管线消费新调用前言），服务端 `ServerCallControl` 仅在无其他 `Arc` 引用时回收复用；大载荷流内帧经 `send_bytes_parts` 以 `STREAM_DATA` 分段零拷贝发送（接收端跨段重组），小载荷保留合并帧；`fast_write_frame_refs` 的分散写上限 32 帧，部分写（含 >128 KiB 批次）必须重建并仅发送剩余字节，不得回退为整批重发。
+- 流式发送端除 `send_batch` 外提供预编码批量 API：`ResponseSink`/`ClientStreamCall`/`BidiCall`/`RequestSink` 的 `encode_frame`（返回完整 MESSAGE 流内帧 `Bytes`）与 `send_encoded_batch`；发送前必须重新校验每个帧（MESSAGE、flags=0、`len ≤ max_message_size`、总长精确匹配），`ResponseSink` 对 Unary 模式拒绝预编码批量；线格式保持逐消息流内帧；TCP 批量按 ≤1 MiB 线上字节分片顺序发送，不得一次性物化无界迭代器；`PREAMBLE`/`TraceContext` 编解码类型不公开导出（BR-12）。TCP 直写快路径必须保持与 writer 任务的字节顺序（`pending_outbound` 仅在写完成后递减）并在 pending/部分写/失败时正确回退或关闭连接；TCP 流接收等待通过每流 `recv_waker` 在读批次末定向唤醒，不能退回连接级全局广播；单块消息帧使用 `send_encoded_frame`/`fast_write_encoded_frame`（双 `IoSlice` 零拷贝 `try_write_vectored`，仅 `WouldBlock` 才等待 `writable()`），退回通用分段路径前必须归还本地信用；`MuxConn` 关闭状态以原子 `closed_flag` 快速判断；内置标量 `Encode` 直接写 FhBin v2 标量记录并需与 `fh_data::DocBuilder` owned 编码逐字节一致；内置标量快速解码必须拒绝非规范编码（短长度必须短标签、fixint 范围必须 fixint）并回退 `fh_data` 错误；IPC 取消/超时/丢弃的调用不得将 slot 归还复用池（防止旧服务端管线消费新调用前言），服务端 `ServerCallControl` 仅在无其他 `Arc` 引用时回收复用；大载荷流内帧经 `send_bytes_parts` 以 `STREAM_DATA` 分段零拷贝发送（接收端跨段重组），小载荷保留合并帧；`fast_write_frame_refs` 的分散写上限 32 帧，部分写（含 >128 KiB 批次）必须重建并仅发送剩余字节，不得回退为整批重发。
 - 流布局：Unary 用一条双向逻辑流；三种流式模式请求/响应各用一条单向逻辑流，响应流由服务端以 PREAMBLE 中 `call_id` 关联打开。传输为 TCP 上的自定义多路复用：22 字节连接前导（含窗口/流上限与 `reject_reason`）→ 14 字节头 MuxFrame（`STREAM_OPEN/DATA/FIN/RESET`、`STOP_SENDING`、`WINDOW_UPDATE`、`PING/PONG`、`GOAWAY`）→ 逻辑流内 6 字节头 StreamFrame（`PREAMBLE/MESSAGE/STATUS`）；流首帧必须为 PREAMBLE，响应方向末帧必须为 STATUS。连接窗口耗尽时会形成连接级背压，“互不阻塞”仅以连接窗口未耗尽为前提（DESIGN 6.2–6.9）。
 - 双传输统一抽象：调用协议（`PREAMBLE`/`MESSAGE`/`STATUS`、状态码、取消错误码、截止时间、四种模式）与传输无关（DESIGN 6.3–6.8）；TCP 绑定 = 22 字节连接前导 + 14 字节头 MuxFrame + 逻辑流窗口流控（6.2.1–6.2.3、6.9）；iceoryx2 绑定 = 有界通道 slot 池（逻辑按调用 `channel_id` 隔离、物理 `req/resp/c2s/s2c` 复用、每调用原子信用限流与半窗口 `CREDIT` 批处理） + 受检 `IpcEnvelope`/28 字节 `Discovery`（6.10）；inbox 发现连接表受 `IpcConfig.max_inbox_publishers`（默认 48）约束，数据服务借用样本上限受 `IpcConfig.max_borrowed_samples`（默认 16，1..=4096）约束；活跃轮询短窗口后指数退避空闲睡眠以兼顾延迟与空闲 CPU。服务端默认同时暴露 IPC 与 TCP 入口，共用 `ServiceRegistry`/运行时；`Server::bind` 以实际 TCP 端口派生 IPC 命名空间 `fh_rpc/<namespace>/<port>`。传输选择器为纯逻辑组件（`LocalAddressProvider`/`IpcAvailabilityProbe` 可注入以便单测）；Span 带 `rpc.transport = "ipc" | "tcp"`。
 - 截止时间只传剩余毫秒（不信赖两端时钟同步）；两端均用 `Instant::now().checked_add(deadline)` 计算且溢出时按无截止处理，绝不 panic；`u64::MAX` 约定为无截止哨兵（DESIGN 9.1–9.2，两种传输一致）。
@@ -51,7 +51,7 @@ fh_rpc 是一个**纯 Rust、无 IDL 的 RPC 框架**（自适应双传输：同
 ### 总则
 
 - **先测后改**：新功能必须随实现交付测试；修复 bug 必须先写一个能复现失败的回归测试，再修复使其通过。
-- **每项验收有测试**：AC-01～AC-12 每一条都必须能在 `tests/` 或单元测试中找到对应断言（对照 DESIGN 14.1 与 PRD 第 8 章验收标准表）。公共 API 需有可运行的 doctest 或示例。
+- **每项验收有测试**：AC-01～AC-13 每一条都必须能在 `tests/` 或单元测试中找到对应断言（对照 DESIGN 14.1 与 PRD 第 8 章验收标准表；含 AC-13 自适应双传输自动选择/回退与关闭 ipc feature 降级路径）。公共 API 需有可运行的 doctest 或示例。
 - **测试必须稳定可复现**：禁用真实 `sleep` 等待与宽松时间断言（超时相关使用 `tokio::time::pause` 虚拟时间或明确上限的 `tokio::time::timeout`）；随机策略使用可注入种子；单测并发运行不共享端口/全局状态；每个测试自带超时，失败时不得挂死。
 - **不留残留**：测试结束必须关闭端点与任务；不得访问外网；不依赖本机环境变量。
 

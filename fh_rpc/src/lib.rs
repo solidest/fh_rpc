@@ -22,6 +22,15 @@
 //! ```compile_fail
 //! use fh_rpc::TlsConfig;
 //! ```
+//!
+//! Framework-private trace context and stream preamble types are not exposed:
+//!
+//! ```compile_fail
+//! use fh_rpc::proto::Preamble;
+//! ```
+//! ```compile_fail
+//! use fh_rpc::proto::TraceContext;
+//! ```
 
 #[cfg(target_endian = "big")]
 compile_error!("fh_rpc only supports little-endian targets");
@@ -53,7 +62,7 @@ pub use message::{
     BidiCall, ClientStreamCall, Decode, DecodeError, DecodeOwned, DocBuf, Encode, EncodeError,
     Message, RequestSink, RequestStream, ResponseSink, ResponseStream, ServerMessage,
 };
-pub use proto::{CallMode, Frame, FrameLimits, Preamble, Status, TraceContext};
+pub use proto::{CallMode, Frame, FrameLimits, Status};
 pub use server::{
     BindError, DispatchFn, MethodDef, MethodEntry, RegisterError, Server, ServerCall,
     ServiceDescriptor, ServiceSet,

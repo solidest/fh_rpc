@@ -468,6 +468,36 @@ async fn handle_incoming_stream(
         );
         return;
     }
+    if let Some(e) = entry.as_ref() {
+        if e.mode != mode {
+            drop(conn_permit);
+            drop(endpoint_permit);
+            let _ = send_status_and_fin(
+                response_for_frames,
+                StatusCode::InvalidArgument,
+                "call mode mismatch",
+                &limits,
+            )
+            .await;
+            response_for_frames.release().await;
+            stream.release().await;
+            trace::finish_span(
+                &span,
+                cfg.event_level,
+                trace::FinishInfo {
+                    code: StatusCode::InvalidArgument,
+                    raw_code: StatusCode::InvalidArgument.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("call mode mismatch".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
+    }
 
     let (handle, cancel_token) = CancelToken::new();
     stream.attach_cancel(handle.clone());

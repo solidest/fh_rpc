@@ -386,7 +386,7 @@ impl ServerCall {
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
                 let _guard = b.recv_lock.lock().await;
-                let _ = self.check_deadline();
+                self.check_deadline()?;
                 let frame = match b.request.read_frame(&b.limits).await {
                     Ok(f) => f,
                     Err(e) => {
@@ -509,6 +509,26 @@ impl ServerCall {
         }
     }
 
+    async fn send_tcp_wire_batch(
+        &self,
+        response: &MuxStream,
+        bytes: Bytes,
+        count: usize,
+    ) -> Result<(), RpcError> {
+        let len = bytes.len();
+        response.send_bytes_batched(bytes, false).await?;
+        self.inner
+            .messages_sent
+            .fetch_add(count as u64, Ordering::Relaxed);
+        if count > 0 {
+            let per = len.checked_div(count).unwrap_or(0);
+            for _ in 0..count {
+                trace::emit_response_decoded(&self.inner.span, self.inner.event_level, per);
+            }
+        }
+        Ok(())
+    }
+
     /// Encode and send a batch of messages. TCP builds all stream frames in
     /// one contiguous buffer and writes them as one batch; IPC sends each
     /// message through the per-call sample channel with credit flow control.
@@ -528,24 +548,16 @@ impl ServerCall {
         }
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
-                let (out, count) =
-                    crate::message::encode_stream_frames_batch(msgs, self.inner.max_message_size)?;
-                if count == 0 {
-                    return Ok(());
-                }
-                let bytes = Bytes::from(out);
-                let len = bytes.len();
+                let max = self.inner.max_message_size;
+                let mut enc = crate::message::StreamBatchEncoder::new(max);
                 let _guard = b.send_lock.lock().await;
-                b.response.send_bytes_batched(bytes, false).await?;
-                self.inner
-                    .messages_sent
-                    .fetch_add(count as u64, Ordering::Relaxed);
-                for _ in 0..count {
-                    trace::emit_response_decoded(
-                        &self.inner.span,
-                        self.inner.event_level,
-                        len / count,
-                    );
+                for msg in msgs {
+                    if let Some((bytes, count)) = enc.push(&msg)? {
+                        self.send_tcp_wire_batch(&b.response, bytes, count).await?;
+                    }
+                }
+                if let Some((bytes, count)) = enc.finish() {
+                    self.send_tcp_wire_batch(&b.response, bytes, count).await?;
                 }
                 Ok(())
             }
@@ -584,45 +596,36 @@ impl ServerCall {
         }
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
-                let frames: Vec<F> = frames.into_iter().collect();
-                let mut total = 0usize;
-                for frame in &frames {
-                    let frame = frame.as_ref();
-                    crate::message::validate_encoded_message_frame(
-                        frame,
-                        self.inner.max_message_size,
-                    )?;
-                    total = total.checked_add(frame.len()).ok_or_else(|| {
-                        RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                            .with_message("encoded batch too large")
-                    })?;
-                }
-                if frames.is_empty() {
-                    return Ok(());
-                }
-                let mut out = Vec::new();
-                out.try_reserve_exact(total).map_err(|_| {
-                    RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                        .with_message("encoded batch allocation failed")
-                })?;
-                for frame in &frames {
-                    out.extend_from_slice(frame.as_ref());
-                }
-                let count = frames.len();
-                let len = out.len();
+                let max = self.inner.max_message_size;
                 let _guard = b.send_lock.lock().await;
-                b.response
-                    .send_bytes_batched(Bytes::from(out), false)
-                    .await?;
-                self.inner
-                    .messages_sent
-                    .fetch_add(count as u64, Ordering::Relaxed);
-                for _ in 0..count {
-                    trace::emit_response_decoded(
-                        &self.inner.span,
-                        self.inner.event_level,
-                        len / count,
-                    );
+                let mut out: Vec<u8> = Vec::new();
+                let mut count = 0usize;
+                for frame in frames {
+                    let frame = frame.as_ref();
+                    crate::message::validate_encoded_message_frame(frame, max)?;
+                    if !out.is_empty()
+                        && out.len().saturating_add(frame.len())
+                            > crate::message::MAX_BATCH_WIRE_BYTES
+                    {
+                        let bytes = Bytes::from(std::mem::take(&mut out));
+                        self.send_tcp_wire_batch(&b.response, bytes, count).await?;
+                        count = 0;
+                    }
+                    out.try_reserve(frame.len()).map_err(|_| {
+                        RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                            .with_message("encoded batch allocation failed")
+                    })?;
+                    out.extend_from_slice(frame);
+                    count += 1;
+                    if out.len() >= crate::message::MAX_BATCH_WIRE_BYTES {
+                        let bytes = Bytes::from(std::mem::take(&mut out));
+                        self.send_tcp_wire_batch(&b.response, bytes, count).await?;
+                        count = 0;
+                    }
+                }
+                if count > 0 {
+                    self.send_tcp_wire_batch(&b.response, Bytes::from(out), count)
+                        .await?;
                 }
                 Ok(())
             }
@@ -696,6 +699,7 @@ impl ServerCall {
                 }
             }
         };
+        let status_ok = status.code == StatusCode::Ok;
         let _ = self.inner.terminal.set((
             status.code,
             status.raw_code,
@@ -710,7 +714,7 @@ impl ServerCall {
                 let _guard = b.send_lock.lock().await;
                 let status_bytes = Bytes::from(encoded_frame);
                 let res = if self.inner.mode == CallMode::Unary {
-                    if let Some(p) = self.inner.unary_response_buf.get() {
+                    if let Some(p) = self.inner.unary_response_buf.get().filter(|_| status_ok) {
                         if p.len() > 2048 {
                             let header = crate::message::encode_message_header(p.len())?;
                             b.response

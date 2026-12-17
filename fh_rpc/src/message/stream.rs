@@ -270,6 +270,24 @@ pub struct RequestSink<Req> {
     _marker: PhantomData<fn() -> Req>,
 }
 
+impl<Req, Resp> BidiCall<Req, Resp> {
+    /// Convert this bidirectional call into its request-side sender handle.
+    /// Response messages are no longer delivered after conversion.
+    pub fn into_request_sink(self) -> RequestSink<Req> {
+        RequestSink {
+            raw: self.raw,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<Req> RequestSink<Req> {
+    /// Cancel the underlying call.
+    pub fn cancel(&self) {
+        self.raw.cancel();
+    }
+}
+
 impl<Req: ServerMessage> RequestSink<Req> {
     pub async fn send<M: Encode>(&mut self, msg: M) -> Result<(), RpcError> {
         let max = self.raw.max_message_size();

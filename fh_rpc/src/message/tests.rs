@@ -92,3 +92,54 @@ fn encode_error_maps() {
     let e = encode_message(&String::from("x"), 0).unwrap_err();
     assert_eq!(e.code(), crate::error::StatusCode::ResourceExhausted);
 }
+
+#[test]
+fn stream_batch_encoder_chunks_bounded_wire_size() {
+    // 1 KiB payloads: 1100 messages exceed the 1 MiB batch bound and must be
+    // emitted as multiple bounded batches without losing any frame.
+    let payload = "x".repeat(1000);
+    let total = 1100usize;
+    let mut enc = StreamBatchEncoder::new(64 * 1024 * 1024);
+    let mut batches = 0usize;
+    let mut count_total = 0usize;
+    let verify = |bytes: Bytes, count: usize| {
+        assert!(!bytes.is_empty());
+        let mut rest: &[u8] = &bytes;
+        let mut in_batch = 0usize;
+        while !rest.is_empty() {
+            let header = crate::proto::FrameHeader::decode(rest).unwrap();
+            assert_eq!(header.ty, crate::proto::FrameType::Message.as_u8());
+            assert_eq!(header.flags, 0);
+            let total_frame = 6 + header.len as usize;
+            assert!(rest.len() >= total_frame);
+            let msg = String::decode(&rest[6..total_frame]).unwrap();
+            assert_eq!(msg.len(), 1000);
+            rest = &rest[total_frame..];
+            in_batch += 1;
+        }
+        assert_eq!(in_batch, count);
+    };
+    for i in 0..total {
+        // Vary payload prefix slightly to ensure ordering is preserved.
+        let mut msg = format!("{i:04}");
+        msg.push_str(&payload[4..]);
+        if let Some((bytes, count)) = enc.push(&msg).unwrap() {
+            assert!(bytes.len() <= MAX_BATCH_WIRE_BYTES);
+            verify(bytes, count);
+            batches += 1;
+            count_total += count;
+        }
+    }
+    if let Some((bytes, count)) = enc.finish() {
+        assert!(bytes.len() <= MAX_BATCH_WIRE_BYTES);
+        verify(bytes, count);
+        batches += 1;
+        count_total += count;
+    }
+    assert!(batches >= 2, "expected chunking, got {batches} batch(es)");
+    assert_eq!(count_total, total);
+    // Oversized messages fail at encode time.
+    let mut enc = StreamBatchEncoder::new(16);
+    assert!(enc.push(&"y".repeat(100)).is_err());
+    assert!(enc.finish().is_none());
+}

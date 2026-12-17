@@ -102,6 +102,11 @@ pub fn server_preface(cfg: &ServerConfig) -> ConnectionPreface {
 /// Validate an incoming peer preface against protocol rules and configured
 /// bounds. Returns the reject reason to send on failure.
 pub fn validate_peer_preface(preface: &ConnectionPreface) -> Result<(), RejectReason> {
+    // REJECT is only legal in a server-to-client preface; a client must never
+    // send it, and a non-reject preface must not claim a reject reason.
+    if preface.is_reject() {
+        return Err(RejectReason::ProtocolError);
+    }
     if preface.proto_version != PROTOCOL_VERSION {
         return Err(RejectReason::VersionUnsupported);
     }

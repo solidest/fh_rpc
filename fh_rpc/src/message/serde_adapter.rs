@@ -91,11 +91,9 @@ impl<'a> ser::Serializer for &'a mut DocSer<'a> {
         self.b.int(v as i64).map_err(DocSer::map_err)
     }
     fn serialize_u64(self, v: u64) -> Result<(), AdapterError> {
-        if let Ok(i) = i64::try_from(v) {
-            self.b.int(i).map_err(DocSer::map_err)
-        } else {
-            self.b.dec(v as f64).map_err(DocSer::map_err)
-        }
+        let i = i64::try_from(v)
+            .map_err(|_| AdapterError("u64 value exceeds FhBin signed integer range".into()))?;
+        self.b.int(i).map_err(DocSer::map_err)
     }
     fn serialize_f32(self, v: f32) -> Result<(), AdapterError> {
         self.b.dec(v as f64).map_err(DocSer::map_err)
@@ -543,6 +541,62 @@ where
 
 struct StrDe<'a>(&'a str);
 
+fn deserialize_signed_node<'de, V: Visitor<'de>>(
+    node: fh_data::NodeView<'_>,
+    visitor: V,
+    min: i64,
+    max: i64,
+) -> Result<V::Value, AdapterError> {
+    let value: i64 = if node.is_int() {
+        node.as_i64()
+            .ok_or_else(|| AdapterError("expected signed integer".into()))?
+    } else if node.is_dec() {
+        let f = node
+            .as_f64()
+            .ok_or_else(|| AdapterError("expected signed integer".into()))?;
+        if !f.is_finite() || f.fract() != 0.0 {
+            return Err(AdapterError("expected signed integer".into()));
+        }
+        if f < min as f64 || f >= max as f64 + 1.0 {
+            return Err(AdapterError("signed integer out of range".into()));
+        }
+        f as i64
+    } else {
+        return Err(AdapterError("expected signed integer".into()));
+    };
+    if value < min || value > max {
+        return Err(AdapterError("signed integer out of range".into()));
+    }
+    visitor.visit_i64(value)
+}
+
+fn deserialize_unsigned_node<'de, V: Visitor<'de>>(
+    node: fh_data::NodeView<'_>,
+    visitor: V,
+    max: u64,
+) -> Result<V::Value, AdapterError> {
+    let value: u64 = if node.is_int() {
+        let v = node
+            .as_i64()
+            .ok_or_else(|| AdapterError("expected unsigned integer".into()))?;
+        u64::try_from(v).map_err(|_| AdapterError("expected unsigned integer".into()))?
+    } else if node.is_dec() {
+        let f = node
+            .as_f64()
+            .ok_or_else(|| AdapterError("expected unsigned integer".into()))?;
+        if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f >= u64::MAX as f64 + 1.0 {
+            return Err(AdapterError("expected unsigned integer".into()));
+        }
+        f as u64
+    } else {
+        return Err(AdapterError("expected unsigned integer".into()));
+    };
+    if value > max {
+        return Err(AdapterError("unsigned integer out of range".into()));
+    }
+    visitor.visit_u64(value)
+}
+
 impl<'de, 'a> de::Deserializer<'de> for StrDe<'a> {
     type Error = AdapterError;
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
@@ -610,38 +664,28 @@ where
         visitor.visit_bool(v)
     }
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_i64(visitor)
+        deserialize_signed_node(self.node, visitor, i8::MIN as i64, i8::MAX as i64)
     }
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_i64(visitor)
+        deserialize_signed_node(self.node, visitor, i16::MIN as i64, i16::MAX as i64)
     }
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_i64(visitor)
+        deserialize_signed_node(self.node, visitor, i32::MIN as i64, i32::MAX as i64)
     }
     fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        let v = self
-            .node
-            .as_i64()
-            .ok_or_else(|| AdapterError("expected integer".into()))?;
-        visitor.visit_i64(v)
+        deserialize_signed_node(self.node, visitor, i64::MIN, i64::MAX)
     }
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_u64(visitor)
+        deserialize_unsigned_node(self.node, visitor, u8::MAX as u64)
     }
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_u64(visitor)
+        deserialize_unsigned_node(self.node, visitor, u16::MAX as u64)
     }
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        self.deserialize_u64(visitor)
+        deserialize_unsigned_node(self.node, visitor, u32::MAX as u64)
     }
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
-        if let Some(v) = self.node.as_i64() {
-            return visitor.visit_u64(v.max(0) as u64);
-        }
-        if let Some(v) = self.node.as_f64() {
-            return visitor.visit_u64(v as u64);
-        }
-        Err(AdapterError("expected integer".into()))
+        deserialize_unsigned_node(self.node, visitor, u64::MAX)
     }
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
         self.deserialize_f64(visitor)
@@ -664,6 +708,9 @@ where
         let c = chars
             .next()
             .ok_or_else(|| AdapterError("empty string for char".into()))?;
+        if chars.next().is_some() {
+            return Err(AdapterError("expected single-character string".into()));
+        }
         visitor.visit_char(c)
     }
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, AdapterError> {
@@ -911,4 +958,72 @@ impl<T: DeserializeOwned> DecodeOwned for Serde<T> {
 #[allow(dead_code)]
 fn _rpc_err_ref(e: RpcError) -> StatusCode {
     e.code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Decode, Encode};
+
+    fn enc<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, RpcError> {
+        let mut out = Vec::new();
+        Serde(v).encode(&mut out).map_err(|e| {
+            RpcError::local_message(
+                crate::error::StatusCode::InvalidArgument,
+                format!("encode failed: {e}"),
+            )
+        })?;
+        Ok(out)
+    }
+
+    fn dec<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
+        Serde::<T>::decode(bytes).map(|s| s.0)
+    }
+
+    #[test]
+    fn unsigned_validation_rejects_lossy_values() {
+        // u64 > i64::MAX cannot be represented by FhBin's signed integers.
+        assert!(enc(&u64::MAX).is_err());
+        assert!(enc(&(i64::MAX as u64)).is_ok());
+        assert_eq!(
+            dec::<u64>(&enc(&(i64::MAX as u64)).unwrap()).unwrap(),
+            i64::MAX as u64
+        );
+
+        // Negative, fractional and out-of-range values must not truncate.
+        let neg = enc(&-1i64).unwrap();
+        assert!(dec::<u64>(&neg).is_err());
+        assert!(dec::<u8>(&neg).is_err());
+        let frac = enc(&1.5f64).unwrap();
+        assert!(dec::<u64>(&frac).is_err());
+        assert!(dec::<u32>(&frac).is_err());
+        assert_eq!(dec::<u64>(&enc(&3.0f64).unwrap()).unwrap(), 3);
+        let big = enc(&256u16).unwrap();
+        assert!(dec::<u8>(&big).is_err());
+        assert_eq!(dec::<u16>(&big).unwrap(), 256);
+        let wide = enc(&65000u32).unwrap();
+        assert!(dec::<u8>(&wide).is_err());
+        // Signed integer narrowing must reject out-of-range values too.
+        let big_i = enc(&300i64).unwrap();
+        assert!(dec::<i8>(&big_i).is_err());
+        assert!(dec::<i16>(&big_i).is_ok());
+        let neg_big = enc(&-200i64).unwrap();
+        assert!(dec::<i8>(&neg_big).is_err());
+        let frac_i = enc(&2.5f64).unwrap();
+        assert!(dec::<i64>(&frac_i).is_err());
+        assert!(dec::<i8>(&frac_i).is_err());
+        assert_eq!(dec::<i8>(&enc(&-7i8).unwrap()).unwrap(), -7);
+    }
+
+    #[test]
+    fn char_requires_exactly_one_scalar_value() {
+        let one = enc(&'a').unwrap();
+        assert_eq!(dec::<char>(&one).unwrap(), 'a');
+        let multi = enc(&"ab").unwrap();
+        assert!(dec::<char>(&multi).is_err());
+        let empty = enc(&"").unwrap();
+        assert!(dec::<char>(&empty).is_err());
+        let unicode = enc(&"世").unwrap();
+        assert_eq!(dec::<char>(&unicode).unwrap(), '世');
+    }
 }

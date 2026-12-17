@@ -174,12 +174,11 @@ pub(crate) fn emit_error(
     code: StatusCode,
     reason: Option<&str>,
 ) {
-    if span.is_disabled() {
+    if level < EventLevel::Error {
         return;
     }
-    if level >= EventLevel::Error {
-        let _g = span.enter();
-        let reason = reason.unwrap_or("");
+    let reason = reason.unwrap_or("");
+    if span.is_disabled() {
         tracing::error!(
             target: "fh_rpc",
             status_code = raw_code,
@@ -187,7 +186,16 @@ pub(crate) fn emit_error(
             reason,
             "call.error"
         );
+        return;
     }
+    let _g = span.enter();
+    tracing::error!(
+        target: "fh_rpc",
+        status_code = raw_code,
+        status_name = code.name(),
+        reason,
+        "call.error"
+    );
 }
 
 pub(crate) struct FinishInfo {
@@ -204,6 +212,15 @@ pub(crate) struct FinishInfo {
 /// Record terminal fields and emit the terminal events for a Span.
 pub(crate) fn finish_span(span: &Span, level: EventLevel, info: FinishInfo) {
     if span.is_disabled() {
+        if !info.success {
+            emit_error(
+                span,
+                level,
+                info.raw_code,
+                info.code,
+                info.reason.as_deref(),
+            );
+        }
         return;
     }
     span.record("rpc.status_code", info.raw_code);

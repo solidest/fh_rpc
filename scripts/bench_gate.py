@@ -254,56 +254,151 @@ def merge_run_metrics(runs: list[dict]) -> dict:
         times = [e["median_ns"] for e in entries if "median_ns" in e]
         if times:
             item["median_ns"] = statistics.median(times)
-        through = [
-            e["throughput"]
-            for e in entries
-            if "throughput" in e and "throughput_unit" in e
+        through_entries = [
+            e for e in entries if "throughput" in e and "throughput_unit" in e
         ]
-        if through:
-            unit = entries[0].get("throughput_unit")
+        if through_entries:
+            unit = through_entries[0].get("throughput_unit")
             same_unit = [
-                e["throughput"] for e in entries if e.get("throughput_unit") == unit
+                e["throughput"]
+                for e in through_entries
+                if e.get("throughput_unit") == unit
             ]
-            item["throughput"] = statistics.median(same_unit)
-            item["throughput_unit"] = unit
+            if same_unit:
+                item["throughput"] = statistics.median(same_unit)
+                item["throughput_unit"] = unit
         merged[name] = item
     return merged
 
 
 def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
     failures = []
-    for name, base in baseline.items():
+    if not baseline:
+        return ["baseline is empty or unreadable"]
+    for name, base in sorted(baseline.items()):
+        if not isinstance(base, dict):
+            failures.append(f"baseline entry for {name} is malformed")
+            continue
         cur = metrics.get(name)
         if cur is None:
+            failures.append(f"{name} missing from current benchmark run")
             continue
         b_time = base.get("median_ns")
         c_time = cur.get("median_ns")
         time_tol = time_tolerance_for(b_time)
         thr_tol = throughput_tolerance_for(b_time)
-        if b_time and c_time:
-            ratio = c_time / b_time
-            status = "ok" if ratio <= 1.0 + time_tol else "REGRESSED"
-            print(
-                f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
-                f"({ratio:.2f}x, tol {time_tol * 100:.0f}%) {status}"
-            )
-            if ratio > 1.0 + time_tol:
-                failures.append(
-                    f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
+        if b_time:
+            if not c_time:
+                failures.append(f"{name} missing median_ns in current run")
+            else:
+                ratio = c_time / b_time
+                status = "ok" if ratio <= 1.0 + time_tol else "REGRESSED"
+                print(
+                    f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
+                    f"({ratio:.2f}x, tol {time_tol * 100:.0f}%) {status}"
                 )
+                if ratio > 1.0 + time_tol:
+                    failures.append(
+                        f"{name} time regressed {ratio:.2f}x vs baseline (tol {time_tol:.2f})"
+                    )
         b_thr = base.get("throughput")
         c_thr = cur.get("throughput")
-        if b_thr and c_thr and base.get("throughput_unit") == cur.get("throughput_unit"):
-            ratio = c_thr / b_thr
-            status = "ok" if ratio >= 1.0 - thr_tol else "REGRESSED"
-            print(
-                f"[bench] {name}: throughput {ratio:.2f}x baseline "
-                f"(tol {thr_tol * 100:.0f}%) {status}"
-            )
-            if ratio < 1.0 - thr_tol:
+        if b_thr:
+            if not c_thr:
+                failures.append(f"{name} missing throughput in current run")
+            elif base.get("throughput_unit") != cur.get("throughput_unit"):
                 failures.append(
-                    f"{name} throughput regressed {ratio:.2f}x vs baseline (tol {thr_tol:.2f})"
+                    f"{name} throughput unit changed "
+                    f"({base.get('throughput_unit')} -> {cur.get('throughput_unit')})"
                 )
+            else:
+                ratio = c_thr / b_thr
+                status = "ok" if ratio >= 1.0 - thr_tol else "REGRESSED"
+                print(
+                    f"[bench] {name}: throughput {ratio:.2f}x baseline "
+                    f"(tol {thr_tol * 100:.0f}%) {status}"
+                )
+                if ratio < 1.0 - thr_tol:
+                    failures.append(
+                        f"{name} throughput regressed {ratio:.2f}x vs baseline "
+                        f"(tol {thr_tol:.2f})"
+                    )
+    return failures
+
+
+# PRD 6.1 absolute targets. Metrics listed in BENCHMARKS.md §4.1 as documented
+# deviations are reported explicitly as waived instead of silently ignored.
+PRD_UNARY_LATENCY_NS = 500_000.0
+PRD_UNARY_THROUGHPUT = 50_000.0
+PRD_STREAM_THROUGHPUT = 500_000_000.0  # 500 MB/s (decimal)
+PRD_CODEC_MIN_RATIO = 0.80
+DOCUMENTED_PRD_WAIVERS = {
+    "unary_tcp/echo_small_message": "TCP single-connection sequential RTT deviation (BENCHMARKS §4.1)",
+    "stream_tcp/server_stream_32x1k": "TCP per-message server stream deviation (BENCHMARKS §4.1)",
+}
+
+
+def check_prd_targets(metrics: dict) -> list[str]:
+    failures = []
+    for name, item in sorted(metrics.items()):
+        if "median_ns" in item and name.startswith("unary_"):
+            t = item["median_ns"]
+            if t > PRD_UNARY_LATENCY_NS:
+                failures.append(
+                    f"{name} unary latency {t / 1000:.2f}µs > PRD target 500µs"
+                )
+            else:
+                print(f"[target] {name}: latency {t / 1000:.2f}µs <= 500µs ok")
+        thr = item.get("throughput")
+        unit = item.get("throughput_unit")
+        if thr is None:
+            continue
+        if name.startswith("unary_") and unit == "elem/s":
+            if thr < PRD_UNARY_THROUGHPUT:
+                if name in DOCUMENTED_PRD_WAIVERS:
+                    print(
+                        f"[target] {name}: throughput {thr:.0f} elem/s below "
+                        f"{PRD_UNARY_THROUGHPUT:.0f} WAIVED ({DOCUMENTED_PRD_WAIVERS[name]})"
+                    )
+                else:
+                    failures.append(
+                        f"{name} unary throughput {thr:.0f} elem/s < PRD target "
+                        f"{PRD_UNARY_THROUGHPUT:.0f} elem/s"
+                    )
+            else:
+                print(f"[target] {name}: throughput {thr:.0f} elem/s >= 50000 elem/s ok")
+        elif name.startswith("stream_") and unit == "B/s":
+            if thr < PRD_STREAM_THROUGHPUT:
+                if name in DOCUMENTED_PRD_WAIVERS:
+                    print(
+                        f"[target] {name}: throughput {thr / 1e6:.1f} MB/s below "
+                        f"500 MB/s WAIVED ({DOCUMENTED_PRD_WAIVERS[name]})"
+                    )
+                else:
+                    failures.append(
+                        f"{name} stream throughput {thr / 1e6:.1f} MB/s < PRD target "
+                        "500 MB/s"
+                    )
+            else:
+                print(
+                    f"[target] {name}: throughput {thr / 1e6:.1f} MB/s >= 500 MB/s ok"
+                )
+    for op in ("encode", "decode"):
+        base = metrics.get(f"codec/fhbin_{op}", {}).get("median_ns")
+        rpc = metrics.get(f"codec/rpc_{op}", {}).get("median_ns")
+        if base and rpc:
+            ratio = base / rpc
+            if ratio < PRD_CODEC_MIN_RATIO:
+                failures.append(
+                    f"codec/rpc_{op} is {ratio * 100:.1f}% of fh_data baseline "
+                    f"(< {PRD_CODEC_MIN_RATIO * 100:.0f}%)"
+                )
+            else:
+                print(
+                    f"[target] codec/rpc_{op}: {ratio * 100:.1f}% of fh_data baseline ok"
+                )
+        elif base or rpc:
+            failures.append(f"codec/fhbin_{op} or codec/rpc_{op} missing")
     return failures
 
 
@@ -334,17 +429,24 @@ def main() -> int:
         runs = max(1, args.runs)
         run_results = [run_benchmarks() for _ in range(runs)]
         metrics = merge_run_metrics(run_results)
-        if args.save_baseline or not baseline_path.exists():
+        failures.extend(check_prd_targets(metrics))
+        if args.save_baseline:
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
             baseline_path.write_text(json.dumps(metrics, indent=2) + "\n")
             print(f"[bench] saved baseline to {baseline_path}")
+        elif not baseline_path.exists():
+            failures.append(
+                f"baseline {baseline_path} is missing; run --save-baseline or set "
+                "FH_BENCH_BASELINE"
+            )
         else:
             try:
                 baseline = json.loads(baseline_path.read_text())
             except Exception as exc:
-                print(f"[bench] could not read baseline {baseline_path}: {exc}")
-                baseline = {}
-            failures.extend(compare_baseline(metrics, baseline))
+                failures.append(f"could not read baseline {baseline_path}: {exc}")
+                baseline = None
+            if baseline is not None:
+                failures.extend(compare_baseline(metrics, baseline))
             if not failures:
                 # Refresh baseline when everything passes so gradual tiny
                 # changes cannot accumulate into a large regression.

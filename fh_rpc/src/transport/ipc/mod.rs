@@ -639,6 +639,7 @@ pub(crate) fn try_receive(subscriber: &IpcSubscriber) -> Result<Option<IpcRawSam
 /// actually exhausted.
 pub(crate) struct CreditLimiter {
     available: std::sync::atomic::AtomicUsize,
+    max: usize,
     waiting: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
@@ -652,6 +653,7 @@ impl CreditLimiter {
     pub(crate) fn new(initial: usize) -> Self {
         CreditLimiter {
             available: std::sync::atomic::AtomicUsize::new(initial),
+            max: initial,
             waiting: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
         }
@@ -685,8 +687,22 @@ impl CreditLimiter {
         if count == 0 {
             return;
         }
-        self.available
-            .fetch_add(count, std::sync::atomic::Ordering::AcqRel);
+        let mut cur = self.available.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(count).min(self.max);
+            if next == cur {
+                break;
+            }
+            match self.available.compare_exchange(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
         if self
             .waiting
             .swap(false, std::sync::atomic::Ordering::AcqRel)

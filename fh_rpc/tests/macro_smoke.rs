@@ -238,3 +238,41 @@ async fn macro_name_and_register_fn_override() {
     client.close().await;
     server.shutdown().await;
 }
+
+#[fh_rpc::service]
+pub trait ExplicitLifetime {
+    async fn echo<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError>;
+}
+
+struct ExplicitLifetimeImpl;
+impl ExplicitLifetime for ExplicitLifetimeImpl {
+    async fn echo<'a>(&self, req: Doc<'a>) -> Result<Doc<'a>, RpcError> {
+        Ok(req)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macro_explicit_method_lifetime_declaration() {
+    let mut server = fh_rpc::Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        fh_rpc::ServerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    register_explicit_lifetime(&mut server, ExplicitLifetimeImpl).unwrap();
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("ExplicitLifetime", vec![addr]);
+    let mut cfg = fh_rpc::ClientConfig::default();
+    cfg.transport_mode = fh_rpc::TransportMode::Tcp;
+    cfg.resolver = resolver;
+    let client = fh_rpc::Client::new(cfg).await.unwrap();
+    let stub = ExplicitLifetimeClient::new(client.handle());
+    let resp = tokio::time::timeout(Duration::from_secs(2), stub.echo(build_doc(9)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(get_value(&resp.as_doc()), 9);
+    client.close().await;
+    server.shutdown().await;
+}

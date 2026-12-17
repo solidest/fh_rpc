@@ -46,7 +46,7 @@ pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
 
 /// Framework-private trace context carried in a PREAMBLE (25 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TraceContext {
+pub(crate) struct TraceContext {
     pub trace_id: u128,
     pub span_id: u64,
     pub trace_flags: u8,
@@ -85,7 +85,7 @@ impl TraceContext {
 
 /// Stream preamble frame payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Preamble {
+pub(crate) struct Preamble {
     pub proto_version: u16,
     /// Raw mode byte. Preserved verbatim so the server can return
     /// `Unimplemented` for unknown modes instead of failing structural
@@ -252,29 +252,6 @@ impl PreambleRef<'_> {
 }
 
 impl Preamble {
-    /// Construct a request-direction preamble (HAS_METHOD set).
-    pub fn request(
-        mode: CallMode,
-        call_id: u64,
-        deadline_remaining_ms: u64,
-        method_name: impl Into<String>,
-        trace_context: Option<TraceContext>,
-    ) -> Self {
-        let mut flags = PREAMBLE_FLAG_HAS_METHOD;
-        if trace_context.is_some() {
-            flags |= PREAMBLE_FLAG_TRACE_CONTEXT;
-        }
-        Preamble {
-            proto_version: PROTOCOL_VERSION,
-            mode: mode.as_u8(),
-            flags,
-            call_id,
-            deadline_remaining_ms,
-            method_name: Some(method_name.into()),
-            trace_context,
-        }
-    }
-
     /// Construct a response-direction preamble (no method name).
     pub fn response(
         mode: CallMode,
@@ -449,5 +426,204 @@ impl Preamble {
             method_name: p.method_name.map(str::to_owned),
             trace_context: p.trace_context,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Frame;
+
+    fn sample_trace() -> TraceContext {
+        TraceContext {
+            trace_id: 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            span_id: 0x1112_1314_1516_1718,
+            trace_flags: TRACE_FLAG_SAMPLED,
+        }
+    }
+
+    #[test]
+    fn request_preamble_roundtrip_and_legacy_encoder_match() {
+        let tc = sample_trace();
+        let frame =
+            encode_request_frame(CallMode::Bidi, 42, 1234, "Svc/method", Some(&tc)).unwrap();
+        let header = FrameHeader::decode(&frame).unwrap();
+        assert_eq!(header.ty, FrameType::Preamble.as_u8());
+        assert_eq!(
+            header.flags,
+            PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT
+        );
+        assert_eq!(header.len as usize, frame.len() - STREAM_FRAME_HEADER_LEN);
+        let payload = &frame[STREAM_FRAME_HEADER_LEN..];
+        let p = Preamble::decode(payload).unwrap();
+        assert_eq!(p.proto_version, PROTOCOL_VERSION);
+        assert_eq!(p.mode, CallMode::Bidi.as_u8());
+        assert_eq!(p.call_id, 42);
+        assert_eq!(p.deadline_remaining_ms, 1234);
+        assert_eq!(p.method_name.as_deref(), Some("Svc/method"));
+        assert_eq!(p.trace_context, Some(tc));
+        let r = Preamble::decode_ref(payload).unwrap();
+        assert_eq!(r.method_name, Some("Svc/method"));
+        assert_eq!(r.trace_context, Some(tc));
+        assert_eq!(r.call_mode(), Some(CallMode::Bidi));
+
+        let mut legacy = Vec::new();
+        p.encode_into(&mut legacy).unwrap();
+        assert_eq!(legacy, payload);
+        let frame2 = Frame::preamble(header.flags, payload.to_vec())
+            .encode()
+            .unwrap();
+        assert_eq!(frame2, frame);
+        #[cfg(feature = "ipc")]
+        {
+            let mut slice = vec![0u8; frame.len()];
+            let n = encode_request_frame_slice(
+                &mut slice,
+                CallMode::Bidi,
+                42,
+                1234,
+                "Svc/method",
+                Some(&tc),
+            )
+            .unwrap();
+            assert_eq!(&slice[..n], &frame[..]);
+        }
+    }
+
+    #[test]
+    fn response_preamble_roundtrip_and_trace_layout() {
+        let tc = sample_trace();
+        let p = Preamble::response(CallMode::ServerStream, 7, u64::MAX, Some(tc));
+        let bytes = p.encode().unwrap();
+        // 20-byte fixed header + 25-byte trace context.
+        assert_eq!(bytes.len(), 20 + TRACE_CONTEXT_LEN);
+        assert_eq!(&bytes[20..36], &tc.trace_id.to_le_bytes());
+        assert_eq!(&bytes[36..44], &tc.span_id.to_le_bytes());
+        assert_eq!(bytes[44], tc.trace_flags);
+        let decoded = Preamble::decode(&bytes).unwrap();
+        assert_eq!(decoded, p);
+        assert_eq!(decoded.call_mode(), Some(CallMode::ServerStream));
+    }
+
+    #[test]
+    fn unknown_version_and_mode_preserved() {
+        let p = Preamble {
+            proto_version: 9,
+            mode: 200,
+            flags: PREAMBLE_FLAG_HAS_METHOD,
+            call_id: 1,
+            deadline_remaining_ms: 0,
+            method_name: Some("Svc/m".into()),
+            trace_context: None,
+        };
+        let bytes = p.encode().unwrap();
+        let d = Preamble::decode(&bytes).unwrap();
+        assert_eq!(d.proto_version, 9);
+        assert_eq!(d.mode, 200);
+        assert_eq!(d.call_mode(), None);
+    }
+
+    #[test]
+    fn max_preamble_length_boundary() {
+        let tc = sample_trace();
+        let max_name = "m".repeat(MAX_METHOD_LEN);
+        let frame = encode_request_frame(CallMode::Unary, 1, 0, &max_name, Some(&tc)).unwrap();
+        let payload = &frame[STREAM_FRAME_HEADER_LEN..];
+        assert_eq!(payload.len(), MAX_PREAMBLE_LEN);
+        assert_eq!(MAX_PREAMBLE_LEN, 303);
+        assert_eq!(
+            Preamble::decode(payload).unwrap().method_name.as_deref(),
+            Some(max_name.as_str())
+        );
+
+        let too_long = "m".repeat(MAX_METHOD_LEN + 1);
+        assert_eq!(
+            encode_request_frame(CallMode::Unary, 1, 0, &too_long, Some(&tc)),
+            Err(ProtoError::InvalidMethod)
+        );
+    }
+
+    #[test]
+    fn malformed_preamble_table() {
+        let tc = sample_trace();
+        let good = Preamble {
+            proto_version: PROTOCOL_VERSION,
+            mode: 2,
+            flags: PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT,
+            call_id: 5,
+            deadline_remaining_ms: 9,
+            method_name: Some("A/b".into()),
+            trace_context: Some(tc),
+        }
+        .encode()
+        .unwrap();
+        for n in 0..good.len() {
+            assert!(
+                Preamble::decode(&good[..n]).is_err(),
+                "truncated prefix {n} must fail"
+            );
+        }
+        // Unknown flags.
+        let mut bad = good.clone();
+        bad[3] |= 0x80;
+        assert_eq!(
+            Preamble::decode(&bad),
+            Err(ProtoError::InvalidFlags(0x80 | 0x03))
+        );
+        // Trailing data after method without trace flag.
+        let mut no_trace = good.clone();
+        no_trace[3] = PREAMBLE_FLAG_HAS_METHOD;
+        no_trace.truncate(20 + 2 + 3 + 4);
+        assert_eq!(Preamble::decode(&no_trace), Err(ProtoError::TrailingData));
+        // Truncated trace context (flag set but only 10 bytes remain).
+        let mut short_trace = good.clone();
+        short_trace.truncate(short_trace.len() - 10);
+        assert_eq!(Preamble::decode(&short_trace), Err(ProtoError::Truncated));
+        // Invalid method length beyond MAX_METHOD_LEN.
+        let mut bad_len = vec![0u8; 20 + 2];
+        bad_len[3] = PREAMBLE_FLAG_HAS_METHOD;
+        bad_len[20..22].copy_from_slice(&((MAX_METHOD_LEN as u16) + 1).to_le_bytes());
+        assert_eq!(Preamble::decode(&bad_len), Err(ProtoError::InvalidMethod));
+        // Invalid UTF-8 method name.
+        let mut bad_utf8 = vec![0u8; 20 + 2 + 1];
+        bad_utf8[3] = PREAMBLE_FLAG_HAS_METHOD;
+        bad_utf8[20..22].copy_from_slice(&1u16.to_le_bytes());
+        bad_utf8[22] = 0xFF;
+        assert_eq!(Preamble::decode(&bad_utf8), Err(ProtoError::InvalidMethod));
+        // Too-large payload (> MAX_PREAMBLE_LEN).
+        let large = vec![0u8; MAX_PREAMBLE_LEN + 1];
+        assert_eq!(
+            Preamble::decode(&large),
+            Err(ProtoError::TooLarge {
+                len: MAX_PREAMBLE_LEN + 1,
+                max: MAX_PREAMBLE_LEN
+            })
+        );
+        // Encoding with undefined flags rejects.
+        let mut bad_flags = Preamble::response(CallMode::Unary, 1, 0, None);
+        bad_flags.flags = 0x80;
+        assert_eq!(bad_flags.encode(), Err(ProtoError::InvalidFlags(0x80)));
+    }
+
+    #[test]
+    fn bitflips_do_not_panic() {
+        let bytes = Preamble {
+            proto_version: PROTOCOL_VERSION,
+            mode: 1,
+            flags: PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT,
+            call_id: 3,
+            deadline_remaining_ms: 4,
+            method_name: Some("S/m".into()),
+            trace_context: Some(sample_trace()),
+        }
+        .encode()
+        .unwrap();
+        for i in 0..bytes.len() {
+            for bit in 0..8 {
+                let mut b = bytes.clone();
+                b[i] ^= 1 << bit;
+                let _ = Preamble::decode(&b);
+            }
+        }
     }
 }

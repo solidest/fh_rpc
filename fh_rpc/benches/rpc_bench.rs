@@ -426,6 +426,20 @@ fn bench_codec(c: &mut Criterion) {
             std::hint::black_box(d.node_count())
         });
     });
+    // Framework Encode/Decode wrappers (PRD 6.1 codec overhead vs fh_data).
+    group.bench_function("rpc_encode", |bencher| {
+        bencher.iter(|| {
+            let mut out = Vec::with_capacity(encoded.len());
+            <fh_data::Doc<'_> as fh_rpc::Encode>::encode(&doc, &mut out).unwrap();
+            out
+        });
+    });
+    group.bench_function("rpc_decode", |bencher| {
+        bencher.iter(|| {
+            let d: fh_data::Doc<'_> = fh_rpc::Decode::decode(&encoded).unwrap();
+            std::hint::black_box(d.node_count())
+        });
+    });
     group.finish();
 }
 

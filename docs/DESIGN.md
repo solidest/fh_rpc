@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.17 |
-| 文档版本 | v1.16 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.18 |
+| 文档版本 | v1.17 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -30,6 +30,7 @@
 | v1.14 | 2026-12-17 | 内置标量快速解码同步：`decode_scalar` 快路径解析 FHB2 v2 头与文本/二进制/整数/布尔/浮点标量记录（规范 varint、UTF-8 与长度精确校验），成功直接构造内置类型，非标量或校验异常回退 `fh_data::decode` 保持原有错误分类；TCP 一元 ~31.3 µs / 32 并发 ~119k 次/秒、服务端流逐消息 ~320 MiB/s、客户端流逐消息 ~527 MiB/s，IPC 8×16 KiB 服务端流 ~6.25 GiB/s、8×64 KiB 客户端流 ~7.87 GiB/s；对应 PRD v1.15。 |
 | v1.15 | 2026-12-17 | 第 10–12 轮实现同步：`open_stream_batch_split` 将关闭检查、流 ID 分配与信用扣减合并到单次状态临界区（`allocate_stream_locked`）；`MAX_SCATTER_FRAMES` 扩至 32 使更大批量流式仍走 `try_write_vectored` 分散写；IPC 客户端仅在检出闲置 >200 ms 的空闲槽位前调用 `Node::try_cleanup_dead_nodes` 并清理 inbox 发布者缓存（避免并发热路径清理阻塞），强杀服务端进程后的后续调用稳定快速映射 `Unavailable`（跨进程测试由接受 Deadline 改为断言 Unavailable）；补充畸形标量解码回退测试；TCP 32 并发 ~120k 次/秒、服务端流逐消息 ~324 MiB/s；对应 PRD v1.16。 |
 | v1.16 | 2026-12-17 | 评审修复同步：标量快速解码增加规范编码校验（0x03 整数落 fixint 范围、0x05/0x06 长度 ≤15 时回退 fh_data）且 fixint 范围修正为 0x49..=0xe8；`fast_write_frame_refs` 部分写对 >128 KiB 批次完整物化并只写剩余字节，绝不返回未写回退；IPC 客户端在过期/关闭/失效槽位丢弃与检出为空时清理死节点及 inbox 缓存（空闲阈值 25 ms），跨进程崩溃测试使用确定性测试时钟并严格断言 Unavailable；门禁延迟/吞吐容差分离（1–100 µs 延迟 25% 或至多 40% 的 8 µs 抖动、吞吐 25%）；分散写上限统一文档为 32 帧；对应 PRD v1.17。 |
+| v1.17 | 2026-12-17 | 全量评审修复实现同步：TCP 接收窗/重组缓冲以声明窗口为硬上限（流内帧总长超窗返回 `ResourceExhausted`），发送信用改由 `CreditGuard` 原子预留/提交/退款，写任务在关闭通知/写超时下取消并唤醒 PONG 等待，协议错误先刷新 GOAWAY 再关闭连接，移除错误流的 GOAWAY 校验；客户端 `CallState`/挂起流 RAII 清理、`Client::close`/刷新/Drop 唤醒挂起流、连接关闭竞态检查；服务端校验调用模式匹配、截止时间优先于就绪 handler、unary 错误状态丢弃缓冲响应；IPC 信用上限钳制、控制同步发送重试、发布者活性检测、首样本未知信封版本 `Unimplemented` 与响应 PREAMBLE 错误发送 `CANCEL`、拒绝并发限流；隐藏 `Preamble`/`TraceContext` 导出；内置整数与 serde 数值范围/单字符校验拒绝截断；宏支持显式方法生命周期、生成分发生命周期省略并严格校验属性与 `register_fn`；`RequestSink` 可由 `BidiCall::into_request_sink` 获取并支持 `cancel`；未知 reset 码映射 `Unknown` 保留原码；`CancelToken` 改每令牌 `Notify`；ERROR 事件在 INFO Span 关闭时仍输出；批量发送按 ≤1 MiB 线上字节分片；门禁增加绝对目标/编解码相对比/缺失损坏基线失败/PR 运行；对应 PRD v1.18。 |
 
 ---
 
@@ -139,44 +140,49 @@ fh_rpc/src/
 ├── lib.rs            公共导出与 crate 文档
 ├── config.rs         ServerConfig / ClientConfig / EventLevel
 ├── error.rs          StatusCode / RpcError
+├── cancel.rs         CancelToken / CancelHandle
+├── trace.rs          Span 字段、EventLevel 与事件输出
 ├── message/
-│   ├── mod.rs        Encode / Decode / DecodeOwned / ServerMessage
-│   ├── builtins.rs   Doc / DocBuf / 裸类型实现
-│   ├── stream.rs     RequestStream / ResponseSink
-│   └── serde.rs      （feature = "serde-adapter"）serde 适配
+│   ├── mod.rs        Encode / Decode / DecodeOwned / ServerMessage / StreamMessage / 批量编码
+│   ├── builtins.rs   Doc / DocBuf / 裸类型实现与标量快路径
+│   ├── stream.rs     RequestStream / ResponseSink / ResponseStream / ClientStreamCall / BidiCall / RequestSink
+│   ├── serde_adapter.rs （feature = "serde-adapter"）Serde<T> 适配
+│   └── tests.rs      编解码单元测试
 ├── proto/
 │   ├── mod.rs        协议常量、版本、流内帧类型、错误码
 │   ├── frame.rs      流内 Frame 头与载荷的编码/解码（受检）
-│   └── preamble.rs   流前导帧结构
-├── mux/              TCP 多路复用层专用（连接前导之后）
-│   ├── mod.rs        连接前导、多路复用连接（读/写任务、帧分发）
-│   ├── frame.rs      MuxFrame 头与载荷的编码/解码（受检）
+│   ├── preamble.rs   流前导帧编解码（crate 内部，trace_context 不公开）
+│   └── status.rs     STATUS 帧编解码（受检）
+├── mux/
+│   ├── mod.rs        连接前导、多路复用连接导出
+│   ├── conn.rs       读写任务、逻辑流、窗口流控与信用守卫（mux 连接驱动）
+│   ├── frame.rs      MuxFrame / ConnectionPreface 编解码（受检）
 │   ├── stream.rs     逻辑流状态机（打开/半关闭/重置）
-│   └── flow.rs       每流与连接级窗口流控
-├── cancel.rs         CancelToken / CancelHandle
+│   └── flow.rs       接收窗口与重组缓冲状态
 ├── transport/
-│   ├── mod.rs        Transport 抽象、TransportKind/TransportMode、EndpointAddr/EndpointScope
+│   ├── mod.rs        Transport 抽象、TransportKind/EndpointScope
 │   ├── selector.rs   通信环境识别（本机地址集）、传输选择与回退算法
 │   ├── tcp/
-│   │   ├── mod.rs    TCP 传输后端、TcpConfig、MuxConfig
+│   │   ├── mod.rs    TcpConfig / MuxConfig 与 TCP 后端
 │   │   └── handshake.rs  TCP 连接前导与参数校验
-│   ├── ipc/
-│   │   ├── mod.rs    iceoryx2 传输后端、IpcConfig、服务生命周期
-│   │   ├── channel.rs 通道 slot 池（请求/响应方向、有界队列、控制消息）
-│   │   └── envelope.rs IPC 调用信封编解码（受检）
-│   └── pool.rs       端点连接/通道管理、重连与退避
+│   └── ipc/
+│       ├── mod.rs    IpcConfig、服务命名、信用限流、信封/样本发送与节点辅助
+│       ├── envelope.rs IPC 调用信封与控制消息编解码（受检）
+│       ├── client.rs IPC 客户端运行时、slot 池、调用驱动与控制循环
+│       └── server.rs IPC 服务端接受循环、slot 流水线与控制循环
 ├── client/
-│   ├── mod.rs        Client / ClientHandle / CallOptions
-│   ├── call.rs       一元与流式调用驱动
+│   ├── mod.rs        Client / ClientHandle / CallOptions / 端点缓存
+│   ├── call.rs       一元与流式调用驱动、挂起流与取消动作
+│   ├── endpoint.rs   端点连接状态、健康标记与挂起流表
 │   ├── resolver.rs   Resolver trait / StaticResolver
 │   ├── lb.rs         LoadBalancer trait / RoundRobin / Random
 │   └── health.rs     主动与被动健康检查
-├── server/
-│   ├── mod.rs        Server / ServerConfig
-│   ├── registry.rs   方法注册表与冲突检测
-│   ├── dispatch.rs   生成的 Service 注册入口
-│   └── conn.rs       连接驱动与流接入
-└── trace.rs          事件级别、Span 字段、传播 Layer
+└── server/
+    ├── mod.rs        Server / ServerConfig / ServiceSet
+    ├── registry.rs   方法注册表与冲突检测
+    ├── call.rs       ServerCall / CallShared / 状态与消息收发
+    ├── conn.rs       TCP 连接驱动、流接入与调用流水线
+    └── exec.rs       分发执行、截止时间与 panic 隔离
 ```
 
 ### 2.4 依赖清单
@@ -301,6 +307,7 @@ pub enum Origin {
 
 - `RequestStream<Req>`：客户端流/双向流的服务端请求接收端，元素类型为 `Req`（服务端侧以 `Decode<'de>` 解码）；`ResponseSink<Resp>`：服务端流/双向流的响应发送端，元素类型为 `Resp`（实现 `Encode`）。泛型参数是契约的一部分：一元与客户端流的 `Resp` 来自返回值，客户端流/双向流的 `Req` 与两种流式模式的 `Resp` 由泛型参数在编译期确定，客户端 stub 与服务端分发器的消息类型均可由宏推导（PRD FR-01.4）。
 - 对应的客户端侧交互句柄（见 4.5）：`RequestSink<Req>`、`ResponseStream<Resp>`、`ClientStreamCall<Resp>`、`BidiCall<Req, Resp>`。
+- `PREAMBLE` 与 `TraceContext` 编解码类型为框架内部实现，不在公共 API 导出；业务不可读写 `trace_context`（BR-12）。
 
 模式判定规则（宏在编译期按第二个参数与返回类型判定，不满足任一形态时给出编译错误）：
 
@@ -452,6 +459,8 @@ pub trait ServerMessage: Encode {
 - 每个生成方法同时提供 `_with(CallOptions, ...)` 变体用于设置截止时间。
 - `ResponseStream::message()` / `BidiCall::message()` 在流正常结束（收到 `Ok` STATUS）时返回 `None`；收到非 `Ok` 状态时返回 `Some(Err(...))` 并终结流。
 - `finish_send()` 发送请求方向 `STREAM_FIN`；`finish()` 发送 `STREAM_FIN` 后等待并返回响应。
+- 所有客户端流式句柄（`ResponseStream`/`ClientStreamCall`/`BidiCall`/`RequestSink`）提供 `cancel()`；`BidiCall::into_request_sink()` 可获取请求侧 `RequestSink<Req>` 发送句柄（转换后不再接收响应消息）。
+- `send_batch`/`send_encoded_batch` 在 TCP 上按 ≤1 MiB 线上字节分片顺序校验并刷新发送（避免对无界/超大迭代器一次性物化），每片均等待信用与写完成，返回前整批已全部发送；IPC 逐消息校验并受通道信用与有界队列约束。
 
 ---
 
@@ -547,7 +556,7 @@ TCP 连接建立后、发送任何多路复用帧之前，双方各发送一次 
 处理规则：
 
 - 客户端校验服务端前导：`magic` 不匹配/长度不足/非法 flags → 关闭连接并返回 `Unavailable`；`flags & REJECT != 0` 时按 `reject_reason` 映射：`0x0001 → Unimplemented`（版本不支持）、`0x0002 → Internal`（参数/配置非法）、`0x0003 → Internal`（协议错误）、其他未知原因或 `None` → `Unavailable`。
-- 服务端校验客户端前导：`magic` 不匹配、可解出但不支持的 `proto_version`、或窗口/流上限越界 → 回复 `flags = REJECT` 且 `reject_reason` 为对应原因值（版本不支持 `0x0001`、参数非法 `0x0002`、其他协议错误 `0x0003`）后关闭连接。版本不支持时服务端前导的 `proto_version` 填自己支持的版本。
+- 服务端校验客户端前导：`magic` 不匹配、可解出但不支持的 `proto_version`、或窗口/流上限越界 → 回复 `flags = REJECT` 且 `reject_reason` 为对应原因值（版本不支持 `0x0001`、参数非法 `0x0002`、其他协议错误 `0x0003`）后关闭连接。版本不支持时服务端前导的 `proto_version` 填自己支持的版本。客户端前导不得携带 `REJECT` 标志（仅服务端拒收时使用），收到时按协议错误 `0x0003` 拒绝。
 - 双方以对端前导声明的窗口/流上限初始化自己的发送侧信用与对端并发流限制；`initial_stream_window`/`initial_conn_window` 必须 > 0 且在配置上下界内（见 8.1），`max_incoming_streams` 必须 ≥ 1；违者按 `invalid_params` 拒绝。
 - 连接前导读取受 `connect_timeout` / `accept_timeout` 约束，超时关闭连接；客户端映射为 `Unavailable`。
 - 不支持的协议版本统一映射为 `Unimplemented`，与 PRD BR-14 一致。
@@ -724,6 +733,7 @@ payload = 一条完整的编码消息字节序列（默认 FhBin v2 文档）
 - TCP 下流的重置是连接内控制帧的可靠有序送达通知（除非连接本身已断），属于“尽力通知”语义。
 - IPC 下取消通过控制消息（`CANCEL`/`STOP_SENDING` 携带对应错误码）传递，客户端同时关闭本端通道并释放样本；服务端处理任务被 drop；对端进程退出/通道断开按 `Unavailable` 结束（若已收到 STATUS 则按 STATUS 结束）。语义同样为尽力通知。
 - 错误码 `0x07 UNIMPLEMENTED` 专用于未知版本/模式/保留方法等“对端不支持”场景；`0x03 PROTOCOL_ERROR` 仅用于帧格式/状态机违规，客户端映射为 `Internal`。两者不得混用。
+- 表外未知重置错误码映射为 `StatusCode::Unknown`，并在 `RpcError::raw_code()` 保留原始数值（不得按 gRPC 状态码值误映射）。
 
 ### 6.7 四种模式的流布局与消息时序
 
@@ -810,6 +820,7 @@ ExpectMessage --STREAM_FIN--> 结束（缺少 STATUS → Cancelled）
 - 两级窗口：**每逻辑流每方向接收窗口**（默认 `stream_recv_window = 256 KiB`）与**连接级接收窗口**（默认 `conn_recv_window = 4 MiB`），通过连接前导声明初始值。
 - 发送侧维护每条流与连接的两个发送信用余额（初始取自对端前导声明）：发送 n 字节 `STREAM_DATA` 必须同时具备两侧 ≥ n 的信用，随后同时扣减；任一不足时发送 future 异步挂起，等待 `WINDOW_UPDATE` 唤醒。
 - 接收侧在应用层真正消费（读出）流数据时才释放额度，并在累计消费达到窗口一半（阈值）时发送 `WINDOW_UPDATE`（分别针对流与连接，`stream_id=0` 表示连接级），增量为自上次更新以来消费的字节数。
+- 接收缓冲（包括流重组器与尚未解析完成的流内帧字节）计入该流与连接的窗口硬上限；流内帧总长（6 字节帧头 + 载荷）不得大于当前流/连接接收窗口，超限时接收侧返回 `ResourceExhausted` 并关闭流。需要发送大于默认窗口的单条消息时应增大 `stream_recv_window`/`conn_recv_window`，或拆分为流式多条消息。
 - **重置/丢弃时的信用回收**：当逻辑流被重置（本端发送或收到 `STREAM_RESET`）、被 `STOP_SENDING` 中止、因错误拒绝而关闭，或调用完成/取消导致接收缓冲中仍有未消费字节被丢弃时：对每条被丢弃字节数 `D`，本端**立即**发送 `WINDOW_UPDATE(0)`（连接级）归还 `D`；该流已终止，不再发送流级 `WINDOW_UPDATE`。对已重置流的迟到 `STREAM_DATA` 同样按到达字节数 `D` 立即归还连接级信用（`checked_add`，饱和于 `u32::MAX`）。发送侧在流重置/错误终止时同步清空该流发送信用记录，不再占用连接级信用计数。此规则保证连接级接收窗口不会因取消/重置/丢弃而永久泄漏（对应测试见 14.2）。
 - 协议违规：对端发送超过接收窗口的数据 → 连接协议错误，关闭连接（错误码 `0x03`）；缓冲区分配以窗口为硬上限，绝不因对端声明而无限增长。
 - 并发流上限：`STREAM_OPEN` 超过本端前导声明的 `max_incoming_streams` 时，回复 `STREAM_RESET(0x06 REFUSED)` 并回收该流状态；发送端将其映射为 `ResourceExhausted`。
@@ -851,7 +862,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 
 - 每个样本的 `payload_len` 与 iceoryx2 样本实际长度必须一致且不超过对应 `max_message_size` / `max_status_detail_size` 限制，否则丢弃该样本并记录协议错误（不 panic）；样本超限在发送侧本地返回 `ResourceExhausted`。实现将 `ipc.sample_payload_limit` 作为单个流内帧载荷（不含 16 字节信封头与 6 字节流内帧头）的上限校验。
 - IPC 下不使用 `STREAM_DATA`/`STREAM_FIN` 等多路复用帧：逻辑流由调用通道边界天然隔离，每个样本对应一个流内帧或控制消息；四种调用模式仍使用相同的 PREAMBLE/MESSAGE/STATUS 顺序与 `call_id` 字段。
-- 版本校验：`envelope_ver != 1` 或 `PREAMBLE` 内 `proto_version` 不支持 → 按 `Unimplemented` 返回错误并关闭/销毁通道，不做降级。
+- 版本校验：`envelope_ver != 1` 或 `PREAMBLE` 内 `proto_version` 不支持 → 按 `Unimplemented` 返回错误并关闭/销毁通道，不做降级；服务端在首个请求样本检测到未知信封版本时向该 `channel_id` 返回 `Unimplemented` STATUS + `FIN` 并关闭该通道。
 - 信封 `channel_id` 始终为逻辑调用标识（`channel_id_for(client_instance_id, call_id)`），与物理 `slot_id` 无关；同一 slot 上的不同调用通过 `channel_id` 区分，旧调用残留样本/控制消息因通道 ID 不匹配被安全丢弃。`Discovery` 不计入调用信封，固定 28 字节：`magic: 4`（`FHDS`）、`client_instance_id: u64 LE`、`call_id: u64 LE`、`slot_id: u64 LE`。
 
 #### 6.10.3 零拷贝与数据路径
@@ -859,7 +870,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 - **接收零拷贝**：客户端/服务端从 iceoryx2 收到共享内存样本后，直接以样本的 `&[u8]` 切片（`frame_bytes` 部分）作为 `Decode<'de>` 的输入进行 FhBin 解码；`Doc<'a>` 直接借用共享内存中的文本/二进制/对象键，无需网络层拷贝。样本生命周期由 `Doc`/调用状态持有，直到解码与业务访问结束后释放。
 - **发送路径**：`Encode` 结果写入 iceoryx2 loaned 共享内存样本（`loan` → 写入信封与流内帧 → `publish/send`）；内容只需在生产者处写入一次，消费者直接读取同一共享内存。若自定义 `Encode` 仅能写入 `Vec<u8>`，允许一次拷贝回退，不改变契约。
 - **背压**：每个 slot 的请求/响应方向配置有界队列（`ipc.channel_queue_capacity`，默认 64 个样本；受 `max_message_size` 与 iceoryx2 样本配置共同约束；subscriber 缓冲与 publisher 可借样本数匹配），发送前等待本调用信用 token 且要求样本实际投递（零接收者/满队列时重试，不静默丢弃）。发送方在通道无可投递空间/无可借样本时异步等待（**不丢弃最旧样本**；通过控制端点信用令牌等待），等待期间响应截止时间与取消信号；达到截止时间返回 `DeadlineExceeded`。并发调用占用不同 slot（或同 slot 串行轮换），慢调用背压只占用其 slot，不影响其他 slot 上的调用。
-- **取消**：通过控制消息 `CANCEL`/`STOP_SENDING(error_code)` 通知对端，对端处理任务 drop 并释放调用与共享内存样本；客户端丢弃调用 future 时发送取消控制消息并结束本端调用状态；被拒绝通道的客户端控制发送按最佳努力处理，尽力通知语义与 TCP 一致（见 9.2）。
+- **取消**：通过控制消息 `CANCEL`/`STOP_SENDING(error_code)` 通知对端，对端处理任务 drop 并释放调用与共享内存样本；客户端丢弃调用 future 时发送取消控制消息并结束本端调用状态；响应 PREAMBLE 解码/校验等本地协议错误在结束调用前向服务端发送 `CANCEL`；被拒绝通道的客户端控制发送按最佳努力处理，尽力通知语义与 TCP 一致（见 9.2）。
 - **对端退出与清理**：iceoryx2 服务连接状态变化/发布者消失时，进行中的调用以 `Unavailable` 结束（或若已收到 STATUS 则按 STATUS 结束），并回收调用与样本资源；客户端检出 slot 时校验发布者存活，失败则新建 slot；服务端定期/事件驱动清理空闲 slot（`ipc.channel_idle_timeout`，默认 30s），防止崩溃客户端遗留资源。
 
 #### 6.10.4 IPC 与 TCP 调用语义对照
@@ -1301,7 +1312,7 @@ struct EndpointEntry {
 | `health.probe_result` | DEBUG | 主动健康探测结果 |
 | `transport.selected` | DEBUG | 端点首次选择传输方式及回退原因（`tcp`/`ipc`/`fallback`） |
 
-**事件级别开关**：`EventLevel { Off, Error, Info, Debug }`，默认 `Info`（只输出 start/end 与错误，不输出 DEBUG 以下噪音，PRD FR-13.4）。事件按级别通过 `if event_level >= X` 快速跳过，不构建字段。
+**事件级别开关**：`EventLevel { Off, Error, Info, Debug }`，默认 `Info`（只输出 start/end 与错误，不输出 DEBUG 以下噪音，PRD FR-13.4）。事件按级别通过 `if event_level >= X` 快速跳过，不构建字段。若 subscriber 关闭了 INFO 级 Span，`call.error` 等 ERROR 事件仍在 `event_level >= Error` 时直接输出（不因 Span 被禁用而吞掉错误）；其余依赖 Span 的 Info/Debug 事件随 Span 禁用跳过。
 
 ### 11.3 客户端与服务端 Span 关联（裁决开放问题 1）
 
@@ -1361,7 +1372,7 @@ struct EndpointEntry {
 ### 12.4 基准与性能目标（对应 PRD 6.1）
 
 - 基准脚本置于 `benches/rpc_bench.rs`（criterion）：一元顺序延迟、32 并发在途吞吐、单向/双向流式（逐消息、`send_batch` 与 `send_encoded_batch` 预编码 API；小消息 32×1KB 与大消息 8×16KB / 8×64KB）、编解码开销对比 fh_data 自身基准；内存/CPU 占用由 `examples/alloc_probe.rs`（基准辅助 `GlobalAlloc` 计数探针 + 尺寸分桶、活跃 IPC slot 内存差与 `ps` 空闲 CPU 探针，审查边界见报告）测量空闲端点存活字节、稳态每调用分配、活跃 slot 内存与空闲 CPU。
-- 门禁脚本 `scripts/bench_gate.py` 运行基准与 `alloc_probe`：校验空闲端点 <256 KB、每调用总分配 TCP ≤15 / IPC ≤20、IPC 活跃 slot ≤4 MiB 与空闲 CPU ≤2.0%，默认重复 3 次取各项中位数并与保存的基线比较（基线 1–100 µs 延迟使用 25% 相对容差或至多 40% 的 8 µs 绝对抖动下限、吞吐使用 25% 相对容差，其余 15%；CI 通过缓存保存基线），供 PR #/push 阻断回归；6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；2026-12-17 第 7–9 轮优化后测量结果见 [`BENCHMARKS.md`](BENCHMARKS.md)。
+- 门禁脚本 `scripts/bench_gate.py` 运行基准与 `alloc_probe`：校验空闲端点 <256 KB、每调用总分配 TCP ≤15 / IPC ≤20、IPC 活跃 slot ≤4 MiB 与空闲 CPU ≤2.0%，默认重复 3 次取各项中位数并与保存的基线比较（基线 1–100 µs 延迟使用 25% 相对容差或至多 40% 的 8 µs 绝对抖动下限、吞吐使用 25% 相对容差，其余 15%；同时校验 PRD 6.1 绝对目标与编解码相对 fh_data 80% 基线、缺失指标/损坏或缺失基线显式失败，文档记录的已知偏差以显式 waiver 标注；CI 通过缓存保存基线并在 PR/push 运行），供 PR #/push 阻断回归；6.1 节达标线在 M1 校准后回填 PRD（开放问题 3，见第 15 章）；2026-12-17 第 7–9 轮优化后测量结果见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 ---
 

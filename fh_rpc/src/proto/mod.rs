@@ -5,11 +5,12 @@
 //! never produces a partial result.
 
 pub mod frame;
-pub mod preamble;
+pub(crate) mod preamble;
 pub mod status;
 
 pub use frame::{Frame, FrameHeader, FrameLimits, FrameType};
-pub use preamble::{CallMode, Preamble, TraceContext};
+pub use preamble::CallMode;
+pub(crate) use preamble::{Preamble, TraceContext};
 pub use status::Status;
 
 /// Current wire protocol version.

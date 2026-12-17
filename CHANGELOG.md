@@ -10,6 +10,16 @@
 
 ## [未发布]
 
+### 全量评审修复（PRD v1.18、DESIGN v1.17，2026-12-17）
+
+- **TCP 接收窗口与重组上限**：接收缓冲与流重组器计入声明的流/连接窗口硬上限；单个流内帧总长超出窗口时返回 `ResourceExhausted` 并关闭流；重置/取消/丢弃/迟到数据即时以 `WINDOW_UPDATE(0)` 归还连接信用（控制/信用归还改用非取消同步入队）。
+- **发送信用与写任务取消安全**：引入 `CreditGuard` 在预留失败/取消/写入回退时退还流与连接信用，排队写入成功后提交；writer 等待大写入时响应连接关闭通知并受 `write_timeout` 约束，关闭时唤醒 PONG 等待；协议错误先刷新 `GOAWAY` 再关闭连接并修正 GOAWAY 流 ID 空间校验。
+- **客户端与服务端生命周期修复**：`CallState` 与挂起流 RAII 清理、`Client::close`/端点刷新/Drop 唤醒挂起流并关闭旧连接、连接关闭竞态检查；服务端校验 PREAMBLE 模式与路由模式匹配、截止时间/取消优先于就绪 handler、`recv_message` 检查截止时间、unary 非 OK 状态不发送已缓冲响应。
+- **IPC 加固**：信用限流器钳制到队列容量上限、控制发送失败异步重试、发布者活性以样本/发布者计数检测、未知信封版本首样本回应 `Unimplemented` 并关闭通道、响应 PREAMBLE 本地错误发送 `CANCEL`、拒绝路径受并发信号量约束且仅发送一次状态、slot 清理与待处理控制缓存有界。
+- **公共 API 与健壮性**：`Preamble`/`TraceContext` 不再公开导出（`trace_context` 仅框架内部使用，BR-12）；`RequestSink` 可由 `BidiCall::into_request_sink()` 获取并支持 `cancel()`；内置整数与 `serde-adapter` 数值/字符校验拒绝截断与范围溢出；未知 reset 码映射 `Unknown` 并保留原始码；`CancelToken` 改为每令牌 `Notify`；ERROR 事件在 INFO Span 关闭时仍输出。
+- **宏与批量发送**：`#[fh_rpc::service]` 支持显式方法生命周期声明、生成分发代码省略生命周期，并严格校验未知属性/非法 `register_fn`/服务名；`send_batch`/`send_encoded_batch` 按 ≤1 MiB 线上字节分片顺序发送，避免一次物化无界迭代器；流式 `Doc` 解码避免多余中间复制。
+- **测试与门禁**：新增 PREAMBLE 编解码表驱动/位翻转、PREFACE 客户端 `REJECT` 拒绝、流内未知版本/模式与模式不匹配、接收窗口越界、大批量分片、显式生命周期宏、显式整数/serde 校验、ERROR 事件与禁用 INFO Span 等回归测试；`alloc_probe` 计数 `realloc` 分桶并以通知取代固定 25 ms 活跃 slot 采样 sleep；`bench_gate.py` 增加 PRD 绝对目标、编解码相对 fh_data 80% 基线、缺失指标/损坏或缺失基线显式失败并在 pull request 运行；`alloc_probe`/`Cargo.toml` 保持外部本地 `fh_data` 路径+版本依赖（`../../fh_data`, 0.2.0）。PRD 升至 v1.18、DESIGN 升至 v1.17、README/CLAUDE 交叉引用同步。
+
 ### 性能优化第 7–9 轮（PRD v1.17、DESIGN v1.16，2026-12-17）
 
 - **TCP 按流定向唤醒**：`StreamState` 增加接收 `Waker`；连接读任务在批次末尾仅唤醒实际收到数据/`FIN`/`RESET`/`STOP_SENDING` 的目标流，替代连接级 `notify_waiters` 惊群广播（保留连接关闭与发送信用等待全局通知）。TCP 32 并发一元吞吐由 ~98k 提升到 **~105k 次/秒**，顺序延迟保持 ~32 µs。

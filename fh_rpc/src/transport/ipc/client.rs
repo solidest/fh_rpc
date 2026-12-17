@@ -384,13 +384,25 @@ impl IpcClientResources {
 
     pub(crate) fn send_control_sync(&self, msg: ControlMessage) {
         let env = encode_control_envelope_stack(self.channel_id, &msg);
-        if let Ok(sample) = self.slot.core.c2s_pub.loan_slice_uninit(env.len()) {
-            let sample = sample.write_from_fn(|i| env[i]);
-            let _ = sample.send();
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let sent = self
+            .slot
+            .core
+            .c2s_pub
+            .loan_slice_uninit(env.len())
+            .ok()
+            .map(|sample| {
+                let sample = sample.write_from_fn(|i| env[i]);
+                matches!(sample.send(), Ok(n) if n > 0)
+            })
+            .unwrap_or(false);
+        if sent {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let pub_ = Arc::clone(&self.slot.core.c2s_pub);
+            let bytes = env.to_vec();
             handle.spawn(async move {
-                let _ = send_sample_bytes(&pub_, &env).await;
+                let _ = send_sample_bytes(&pub_, &bytes).await;
             });
         }
     }
@@ -511,12 +523,12 @@ async fn create_slot(
         .await
         .map_err(|e| e.to_rpc())?;
 
-    let deadline = tokio::time::Instant::now() + cfg.connect_timeout;
+    let deadline = tokio::time::Instant::now().checked_add(cfg.connect_timeout);
     let resp_factory = loop {
         match open_service(&runtime.node, &names.resp) {
             Ok(f) => break f,
             Err(_) => {
-                if tokio::time::Instant::now() >= deadline {
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC response channel not established"));
                 }
@@ -529,7 +541,7 @@ async fn create_slot(
         match open_service(&runtime.node, &names.s2c) {
             Ok(f) => break f,
             Err(_) => {
-                if tokio::time::Instant::now() >= deadline {
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC control channel not established"));
                 }
@@ -710,6 +722,7 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                 }
             }
             Err(_) => {
+                core.closed.store(true, Ordering::Release);
                 let control = {
                     let guard = lock(&core.current);
                     guard.as_ref().and_then(Weak::upgrade)
@@ -1017,6 +1030,10 @@ impl IpcResponseReader {
                     Ok(p) => p,
                     Err(e) => {
                         let err = call::proto_rpc(e);
+                        let _ = self
+                            .resources
+                            .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
+                            .await;
                         self.terminal = true;
                         self.state.finish_err(&err);
                         return Err(err);
@@ -1030,6 +1047,10 @@ impl IpcResponseReader {
                         StatusCode::Internal,
                         "invalid IPC response preamble",
                     );
+                    let _ = self
+                        .resources
+                        .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
+                        .await;
                     self.terminal = true;
                     self.state.finish_err(&err);
                     return Err(err);
@@ -1060,6 +1081,10 @@ impl IpcResponseReader {
                     StatusCode::Internal,
                     "unexpected frame before response preamble",
                 );
+                let _ = self
+                    .resources
+                    .send_control(ControlMessage::cancel(reset_code::PROTOCOL_ERROR))
+                    .await;
                 self.terminal = true;
                 self.state.finish_err(&err);
                 Err(err)
@@ -1122,6 +1147,7 @@ impl IpcResponseReader {
 
     pub(crate) fn cancel(&self) {
         self.state.cancel_now(reset_code::CANCELLED);
+        self.state.finish_err(&crate::error::RpcError::cancelled());
     }
 }
 
@@ -1163,6 +1189,7 @@ impl IpcClientStream {
 
     pub(crate) fn cancel(&self) {
         self.state.cancel_now(reset_code::CANCELLED);
+        self.state.finish_err(&crate::error::RpcError::cancelled());
     }
 }
 
@@ -1187,6 +1214,7 @@ impl IpcBidi {
 
     pub(crate) fn cancel(&self) {
         self.state.cancel_now(reset_code::CANCELLED);
+        self.state.finish_err(&crate::error::RpcError::cancelled());
     }
 }
 

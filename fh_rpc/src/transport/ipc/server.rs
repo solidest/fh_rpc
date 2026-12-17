@@ -27,7 +27,8 @@ use super::{
     inbox_name, open_service, parse_control_from_raw, parse_raw_sample, poll_idle,
     send_sample_bytes, send_stream_frame_bytes, send_stream_frame_parts, ChannelSlot, ControlKind,
     ControlMessage, CreditLimiter, CreditPermit, Discovery, FrameKind, IpcControlState, IpcNode,
-    IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter, ReceivedFrame,
+    IpcPublisher, IpcServiceFactory, IpcSubscriber, PollWaiter, ReceivedFrame, ENVELOPE_MAGIC,
+    ENVELOPE_VERSION,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -188,6 +189,9 @@ async fn accept_loop(
     slot_registry: Arc<Mutex<HashMap<(u64, u64), ()>>>,
 ) {
     let mut idle_backoff = Duration::from_micros(50);
+    let reject_limit = Arc::new(tokio::sync::Semaphore::new(
+        config.max_concurrent_channels.max(1),
+    ));
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -237,9 +241,14 @@ async fn accept_loop(
                         });
                     }
                     None => {
+                        let Ok(reject_permit) = Arc::clone(&reject_limit).try_acquire_owned()
+                        else {
+                            continue;
+                        };
                         let node = Arc::clone(&node);
                         let cfg = config.clone();
                         tokio::spawn(async move {
+                            let _permit = reject_permit;
                             reject_channel(node, cfg, port, discovery).await;
                         });
                     }
@@ -310,12 +319,12 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
     // Wait for the client's first request sample (preamble). This both proves
     // the client has created its response subscriber and avoids delivering the
     // rejection before the iceoryx2 connection is ready.
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let wait_deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(3));
     loop {
         match req_sub.receive() {
             Ok(Some(_sample)) => break,
             Ok(None) => {
-                if tokio::time::Instant::now() >= wait_deadline {
+                if wait_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                     return;
                 }
                 poll_idle().await;
@@ -327,15 +336,6 @@ async fn reject_channel(node: Arc<IpcNode>, config: IpcConfig, port: u16, discov
     let status =
         Status::new(StatusCode::ResourceExhausted).with_message("max_concurrent_channels exceeded");
     if let Ok(payload) = status.encode(config.sample_payload_limit.min(64 * 1024)) {
-        let _ = send_stream_frame_parts(
-            &resp_pub,
-            channel_id,
-            FrameType::Status.as_u8(),
-            0,
-            &payload,
-        )
-        .await;
-        poll_idle().await;
         let _ = send_stream_frame_parts(
             &resp_pub,
             channel_id,
@@ -494,7 +494,10 @@ async fn accept_channel(
     let mut last_call_id = 0u64;
     let mut slot_seen_publisher = false;
     loop {
-        if shutdown.load(Ordering::Acquire) || shared.is_shutdown() {
+        if shutdown.load(Ordering::Acquire)
+            || shared.is_shutdown()
+            || core.closed.load(Ordering::Acquire)
+        {
             break;
         }
         let Some((first_frame, channel_id)) = wait_next_first_frame(
@@ -588,12 +591,12 @@ fn spawn_slot_publisher_grace(core: Arc<ServerSlotCore>, factory: IpcServiceFact
     use iceoryx2::prelude::PortFactory as _;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(200));
             loop {
                 if factory.dynamic_config().number_of_subscribers() == 0 {
                     break;
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                     break;
                 }
                 poll_idle().await;
@@ -618,12 +621,47 @@ async fn wait_next_first_frame(
     let mut waiter = PollWaiter::new();
     let mut idle_backoff = Duration::from_micros(50);
     loop {
-        if shutdown.load(Ordering::Acquire) || shared.is_shutdown() {
+        if shutdown.load(Ordering::Acquire)
+            || shared.is_shutdown()
+            || core.closed.load(Ordering::Acquire)
+        {
             return None;
         }
         match core.req_sub.receive() {
             Ok(Some(sample)) => {
                 waiter.activity();
+                let unsupported_version_channel = {
+                    let bytes: &[u8] = &sample[..];
+                    if bytes.len() >= 16
+                        && u16::from_le_bytes([bytes[0], bytes[1]]) == ENVELOPE_MAGIC
+                        && bytes[2] != ENVELOPE_VERSION
+                    {
+                        Some(u64::from_le_bytes([
+                            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10],
+                            bytes[11],
+                        ]))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(channel_id) = unsupported_version_channel {
+                    let status = Status::new(StatusCode::Unimplemented)
+                        .with_message("unsupported IPC envelope version");
+                    if let Ok(payload) = status.encode(core.limits.max_status_detail_size) {
+                        let _ = send_stream_frame_parts(
+                            &core.resp_pub,
+                            channel_id,
+                            FrameType::Status.as_u8(),
+                            0,
+                            &payload,
+                        )
+                        .await;
+                    }
+                    let fin_env = encode_control_envelope_stack(channel_id, &ControlMessage::fin());
+                    let _ = send_sample_bytes(&core.s2c_pub, &fin_env).await;
+                    core.closed.store(true, Ordering::Release);
+                    return None;
+                }
                 let raw = match parse_raw_sample(sample, None, max_env) {
                     Ok(raw) => raw,
                     Err(e) => {
@@ -764,6 +802,9 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                     if recent.contains(&channel_id) {
                         continue;
                     }
+                    if !pending.contains_key(&channel_id) && pending.len() >= 64 {
+                        continue;
+                    }
                     let entry = pending.entry(channel_id).or_default();
                     if entry.len() < 32 {
                         entry.push(msg);
@@ -806,6 +847,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 }
             }
             Err(_) => {
+                core.closed.store(true, Ordering::Release);
                 let guard = lock(&core.current);
                 if let Some(call) = guard.as_ref() {
                     call.ctl_state.set_peer_gone();
@@ -869,12 +911,12 @@ fn spawn_resp_publisher_grace(factory: IpcServiceFactory, publisher: Arc<IpcPubl
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
             use iceoryx2::prelude::PortFactory as _;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(3));
             loop {
                 if factory.dynamic_config().number_of_subscribers() == 0 {
                     break;
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                     break;
                 }
                 poll_idle().await;
@@ -899,9 +941,24 @@ impl IpcServerBackend {
 
     fn send_control_sync(&self, msg: ControlMessage) {
         let env = encode_control_envelope_stack(self.channel_id, &msg);
-        if let Ok(sample) = self.core.s2c_pub.loan_slice_uninit(env.len()) {
-            let sample = sample.write_from_fn(|i| env[i]);
-            let _ = sample.send();
+        let sent = self
+            .core
+            .s2c_pub
+            .loan_slice_uninit(env.len())
+            .ok()
+            .map(|sample| {
+                let sample = sample.write_from_fn(|i| env[i]);
+                matches!(sample.send(), Ok(n) if n > 0)
+            })
+            .unwrap_or(false);
+        if !sent {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let core = Arc::clone(&self.core);
+                let bytes = env.to_vec();
+                handle.spawn(async move {
+                    let _ = send_sample_bytes(&core.s2c_pub, &bytes).await;
+                });
+            }
         }
     }
 
@@ -912,10 +969,17 @@ impl IpcServerBackend {
         if let Some(permit) = self.call.resp_credits.try_take() {
             return Ok(permit);
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         loop {
             let wait = self.call.resp_credits.wait_for_credit();
-            if tokio::time::timeout_at(deadline, wait).await.is_err() {
+            let timed_out = match deadline {
+                Some(limit) => tokio::time::timeout_at(limit, wait).await.is_err(),
+                None => {
+                    wait.await;
+                    false
+                }
+            };
+            if timed_out {
                 return Err(
                     RpcError::new(StatusCode::DeadlineExceeded, Origin::Transport)
                         .with_message("IPC send credit wait timed out"),
@@ -1365,10 +1429,14 @@ async fn run_ipc_pipeline(
     let mode_opt = preamble.call_mode();
     if preamble.proto_version != PROTOCOL_VERSION || mode_opt.is_none() {
         // Unknown version/mode: always send Unimplemented and close the channel.
-        if let Ok(frame) = encode_response_preamble(preamble.mode, call_id, deadline) {
-            let _ = backend
-                .send_frame_bytes_best_effort(&frame, Duration::from_millis(500))
-                .await;
+        // Only send a response preamble when a legal non-unary mode is known;
+        // unknown/illegal modes get STATUS only so the client maps Unimplemented.
+        if matches!(mode_opt, Some(m) if m != CallMode::Unary) {
+            if let Ok(frame) = encode_response_preamble(preamble.mode, call_id, deadline) {
+                let _ = backend
+                    .send_frame_bytes_best_effort(&frame, Duration::from_millis(500))
+                    .await;
+            }
         }
         if let Ok(f) = encode_status_frame(
             StatusCode::Unimplemented,
@@ -1515,6 +1583,36 @@ async fn run_ipc_pipeline(
             },
         );
         return;
+    }
+    if let Some(e) = entry.as_ref() {
+        if e.mode != mode {
+            drop(endpoint_permit);
+            send_error_response(
+                &backend,
+                mode,
+                call_id,
+                deadline,
+                StatusCode::InvalidArgument,
+                "call mode mismatch",
+                &limits,
+            )
+            .await;
+            trace::finish_span(
+                &span,
+                event_level,
+                trace::FinishInfo {
+                    code: StatusCode::InvalidArgument,
+                    raw_code: StatusCode::InvalidArgument.as_u32(),
+                    success: false,
+                    duration_ms: trace::elapsed_ms(started),
+                    messages_sent: 0,
+                    messages_received: 0,
+                    reason: Some("call mode mismatch".into()),
+                    cancelled: false,
+                },
+            );
+            return;
+        }
     }
 
     if mode != CallMode::Unary {

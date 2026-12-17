@@ -8,34 +8,53 @@ use syn::{
     PathArguments, ReturnType, Signature, TraitItem, TraitItemFn, Type,
 };
 
-struct ReplaceLifetime;
+struct ReplaceLifetime {
+    fresh: Ident,
+}
 
 impl VisitMut for ReplaceLifetime {
     fn visit_lifetime_mut(&mut self, l: &mut syn::Lifetime) {
         if l.ident == "_" {
-            l.ident = Ident::new("a", l.ident.span());
+            l.ident = self.fresh.clone();
         }
     }
 }
 
-fn replace_lifetimes_in_type(ty: &mut Type) {
-    let mut r = ReplaceLifetime;
+struct ElideLifetimes;
+
+impl VisitMut for ElideLifetimes {
+    fn visit_lifetime_mut(&mut self, l: &mut syn::Lifetime) {
+        if l.ident != "static" && l.ident != "_" {
+            l.ident = Ident::new("_", l.span());
+        }
+    }
+}
+
+fn elide_lifetimes_in_type(ty: &mut Type) {
+    let mut e = ElideLifetimes;
+    e.visit_type_mut(ty);
+}
+
+fn replace_lifetimes_in_type(ty: &mut Type, fresh: &Ident) {
+    let mut r = ReplaceLifetime {
+        fresh: fresh.clone(),
+    };
     r.visit_type_mut(ty);
 }
 
-fn replace_lifetimes_in_sig(sig: &mut Signature) {
+fn replace_lifetimes_in_sig(sig: &mut Signature, fresh: &syn::Lifetime) {
     for arg in &mut sig.inputs {
         match arg {
             FnArg::Receiver(recv) => {
                 if let Some((_amp, lt)) = &mut recv.reference {
-                    *lt = Some(syn::Lifetime::new("'a", Span::call_site()));
+                    *lt = Some(fresh.clone());
                 }
             }
-            FnArg::Typed(pat) => replace_lifetimes_in_type(&mut pat.ty),
+            FnArg::Typed(pat) => replace_lifetimes_in_type(&mut pat.ty, &fresh.ident),
         }
     }
     if let ReturnType::Type(_, ty) = &mut sig.output {
-        replace_lifetimes_in_type(ty);
+        replace_lifetimes_in_type(ty, &fresh.ident);
     }
 }
 
@@ -111,7 +130,11 @@ impl Mode {
     }
 }
 
-fn parse_method(method: &TraitItemFn, service_name: &str) -> Result<ParsedMethod, syn::Error> {
+fn parse_method(
+    method: &TraitItemFn,
+    service_name: &str,
+    trait_lifetimes: &[Ident],
+) -> Result<ParsedMethod, syn::Error> {
     let sig = &method.sig;
     if sig.receiver().is_none() {
         return Err(syn::Error::new_spanned(
@@ -200,7 +223,14 @@ fn parse_method(method: &TraitItemFn, service_name: &str) -> Result<ParsedMethod
     };
     let _ = service_name;
 
-    // Build normalized trait method.
+    // Build normalized trait method. Choose a fresh lifetime name that cannot
+    // collide with any lifetime already in scope on the method or trait.
+    let method_lifetimes: Vec<syn::Lifetime> = method
+        .sig
+        .generics
+        .lifetimes()
+        .map(|lp| lp.lifetime.clone())
+        .collect();
     let mut norm = method.clone();
     norm.default = None;
     norm.semi_token = Some(Default::default());
@@ -209,17 +239,33 @@ fn parse_method(method: &TraitItemFn, service_name: &str) -> Result<ParsedMethod
         ReturnType::Type(_, ty) => *ty,
         ReturnType::Default => syn::parse_quote!(()),
     };
-    replace_lifetimes_in_sig(&mut norm.sig);
+    let (fresh, fresh_ident) = if let Some(existing) = method_lifetimes.first() {
+        // Preserve the user's explicit lifetime parameters (and therefore the
+        // exact generic arity/bounds of the normalized trait method).
+        (existing.clone(), existing.ident.clone())
+    } else {
+        let used: Vec<Ident> = trait_lifetimes.to_vec();
+        let mut fresh_ident = Ident::new("__fh_rpc_a", Span::call_site());
+        let mut suffix = 0u32;
+        while used.contains(&fresh_ident) {
+            suffix += 1;
+            fresh_ident = Ident::new(&format!("__fh_rpc_a{suffix}"), Span::call_site());
+        }
+        let fresh = syn::Lifetime::new(&format!("'{}", fresh_ident), Span::call_site());
+        let lifetime = syn::LifetimeParam::new(fresh.clone());
+        norm.sig
+            .generics
+            .params
+            .insert(0, syn::GenericParam::Lifetime(lifetime));
+        (fresh, fresh_ident)
+    };
+    replace_lifetimes_in_sig(&mut norm.sig, &fresh);
     let mut orig_ret_for_bound = orig_ret;
-    replace_lifetimes_in_type(&mut orig_ret_for_bound);
-    let lifetime = syn::LifetimeParam::new(syn::Lifetime::new("'a", Span::call_site()));
-    norm.sig
-        .generics
-        .params
-        .insert(0, syn::GenericParam::Lifetime(lifetime));
-    // Ensure the future is Send and tied to 'a.
+    replace_lifetimes_in_type(&mut orig_ret_for_bound, &fresh_ident);
+    let fresh_ret = fresh.clone();
+    // Ensure the future is Send and tied to the borrow lifetime.
     norm.sig.output = syn::parse_quote!(
-        -> impl ::core::future::Future<Output = #orig_ret_for_bound> + ::core::marker::Send + 'a
+        -> impl ::core::future::Future<Output = #orig_ret_for_bound> + ::core::marker::Send + #fresh_ret
     );
 
     Ok(ParsedMethod {
@@ -266,36 +312,39 @@ fn owned_type(ty: &Type) -> proc_macro2::TokenStream {
     }
 }
 
-fn parse_service_attrs(attrs: &[Attribute]) -> (Option<String>, Option<String>, Vec<Attribute>) {
+type ServiceAttrs = (Option<String>, Option<String>, Vec<Attribute>);
+
+fn parse_service_attrs(attrs: &[Attribute]) -> Result<ServiceAttrs, syn::Error> {
     let mut name = None;
     let mut register_fn = None;
     let mut kept = Vec::new();
     for attr in attrs {
         if attr.path().is_ident("fh_rpc") {
-            let _ = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("name") {
-                    if let Ok(v) = meta.value().and_then(|v| v.parse::<LitStr>()) {
-                        name = Some(v.value());
-                    }
+                    let v: LitStr = meta.value()?.parse()?;
+                    name = Some(v.value());
+                    Ok(())
                 } else if meta.path.is_ident("register_fn") {
-                    if let Ok(v) = meta.value().and_then(|v| v.parse::<LitStr>()) {
-                        register_fn = Some(v.value());
-                    }
+                    let v: LitStr = meta.value()?.parse()?;
+                    register_fn = Some(v.value());
+                    Ok(())
+                } else {
+                    Err(meta.error("unsupported fh_rpc attribute; expected name or register_fn"))
                 }
-                Ok(())
-            });
+            })?;
         } else {
             kept.push(attr.clone());
         }
     }
-    (name, register_fn, kept)
+    Ok((name, register_fn, kept))
 }
 
-fn parse_macro_args(attr: TokenStream) -> (Option<String>, Option<String>) {
+fn parse_macro_args(attr: TokenStream) -> Result<(Option<String>, Option<String>), syn::Error> {
     let mut name = None;
     let mut register_fn = None;
     if attr.is_empty() {
-        return (name, register_fn);
+        return Ok((name, register_fn));
     }
     let ts: proc_macro2::TokenStream = attr.into();
     let parser = syn::meta::parser(|meta| {
@@ -310,10 +359,8 @@ fn parse_macro_args(attr: TokenStream) -> (Option<String>, Option<String>) {
         }
         Ok(())
     });
-    if let Err(e) = syn::parse::Parser::parse2(parser, ts) {
-        return (Some(format!("__PARSE_ERROR__:{e}")), None);
-    }
-    (name, register_fn)
+    syn::parse::Parser::parse2(parser, ts)?;
+    Ok((name, register_fn))
 }
 
 fn compile_error(msg: &str) -> TokenStream {
@@ -324,18 +371,21 @@ fn compile_error(msg: &str) -> TokenStream {
 
 #[proc_macro_attribute]
 pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let args = parse_macro_args(attr);
+    let (attr_name, mut register_override) = match parse_macro_args(attr) {
+        Ok(v) => v,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let trait_item = parse_macro_input!(item as ItemTrait);
-    let (attr_name, mut register_override) = args;
-    if let Some(name) = &attr_name {
-        if let Some(err) = name.strip_prefix("__PARSE_ERROR__:") {
-            return compile_error(err);
-        }
-    }
-    let (inner_name, inner_register, trait_attrs) = parse_service_attrs(&trait_item.attrs);
+    let (inner_name, inner_register, trait_attrs) = match parse_service_attrs(&trait_item.attrs) {
+        Ok(v) => v,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let service_name = attr_name
         .or(inner_name)
         .unwrap_or_else(|| trait_item.ident.to_string());
+    if service_name.is_empty() || service_name.contains('/') {
+        return compile_error("service name must be non-empty and must not contain '/'");
+    }
     if register_override.is_none() {
         register_override = inner_register;
     }
@@ -346,16 +396,24 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     let client_ident = format_ident!("{}Client", trait_ident);
     let service_struct_ident = format_ident!("{}Service", trait_ident);
     let register_ident = match register_override {
-        Some(name) => Ident::new(&name, Span::call_site()),
+        Some(name) => match syn::parse_str::<Ident>(&name) {
+            Ok(id) => id,
+            Err(_) => return compile_error("register_fn must be a valid Rust identifier"),
+        },
         None => format_ident!("register_{}", snake),
     };
+    let trait_lifetimes: Vec<Ident> = trait_item
+        .generics
+        .lifetimes()
+        .map(|lp| lp.lifetime.ident.clone())
+        .collect();
 
     let mut parsed_methods = Vec::new();
     let mut normalized_items: Vec<TraitItem> = Vec::new();
     // Preserve any non-function items and other functions' attrs.
     for item in &trait_item.items {
         match item {
-            TraitItem::Fn(m) => match parse_method(m, &service_name) {
+            TraitItem::Fn(m) => match parse_method(m, &service_name, &trait_lifetimes) {
                 Ok(p) => {
                     let mut norm = p.normalized.clone();
                     // Keep all original function items in order.
@@ -544,8 +602,12 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
         let dispatch_ident = format_ident!("__dispatch_{}", method_ident);
         let method_name_lit = LitStr::new(&method_ident.to_string(), Span::call_site());
         let mode = m.mode;
-        let req_ty = &m.req_ty;
-        let resp_ty = &m.resp_ty;
+        let mut req_ty_owned = m.req_ty.clone();
+        elide_lifetimes_in_type(&mut req_ty_owned);
+        let mut resp_ty_owned = m.resp_ty.clone();
+        elide_lifetimes_in_type(&mut resp_ty_owned);
+        let req_ty = &req_ty_owned;
+        let resp_ty = &resp_ty_owned;
         let body = match mode {
             Mode::Unary => quote! {
                 let __msg = __call.recv_unary_message().await?;

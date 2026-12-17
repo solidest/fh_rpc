@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,6 +92,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
                 new_size as isize - layout.size() as isize,
                 Ordering::Relaxed,
             );
+            ALLOC_BUCKETS[bucket_for(new_size)].fetch_add(1, Ordering::Relaxed);
         }
         p
     }
@@ -124,14 +125,37 @@ fn dispatch_ping(
     })
 }
 
+struct ProbeService {
+    started: AtomicUsize,
+    started_notify: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ProbeService {
+    fn new() -> Self {
+        ProbeService {
+            started: AtomicUsize::new(0),
+            started_notify: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 fn dispatch_hold(
-    _svc: Arc<dyn Any + Send + Sync>,
+    svc: Arc<dyn Any + Send + Sync>,
     call: ServerCall,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         let res: Result<(), RpcError> = async {
             let _ = call.recv_unary_message().await?;
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Some(state) = svc.downcast_ref::<ProbeService>() {
+                state.started.fetch_add(1, Ordering::SeqCst);
+                state.started_notify.notify_waiters();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), state.release.notified()).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
             call.send_message(&()).await?;
             call.finish_ok().await
         }
@@ -200,7 +224,8 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
             .expect("bind");
         let addr = server.local_addr();
         let s1 = snapshot();
-        let svc: Arc<dyn Any + Send + Sync> = Arc::new(());
+        let probe_service = Arc::new(ProbeService::new());
+        let svc: Arc<dyn Any + Send + Sync> = probe_service.clone();
         server
             .register_descriptor(
                 fh_rpc::ServiceDescriptor::new("Probe", Arc::clone(&svc))
@@ -259,11 +284,26 @@ fn run_probe(transport_mode: TransportMode, label: &'static str) -> Report {
                     h.call_unary_bytes("Probe/hold", Vec::new(), opts).await
                 }));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let after = snapshot().1;
-            for t in &tasks {
-                t.abort();
+            let wait_until = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(5))
+                .unwrap_or_else(tokio::time::Instant::now);
+            loop {
+                if probe_service.started.load(Ordering::SeqCst) >= 9 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= wait_until {
+                    break;
+                }
+                let notified = probe_service.started_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if probe_service.started.load(Ordering::SeqCst) >= 9 {
+                    break;
+                }
+                let _ = tokio::time::timeout_at(wait_until, notified).await;
             }
+            let after = snapshot().1;
+            probe_service.release.notify_waiters();
             for t in tasks {
                 let _ = t.await;
             }

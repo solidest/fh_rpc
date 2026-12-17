@@ -79,7 +79,7 @@ pub struct IpcConfig {
     pub max_inbox_publishers: usize,
     pub channel_queue_capacity: usize,
     /// Maximum concurrently borrowed shared-memory samples per channel
-    /// subscriber (bounds active slot memory; default 8).
+    /// subscriber (bounds active slot memory; default 16).
     pub max_borrowed_samples: usize,
     pub channel_idle_timeout: Duration,
     pub sample_payload_limit: usize,
@@ -158,7 +158,7 @@ impl BackoffConfig {
         let capped = scaled.min(max_ms).max(0.0);
         let j = self.jitter.clamp(0.0, 1.0) * unit_jitter.clamp(-1.0, 1.0);
         let adjusted = (capped * (1.0 + j)).max(0.0);
-        Duration::from_secs_f64(adjusted / 1000.0)
+        Duration::try_from_secs_f64(adjusted / 1000.0).unwrap_or(Duration::MAX)
     }
 
     /// Compute delay using an RNG sample in `[0, 1)` for symmetric jitter.
@@ -374,6 +374,9 @@ fn check_mux(mux: &MuxConfig) -> Result<(), ConfigError> {
     if mux.keepalive_timeout.is_zero() {
         return Err(ConfigError::new("mux.keepalive_timeout must be > 0"));
     }
+    if matches!(mux.keepalive_interval, Some(d) if d.is_zero()) {
+        return Err(ConfigError::new("mux.keepalive_interval must be > 0"));
+    }
     Ok(())
 }
 
@@ -480,6 +483,15 @@ pub fn validate_client_config(cfg: &ClientConfig) -> Result<(), ConfigError> {
     }
     if cfg.connect_timeout.is_zero() {
         return Err(ConfigError::new("connect_timeout must be > 0"));
+    }
+    if cfg.backoff.base.is_zero() || cfg.backoff.max.is_zero() || cfg.backoff.base > cfg.backoff.max
+    {
+        return Err(ConfigError::new(
+            "backoff.base and backoff.max must be > 0 and base <= max",
+        ));
+    }
+    if !cfg.backoff.jitter.is_finite() || cfg.backoff.jitter < 0.0 || cfg.backoff.jitter > 1.0 {
+        return Err(ConfigError::new("backoff.jitter must be in 0.0..=1.0"));
     }
     if cfg.transport_mode == TransportMode::Ipc
         && (!crate::transport::ipc_supported() || !cfg.ipc.enabled)

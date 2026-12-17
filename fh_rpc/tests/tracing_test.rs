@@ -63,7 +63,7 @@ struct SpanRec {
     fields: HashMap<String, String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct EventRec {
     fields: HashMap<String, String>,
 }
@@ -419,6 +419,96 @@ async fn auto_transport_selects_ipc_and_traces_it() {
     );
     assert!(spans.iter().any(|s| s.name == "fh_rpc.server"
         && s.fields.get("rpc.transport").map(|v| v.as_str()) == Some("ipc")));
+    client.close().await;
+    server.shutdown().await;
+}
+
+#[derive(Clone, Default)]
+struct ErrorOnlyCollector {
+    events: Arc<Mutex<Vec<EventRec>>>,
+}
+
+impl Subscriber for ErrorOnlyCollector {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::WARN)
+    }
+    fn new_span(&self, _attrs: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = CapturedFields::default();
+        event.record(&mut fields);
+        self.events
+            .lock()
+            .unwrap()
+            .push(EventRec { fields: fields.0 });
+    }
+    fn enter(&self, _span: &Id) {}
+    fn exit(&self, _span: &Id) {}
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn error_events_survive_disabled_info_spans() {
+    let collector = ErrorOnlyCollector::default();
+    let _guard = tracing::subscriber::set_default(collector.clone());
+    let (server, client, stub) = start_tcp_pair(
+        |s, c| {
+            s.event_level = EventLevel::Info;
+            c.event_level = EventLevel::Info;
+        },
+        true,
+    )
+    .await;
+    let bytes = stub.inner.encode_request(&empty_doc()).unwrap();
+    let err = stub
+        .inner
+        .call_unary_bytes(
+            "TraceService/missing",
+            bytes,
+            fh_rpc::CallOptions::deadline(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), fh_rpc::StatusCode::Unimplemented);
+    // Wait briefly for the server task's terminal error event.
+    for _ in 0..50 {
+        if collector
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.fields
+                    .get("message")
+                    .map(|m| m.contains("call.error"))
+                    .unwrap_or(false)
+            })
+            .count()
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let events = collector.events.lock().unwrap().clone();
+    let error_events = events
+        .iter()
+        .filter(|e| {
+            e.fields
+                .get("message")
+                .map(|m| m.contains("call.error"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert!(
+        error_events >= 1,
+        "expected call.error events even with INFO spans disabled, got {events:?}"
+    );
     client.close().await;
     server.shutdown().await;
 }

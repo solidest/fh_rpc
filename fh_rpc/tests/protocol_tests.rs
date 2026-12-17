@@ -8,8 +8,8 @@ use fh_rpc::mux::frame::MAX_MUX_FRAME_PAYLOAD;
 use fh_rpc::mux::{
     ConnectionPreface, MuxFrame, RejectReason, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
 };
-use fh_rpc::proto::PROTOCOL_VERSION;
-use fh_rpc::{Server, ServerConfig};
+use fh_rpc::proto::{FrameHeader, FrameType, PROTOCOL_VERSION};
+use fh_rpc::{Server, ServerConfig, ServiceDescriptor, Status, StatusCode};
 
 fn test_server_config() -> ServerConfig {
     let mut cfg = ServerConfig::default();
@@ -186,6 +186,28 @@ async fn mux_protocol_violations() {
         hdr[2..10].copy_from_slice(&2u64.to_le_bytes());
         hdr[10..14].copy_from_slice(&((MAX_MUX_FRAME_PAYLOAD as u32) + 1).to_le_bytes());
         s.write_all(&hdr).await.unwrap();
+        expect_closed(&mut s).await;
+    }
+    // STREAM_DATA exceeding the advertised stream receive window closes the
+    // connection as a protocol violation.
+    {
+        let mut s = raw_handshake(addr).await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+        )
+        .await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(vec![0u8; 2048]),
+            },
+        )
+        .await;
         expect_closed(&mut s).await;
     }
     // DATA on unopened stream closes connection.
@@ -398,5 +420,185 @@ async fn keepalive_timeout_closes_unresponsive_peer() {
         }
     }
     assert!(saw_ping, "expected at least one PING before timeout close");
+    server.shutdown().await;
+}
+
+fn dispatch_add(
+    _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    call: fh_rpc::server::ServerCall,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        let res: Result<(), fh_rpc::RpcError> = async {
+            let msg = call.recv_unary_message().await?;
+            let req: i64 = fh_rpc::Decode::decode(msg.as_slice()).map_err(|e| {
+                fh_rpc::RpcError::local_message(StatusCode::InvalidArgument, e.to_string())
+            })?;
+            call.send_message(&(req + 1)).await?;
+            call.finish_ok().await
+        }
+        .await;
+        if let Err(e) = res {
+            let _ = call.finish_error(&e).await;
+        }
+    })
+}
+
+fn encode_preamble(version: u16, mode: u8, call_id: u64, method: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&version.to_le_bytes());
+    payload.push(mode);
+    payload.push(0x01); // HAS_METHOD
+    payload.extend_from_slice(&call_id.to_le_bytes());
+    payload.extend_from_slice(&u64::MAX.to_le_bytes());
+    payload.extend_from_slice(&(method.len() as u16).to_le_bytes());
+    payload.extend_from_slice(method.as_bytes());
+    let header = FrameHeader {
+        ty: FrameType::Preamble.as_u8(),
+        flags: 0,
+        len: payload.len() as u32,
+    };
+    let mut frame = header.encode().to_vec();
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+async fn read_stream_status(stream: &mut TcpStream) -> Option<Status> {
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..16 {
+        let frame = match tokio::time::timeout(Duration::from_secs(2), read_mux_frame(stream)).await
+        {
+            Ok(Some(f)) => f,
+            _ => return None,
+        };
+        if let MuxFrame::StreamData { stream_id, data } = frame {
+            if stream_id != 0 {
+                buf.extend_from_slice(&data);
+                while buf.len() >= 6 {
+                    let header = FrameHeader::decode(&buf).ok()?;
+                    let total = 6 + header.len as usize;
+                    if buf.len() < total {
+                        break;
+                    }
+                    let payload = buf[6..total].to_vec();
+                    buf.drain(..total);
+                    if header.ty == FrameType::Status.as_u8() {
+                        return Status::decode(&payload, 64 * 1024).ok();
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preface_reject_flag_from_client_is_protocol_error() {
+    let (server, addr) = bind_server(test_server_config()).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut pref = valid_client_preface();
+    pref[6..8].copy_from_slice(&1u16.to_le_bytes()); // REJECT flag
+    pref[8..10].copy_from_slice(&1u16.to_le_bytes());
+    pref[10..14].copy_from_slice(&(256u32 * 1024).to_le_bytes());
+    pref[14..18].copy_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+    pref[18..22].copy_from_slice(&256u32.to_le_bytes());
+    s.write_all(&pref).await.unwrap();
+    let mut buf = [0u8; PREFACE_LEN];
+    tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = ConnectionPreface::decode(&buf).unwrap();
+    assert!(reply.is_reject());
+    assert_eq!(reply.reject_reason, RejectReason::ProtocolError.as_u16());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_preamble_version_mode_and_mode_mismatch() {
+    let mut cfg = test_server_config();
+    cfg.mux.stream_recv_window = 256 * 1024;
+    let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), cfg)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    server
+        .register_descriptor(
+            ServiceDescriptor::new("TestSvc", std::sync::Arc::new(())).method(
+                "add",
+                fh_rpc::CallMode::Unary,
+                dispatch_add,
+            ),
+        )
+        .unwrap();
+
+    // Unknown protocol version -> Unimplemented STATUS.
+    {
+        let mut s = raw_handshake(addr).await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+        )
+        .await;
+        let frame = encode_preamble(9, 0, 1, "TestSvc/add");
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(frame),
+            },
+        )
+        .await;
+        let status = read_stream_status(&mut s).await.expect("status");
+        assert_eq!(status.code, StatusCode::Unimplemented);
+    }
+    // Unknown call mode -> Unimplemented STATUS.
+    {
+        let mut s = raw_handshake(addr).await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Bidi,
+            },
+        )
+        .await;
+        let frame = encode_preamble(1, 9, 1, "TestSvc/add");
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(frame),
+            },
+        )
+        .await;
+        let status = read_stream_status(&mut s).await.expect("status");
+        assert_eq!(status.code, StatusCode::Unimplemented);
+    }
+    // Declared mode does not match registered route -> InvalidArgument.
+    {
+        let mut s = raw_handshake(addr).await;
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamOpen {
+                stream_id: 2,
+                kind: StreamKind::Uni,
+            },
+        )
+        .await;
+        let frame = encode_preamble(1, 1, 1, "TestSvc/add"); // ServerStream
+        send_mux(
+            &mut s,
+            &MuxFrame::StreamData {
+                stream_id: 2,
+                data: bytes::Bytes::from(frame),
+            },
+        )
+        .await;
+        let status = read_stream_status(&mut s).await.expect("status");
+        assert_eq!(status.code, StatusCode::InvalidArgument);
+    }
     server.shutdown().await;
 }
