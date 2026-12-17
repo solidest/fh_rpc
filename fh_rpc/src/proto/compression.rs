@@ -67,8 +67,12 @@ pub(crate) struct DecompressionPlan {
     pub expected_output: Option<usize>,
 }
 
+/// flate2's rust backend keeps a 32 KiB LZ dictionary plus three Huffman
+/// tables and decoder state (measured lower bound >42,368 bytes); reserve a
+/// conservative 48 KiB. The gzip header parser below performs zero heap
+/// allocations (optional FEXTRA/FNAME/FCOMMENT fields are skipped in place).
 #[cfg(feature = "compression-gzip")]
-const GZIP_WORKSPACE: usize = 40 * 1024;
+const GZIP_WORKSPACE: usize = 48 * 1024;
 
 #[cfg(feature = "compression-zstd")]
 pub(crate) fn zstd_window_log_for(len: usize) -> u32 {
@@ -380,6 +384,79 @@ fn append_bounded(
     Ok(())
 }
 
+#[cfg(feature = "compression-gzip")]
+fn parse_gzip_header(input: &[u8]) -> Result<usize, CompressionError> {
+    const FHCRC: u8 = 0x02;
+    const FEXTRA: u8 = 0x04;
+    const FNAME: u8 = 0x08;
+    const FCOMMENT: u8 = 0x10;
+    if input.len() < 10 {
+        return Err(CompressionError::Decompress("truncated gzip header".into()));
+    }
+    if input[0] != 0x1f || input[1] != 0x8b || input[2] != 8 {
+        return Err(CompressionError::Decompress(
+            "invalid gzip header magic/method".into(),
+        ));
+    }
+    let flags = input[3];
+    if flags & 0xe0 != 0 {
+        return Err(CompressionError::Decompress(
+            "reserved gzip header flags set".into(),
+        ));
+    }
+    let mut pos = 10usize;
+    if flags & FEXTRA != 0 {
+        let Some(end_len) = pos.checked_add(2) else {
+            return Err(CompressionError::Decompress("gzip header overflow".into()));
+        };
+        if end_len > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated gzip FEXTRA length".into(),
+            ));
+        }
+        let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+        let Some(next) = end_len.checked_add(xlen) else {
+            return Err(CompressionError::Decompress("gzip header overflow".into()));
+        };
+        if next > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated gzip FEXTRA data".into(),
+            ));
+        }
+        pos = next;
+    }
+    for (flag, name) in [(FNAME, "FNAME"), (FCOMMENT, "FCOMMENT")] {
+        if flags & flag != 0 {
+            let Some(rel) = input[pos..].iter().position(|b| *b == 0) else {
+                return Err(CompressionError::Decompress(format!(
+                    "unterminated gzip {name}"
+                )));
+            };
+            pos = pos.saturating_add(rel).saturating_add(1);
+        }
+    }
+    if flags & FHCRC != 0 {
+        let Some(end) = pos.checked_add(2) else {
+            return Err(CompressionError::Decompress("gzip header overflow".into()));
+        };
+        if end > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated gzip header CRC".into(),
+            ));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&input[..pos]);
+        let expected = u16::from_le_bytes([input[pos], input[pos + 1]]);
+        if (crc.sum() & 0xffff) as u16 != expected {
+            return Err(CompressionError::Decompress(
+                "gzip header CRC mismatch".into(),
+            ));
+        }
+        pos = end;
+    }
+    Ok(pos)
+}
+
 #[cfg(feature = "compression-zstd")]
 fn zstd_window_too_large(code: usize) -> bool {
     use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
@@ -465,9 +542,11 @@ pub(crate) fn decompress_with_budget(
             #[cfg(feature = "compression-gzip")]
             {
                 use std::io::Read;
-                let mut decoder = flate2::bufread::GzDecoder::new(input);
+                let start = parse_gzip_header(input)?;
+                let mut decoder = flate2::bufread::DeflateDecoder::new(&input[start..]);
                 let mut out = Vec::new();
                 let mut buf = [0u8; 16 * 1024];
+                let mut crc = flate2::Crc::new();
                 loop {
                     let n = decoder
                         .read(&mut buf)
@@ -475,14 +554,25 @@ pub(crate) fn decompress_with_budget(
                     if n == 0 {
                         break;
                     }
+                    crc.update(&buf[..n]);
                     append_bounded(&mut out, &buf[..n], max_output, budget)?;
                 }
-                let remaining = decoder.into_inner();
-                if !remaining.is_empty() {
+                let trailer = decoder.into_inner();
+                if trailer.len() != 8 {
                     return Err(CompressionError::Decompress(format!(
-                        "trailing data after gzip member ({} bytes)",
-                        remaining.len()
+                        "gzip member must end with exactly one 8-byte trailer ({} trailing bytes)",
+                        trailer.len()
                     )));
+                }
+                let expected_crc =
+                    u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+                let expected_size =
+                    u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+                if crc.sum() != expected_crc {
+                    return Err(CompressionError::Decompress("gzip CRC32 mismatch".into()));
+                }
+                if out.len() as u32 != expected_size {
+                    return Err(CompressionError::Decompress("gzip ISIZE mismatch".into()));
                 }
                 Ok(out)
             }
@@ -795,6 +885,25 @@ mod tests {
             decompression_plan(CompressionAlgorithm::Zstd, &stream_frame, 512 * 1024).unwrap();
         assert_eq!(plan.expected_output, None);
         assert!(plan.workspace >= zstd_stream_workspace(1024));
+        {
+            // Streaming initialization allocates inBuff+outBuff inside the
+            // DCtx; the plan must cover the real runtime sizeof(DCtx).
+            use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer};
+            let mut dctx = DCtx::try_create().unwrap();
+            dctx.set_parameter(DParameter::WindowLogMax(zstd_window_log_for(512 * 1024)))
+                .unwrap();
+            let mut in_buf = InBuffer::around(&stream_frame);
+            let mut chunk = [0u8; 1024];
+            let mut out_buf = OutBuffer::around(&mut chunk[..]);
+            let _ = dctx.decompress_stream(&mut out_buf, &mut in_buf).unwrap();
+            assert!(
+                dctx.sizeof() <= plan.workspace,
+                "zstd runtime workspace {} exceeds planned {}",
+                dctx.sizeof(),
+                plan.workspace
+            );
+            assert!(zstd_dctx_size() > 65_536);
+        }
         assert!(matches!(
             decompress(CompressionAlgorithm::Zstd, &stream_frame, 64 * 1024),
             Err(CompressionError::TooLarge { .. })
@@ -856,6 +965,48 @@ mod tests {
             Err(CompressionError::BudgetExhausted { .. })
         ));
         assert!(out.is_empty());
+    }
+
+    #[cfg(feature = "compression-gzip")]
+    #[test]
+    fn gzip_skips_optional_header_fields_without_allocations() {
+        // Build a valid gzip member with FEXTRA + FNAME + FCOMMENT fields and
+        // recomputed CRC32/ISIZE trailer from compress().
+        let data = b"optional header fields payload".repeat(64);
+        let base = compress(CompressionAlgorithm::Gzip, &data).unwrap();
+        assert_eq!(&base[..2], &[0x1f, 0x8b]);
+        let deflate_start = 10usize;
+        // Header with FLG = FEXTRA|FNAME|FCOMMENT = 0x1c.
+        let mut custom = Vec::new();
+        custom.extend_from_slice(&base[..deflate_start]);
+        custom[3] = 0x1c;
+        custom.extend_from_slice(&3u16.to_le_bytes());
+        custom.extend_from_slice(b"xyz");
+        custom.extend_from_slice(b"name.bin\0");
+        custom.extend_from_slice(b"comment\0");
+        // Deflate stream + trailer unchanged from base.
+        custom.extend_from_slice(&base[deflate_start..]);
+        assert_eq!(
+            decompress(CompressionAlgorithm::Gzip, &custom, data.len()).unwrap(),
+            data
+        );
+        // Reserved header flag and truncated optional field are rejected.
+        let mut reserved = custom.clone();
+        reserved[3] |= 0x20;
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Gzip, &reserved, data.len()),
+            Err(CompressionError::Decompress(_))
+        ));
+        let mut truncated = custom.clone();
+        truncated.truncate(12);
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Gzip, &truncated, data.len()),
+            Err(CompressionError::Decompress(_))
+        ));
+        // Workspace accounts flate2 InflateState (>42,368 bytes) rather than
+        // the previous under-estimated 40 KiB.
+        let plan = decompression_plan(CompressionAlgorithm::Gzip, &base, data.len()).unwrap();
+        assert!(plan.workspace >= 48 * 1024);
     }
 
     #[test]

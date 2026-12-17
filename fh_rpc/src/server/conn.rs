@@ -715,9 +715,9 @@ async fn handle_incoming_stream(
                 if !call.status_done_flag() {
                     let status =
                         Status::new(StatusCode::DeadlineExceeded).with_message("deadline exceeded");
-                    if call.finish_status(status).await.is_err() {
-                        call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
-                    }
+                    // finish_status internally aborts with the mapped reset
+                    // code on failure; do not emit a duplicate STREAM_RESET.
+                    let _ = call.finish_status(status).await;
                 } else {
                     call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
                 }

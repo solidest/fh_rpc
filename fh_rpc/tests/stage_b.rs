@@ -151,10 +151,6 @@ async fn start_client(addr: std::net::SocketAddr, cfg: ClientConfig) -> Client {
     Client::new(cfg).await.unwrap()
 }
 
-async fn wait_duration(d: Duration) {
-    let _ = tokio::time::timeout(d, std::future::pending::<()>()).await;
-}
-
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retry_success_exhaustion_non_idempotent_and_budget() {
@@ -590,7 +586,27 @@ async fn graceful_shutdown_advertises_not_serving_and_routes_new_calls_away() {
     }
     assert!(svc1.attempts.load(Ordering::SeqCst) > 0);
     assert!(svc2.attempts.load(Ordering::SeqCst) > 0);
-    wait_duration(Duration::from_millis(80)).await;
+    // Wait deterministically until active health probes report both
+    // endpoints as Serving for the Stage service.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let serving = client
+                .diagnostics()
+                .iter()
+                .filter(|d| {
+                    d.service_status
+                        .iter()
+                        .any(|(svc, st)| svc == "Stage" && *st == fh_rpc::ServingStatus::Serving)
+                })
+                .count();
+            if serving >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("active health probes did not report Serving");
 
     // Hold an in-flight call open on server2 via a direct client so shutdown
     // enters the draining phase without closing connections yet.

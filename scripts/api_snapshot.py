@@ -92,11 +92,28 @@ def canon(value, index=None):
     return value
 
 
+def item_metadata(item: dict, index: dict) -> dict:
+    """Attributes/deprecation live beside `inner` in rustdoc JSON; include
+    them so adding/removing #[deprecated] or #[non_exhaustive] is gated."""
+    meta: dict = {}
+    attrs = canon({"attrs": item.get("attrs") or []}, index).get("attrs")
+    if attrs:
+        meta["attrs"] = attrs
+    if item.get("deprecation") is not None:
+        meta["deprecation"] = canon(item.get("deprecation"), index)
+    return meta
+
+
 def canonical_inner(item: dict, index: dict) -> str:
     inner = item.get("inner", {})
-    if not inner:
+    meta = item_metadata(item, index)
+    if not inner and not meta:
         return ""
-    return " :: " + json.dumps(canon(inner, index), sort_keys=True, separators=(",", ":"))
+    if meta:
+        payload = {"item_attrs": meta, "inner": canon(inner, index)}
+    else:
+        payload = canon(inner, index)
+    return " :: " + json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def _field_entries(type_path: str, kind_value, index: dict, out: list[str], prefix: str = "field") -> None:
@@ -147,10 +164,7 @@ def collect_crate(crate: str) -> list[str]:
         if item is None:
             lines.append(f"{kind} {path}")
             return
-        inner = item.get("inner", {})
-        payload = ""
-        if inner:
-            payload = " :: " + json.dumps(canon(inner, index), sort_keys=True, separators=(",", ":"))
+        payload = canonical_inner(item, index)
         lines.append(f"{kind} {path}{payload}")
 
     def emit_impl_methods(type_path: str, item: dict, inner_key: str) -> None:

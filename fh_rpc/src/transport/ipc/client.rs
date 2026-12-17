@@ -503,6 +503,10 @@ impl IpcClientResources {
                 }
             }
             ControlQueueOutcome::Full => {
+                self.mark_unusable();
+                // Wake credit/reader waiters with an explicit terminal state;
+                // closed alone does not notify CreditLimiter/control waiters.
+                self.ctl_state.set_peer_gone();
                 core.closed.store(true, Ordering::Release);
                 core.notify.notify_waiters();
             }
@@ -629,6 +633,13 @@ impl IpcClientResources {
 
     fn is_closed(&self) -> bool {
         self.runtime.closed.load(Ordering::Acquire) || self.slot.core.closed.load(Ordering::Acquire)
+    }
+
+    /// Control-channel error (e.g. unknown control envelope version mapped to
+    /// `Unimplemented`) takes precedence over the slot-closed flag set by the
+    /// control loop for the same failure.
+    fn control_error(&self) -> Option<RpcError> {
+        self.ctl_state.error().map(RpcError::from_reset_code)
     }
 }
 
@@ -948,6 +959,7 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                                 .set_error(crate::proto::reset_code::UNIMPLEMENTED);
                         }
                         core.closed.store(true, Ordering::Release);
+                        core.notify.notify_waiters();
                         return;
                     }
                     Err(e) => {
@@ -1081,7 +1093,13 @@ impl IpcRequestWriter {
         let res = tokio::select! {
             biased;
             r = &mut send => r,
-            err = self.state.wait_interrupt() => return Err(err),
+            err = self.state.wait_interrupt() => {
+                if let Some(err) = self.resources.control_error() {
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
+                return Err(err);
+            }
         };
         match res {
             Ok(()) => {
@@ -1089,6 +1107,12 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
+                if let Some(ctl_code) = self.resources.ctl_state.error() {
+                    let err = RpcError::from_reset_code(ctl_code);
+                    self.resources.fail_and_cancel(ctl_code);
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
                 self.resources.fail_and_cancel(reset_code::INTERNAL);
                 self.resources.invalidate_endpoint();
                 let err = e.to_rpc();
@@ -1139,11 +1163,23 @@ impl IpcRequestWriter {
         let res = tokio::select! {
             biased;
             r = &mut send => r,
-            err = self.state.wait_interrupt() => return Err(err),
+            err = self.state.wait_interrupt() => {
+                if let Some(err) = self.resources.control_error() {
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
+                return Err(err);
+            }
         };
         match res {
             Ok(()) => permit.forget(),
             Err(e) => {
+                if let Some(ctl_code) = self.resources.ctl_state.error() {
+                    let err = RpcError::from_reset_code(ctl_code);
+                    self.resources.fail_and_cancel(ctl_code);
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
                 self.resources.fail_and_cancel(reset_code::INTERNAL);
                 self.resources.invalidate_endpoint();
                 let err = e.to_rpc();
@@ -1233,6 +1269,12 @@ impl IpcRequestWriter {
                 Ok(())
             }
             Err(e) => {
+                if let Some(ctl_code) = self.resources.ctl_state.error() {
+                    let err = RpcError::from_reset_code(ctl_code);
+                    self.resources.fail_and_cancel(ctl_code);
+                    self.state.finish_err(&err);
+                    return Err(err);
+                }
                 let code = crate::proto::reset_code_for_error(&e);
                 let local_interrupt = matches!(
                     e.code(),

@@ -371,6 +371,52 @@ pub struct OutlierEjection {
     /// recreate state until a fresh pick selects the address again.
     removed: Mutex<RemovedEndpoints>,
     next_token: AtomicU64,
+    /// Outer-token -> (endpoint address, inner token) mapping for nested
+    /// token-aware load balancers. Bounded so lost results cannot leak memory.
+    token_map: Mutex<PendingTokens>,
+}
+
+const MAX_PENDING_TOKENS: usize = 65_536;
+
+#[derive(Default)]
+struct PendingTokens {
+    map: HashMap<u64, (SocketAddr, u64)>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl PendingTokens {
+    fn insert(&mut self, outer: u64, addr: SocketAddr, inner: u64) {
+        if self.map.insert(outer, (addr, inner)).is_none() {
+            self.order.push_back(outer);
+        }
+        while self.map.len() > MAX_PENDING_TOKENS {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take(&mut self, outer: u64) -> Option<(SocketAddr, u64)> {
+        let value = self.map.remove(&outer)?;
+        if let Some(pos) = self.order.iter().position(|t| *t == outer) {
+            self.order.remove(pos);
+        }
+        Some(value)
+    }
+
+    fn remove_addr(&mut self, addr: SocketAddr) {
+        let ids: Vec<u64> = self
+            .map
+            .iter()
+            .filter(|(_, (a, _))| *a == addr)
+            .map(|(t, _)| *t)
+            .collect();
+        for id in ids {
+            self.take(id);
+        }
+    }
 }
 
 const MAX_REMOVED_TOMBSTONES: usize = 4096;
@@ -415,6 +461,7 @@ impl OutlierEjection {
             state: Mutex::new(HashMap::new()),
             removed: Mutex::new(RemovedEndpoints::default()),
             next_token: AtomicU64::new(1),
+            token_map: Mutex::new(PendingTokens::default()),
         }
     }
 
@@ -598,18 +645,28 @@ impl OutlierEjection {
             })
             .cloned()
             .collect();
-        let picked = if available.is_empty() {
+        let candidates: &[Arc<EndpointEntry>] = if available.is_empty() {
             if any_probing {
                 return None;
             }
-            self.inner.pick_keyed(endpoints, key)
+            endpoints
         } else {
-            self.inner.pick_keyed(&available, key)
-        }?;
+            &available
+        };
+        let (picked, inner_token) = if legacy_zero_token {
+            (self.inner.pick_keyed(candidates, key)?, 0)
+        } else {
+            self.inner.pick_keyed_with_token(candidates, key)?
+        };
         let token = if legacy_zero_token {
             0
         } else {
-            self.next_token()
+            let t = self.next_token();
+            self.token_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(t, picked.addr(), inner_token);
+            t
         };
         self.removed
             .lock()
@@ -625,6 +682,25 @@ impl OutlierEjection {
             });
         }
         Some((picked, token))
+    }
+
+    /// Resolve the token to forward to the inner strategy. A token-aware
+    /// inner strategy receives its own token; legacy inner strategies that do
+    /// not issue tokens receive the outer token (backwards-compatible hidden
+    /// hook contract).
+    fn forward_inner_token(&self, token: u64) -> u64 {
+        if token == 0 {
+            return 0;
+        }
+        match self
+            .token_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(token)
+        {
+            Some((_addr, inner)) if inner != 0 => inner,
+            _ => token,
+        }
     }
 }
 
@@ -655,8 +731,10 @@ impl LoadBalancer for OutlierEjection {
     }
 
     fn on_result_with_token(&self, endpoint: &EndpointEntry, result: &CallOutcome, token: u64) {
+        let inner_token = self.forward_inner_token(token);
         self.on_result_token_at(endpoint, result, token, Instant::now());
-        self.inner.on_result_with_token(endpoint, result, token);
+        self.inner
+            .on_result_with_token(endpoint, result, inner_token);
     }
 
     fn on_endpoint_removed(&self, addr: SocketAddr) {
@@ -667,17 +745,22 @@ impl LoadBalancer for OutlierEjection {
             .unwrap_or_else(|e| e.into_inner())
             .insert(addr);
         drop(guard);
+        self.token_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_addr(addr);
         self.inner.on_endpoint_removed(addr);
     }
 
     fn on_local_error(&self, endpoint: &EndpointEntry, token: u64) {
+        let inner_token = self.forward_inner_token(token);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.get_mut(&endpoint.addr()) {
             if state.probe.is_some_and(|p| p.token == token) {
                 state.probe = None;
             }
         }
-        self.inner.on_local_error(endpoint, token);
+        self.inner.on_local_error(endpoint, inner_token);
     }
 }
 
@@ -917,6 +1000,47 @@ mod tests {
             "late result recreated removed endpoint state"
         );
         assert!(!lb.is_ejected_at(eps[0].addr(), t0));
+    }
+
+    #[test]
+    fn nested_outlier_ejection_propagates_inner_probe_token() {
+        let cfg = OutlierEjectionConfig {
+            consecutive_failures: 1,
+            base_ejection: Duration::from_secs(30),
+            max_ejection: Duration::from_secs(60),
+        };
+        let inner = Arc::new(OutlierEjection::new(Arc::new(RoundRobin::new()), cfg));
+        let outer = OutlierEjection::new(inner.clone(), cfg);
+        let eps = entries(1);
+        {
+            let mut st = inner.state.lock().unwrap();
+            st.insert(
+                eps[0].addr(),
+                EjectState {
+                    consecutive: 0,
+                    ejections: 1,
+                    ejected_until: Some(
+                        Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                    ),
+                    probe: None,
+                },
+            );
+        }
+        let (picked, outer_token) = outer.pick_keyed_with_token(&eps, None).unwrap();
+        {
+            let st = inner.state.lock().unwrap();
+            assert!(
+                st.get(&picked.addr()).and_then(|s| s.probe).is_some(),
+                "inner nested OutlierEjection must record its own probe token"
+            );
+        }
+        outer.on_result_with_token(&picked, &CallOutcome::success(), outer_token);
+        let st = inner.state.lock().unwrap();
+        let state = st.get(&picked.addr());
+        assert!(
+            state.is_none_or(|s| s.probe.is_none() && s.ejected_until.is_none()),
+            "success with forwarded inner token must clear inner probe/ejection"
+        );
     }
 
     #[test]

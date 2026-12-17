@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.19（2026-12-18，第八轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
-| 对应需求 | PRD v1.29 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.28（4.5、6.10、6.11、12.1、12.4、18、19） |
+| 报告版本 | 6.20（2026-12-18，第九轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
+| 对应需求 | PRD v1.30 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.29（4.5、6.10、6.11、12.1、12.4、18、19） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -26,20 +26,19 @@
 ## 2. 复现命令与门禁
 
 ```bash
-cd fh_rpc
-# 一站式门禁：内存/分配/CPU 预算 + 基准（默认 3 次重复取中位数）+ 相对基线回归检查
+# 在仓库根目录（fh_rpc/）执行；bench_gate.py 位于脚本目录 scripts/
 python3 scripts/bench_gate.py --save-baseline   # 首次保存基线（默认 target/bench_baseline.json）
 python3 scripts/bench_gate.py                  # 后续比较基线并校验预算
 
 # 仅运行探针预算（不跑基准；--skip-bench 与 --runs 可组合）
 python3 scripts/bench_gate.py --skip-bench
 
-# 单独运行基准（短采样口径，与下表一致）
-cargo bench --bench rpc_bench -- \
-  --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot
+# 单独运行基准（短采样口径，与下表一致；在 fh_rpc crate 目录执行）
+(cd fh_rpc && cargo bench --bench rpc_bench -- \
+  --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot)
 
 # 内存/分配/CPU 探针
-cargo run --release --example alloc_probe --all-features
+(cd fh_rpc && cargo run --release --example alloc_probe --all-features)
 ```
 
 `scripts/bench_gate.py` 的固定预算：
@@ -56,7 +55,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 ## 3. 实测结果与判定（当前口径：阶段 C 复测，3 次中位数；历史轮次记录见 §3.2–§3.5）
 
-| 指标 | PRD 6.1 达标线 | 实测（6.19 当前口径，p50/3 次中位数） | 判定 |
+| 指标 | PRD 6.1 达标线 | 实测（6.20 当前口径，p50/3 次中位数） | 判定 |
 |---|---|---|---|
 | 一元热路径延迟（回环 TCP，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~31.7 µs | 达标 |
 | 一元热路径延迟（同主机 IPC，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~14.7 µs | 达标 |
@@ -139,7 +138,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 - **C2 TCP 热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），并保留既有单帧快写/分散写/批量写；TCP 顺序一元当前 ~31–34 µs（bare tokio 回环 ping-pong 约 19.4 µs，偏差仍记录于 §4.1，PRD 保留显式 waiver）；流式验收按评审裁决采用 `send_batch`/预编码批量口径（均 ≥500 MB/s）。
 - **C3 IPC 空闲 CPU**：采用分层指数退避（控制循环上限 256 ms、槽位接受循环上限 128 ms、接受循环上限 32/100 ms）并保留短活跃窗口；`alloc_probe` 空闲 CPU 实测 **0.00%**（≤0.2% 阶段目标），IPC 现有集成测试全部通过。
-- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.63** / IPC **14.04**（阶段 C 值，第七轮当前 IPC 为 16.09，见 §3 主表；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
+- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.63** / IPC **16.09**（当前第九轮复测口径，见 §3 主表与 §4.2；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
 - **C5 跨平台基线**：`scripts/bench_gate.py` 支持按平台标签解析 `target/bench_baseline.json` / `FH_BENCH_BASELINE` / 受控 `benchmarks/baselines/<platform>.json`（当前仅实测的 `darwin-arm64.json` 与 `README.md` 环境快照模板；`--save-baseline` 默认写入 `target/`，不覆盖受控基线），CI 按 runner 缓存并首次在非 PR 运行测量生成 Linux 基线，PR 运行使用 `--soft` 输出相对回归告警，主干/定时任务保持硬门禁；绝对目标/预算/编解码比例在所有运行中保持硬失败。
 - **第五轮评审整改后复测（2026-12-17）**：`python3 scripts/bench_gate.py --runs 3` **OK**（相对基线全部在容差内）；`alloc_probe` TCP 每调用 14.63 次、IPC 14.04 次（硬预算 TCP≤15/IPC≤20，IPC +2 来自取消码共享状态；并发准入门控与 STOP_SENDING 修正未引入回归）；空闲端点 TCP 14.7 KB / IPC 171.5 KB（Server 162.3 + Client 9.2 KB）；活跃 slot ~4.149 MB（≤4 MiB 门禁）；空闲 CPU TCP 0.00%、IPC 0.00–0.66%。
 

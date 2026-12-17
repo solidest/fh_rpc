@@ -9,7 +9,7 @@ fh_rpc 是一个纯 Rust、无 IDL 的 RPC 框架：同主机使用 iceoryx2 共
 - **四种调用模式**：一元、服务端流、客户端流、双向流；跨传输统一协议、背压窗口、取消与截止时间传播。
 - **自适应双传输**：`TransportMode::Auto` 同主机优先 iceoryx2 IPC，跨主机/不可用回退 TCP；TCP 多路复用包含连接前导能力协商、每流/连接信用窗口、重置与半开检测。
 - **完整错误模型**：gRPC 1–16 全部标准状态码、应用层 fh_data 详情、未知码保留 `raw_code`。
-- **调用级重试与等待就绪**：`RetryPolicy`、`CallOptions::{idempotent,wait_for_ready}`，仅一元幂等调用重试，Span 记录 `rpc.attempts`。
+- **调用级重试与等待就绪**：`RetryPolicy`、`CallOptions::{idempotent,wait_for_ready}`；策略重试仅一元幂等调用，`wait_for_ready` 对一元幂等或 pre-send 错误以及流式启动的 pre-send 阶段生效（不重放已发送部分请求），Span 记录 `rpc.attempts`。
 - **负载均衡与解析**：RoundRobin、Random、PickFirst、ConsistentHash、LocalityAware、OutlierEjection；`dns-resolver` feature 的 `DnsResolver`。
 - **健康与优雅关闭**：`__fh_rpc/health` 与按服务 `__fh_rpc/health/<service>`；关闭时先置 NotServing 再排空。
 - **可选压缩**：`compression-gzip`/`compression-zstd`（默认关闭，仅 TCP MESSAGE/STATUS，连接前导协商，IPC 不压缩）。

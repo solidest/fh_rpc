@@ -132,4 +132,35 @@ pub mod fuzz_support {
         };
         let _ = crate::proto::compression::decompress(alg, data, max_output);
     }
+
+    /// Fuzz the incremental budget path (output growth + budget exhaustion).
+    pub fn decompress_with_budget(
+        algorithm: u8,
+        data: &[u8],
+        max_output: usize,
+        budget_bytes: usize,
+    ) {
+        struct LimitedBudget {
+            remaining: usize,
+        }
+        impl crate::proto::compression::GrowBudget for LimitedBudget {
+            fn grow(&mut self, additional: usize) -> bool {
+                if additional > self.remaining {
+                    false
+                } else {
+                    self.remaining -= additional;
+                    true
+                }
+            }
+        }
+        let alg = match algorithm % 2 {
+            0 => crate::config::CompressionAlgorithm::Gzip,
+            _ => crate::config::CompressionAlgorithm::Zstd,
+        };
+        let mut budget = LimitedBudget {
+            remaining: budget_bytes,
+        };
+        let _ =
+            crate::proto::compression::decompress_with_budget(alg, data, max_output, &mut budget);
+    }
 }

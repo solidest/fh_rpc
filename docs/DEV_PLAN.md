@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.29）、`docs/DESIGN.md`（v1.28）、`docs/BENCHMARKS.md`（6.19）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.30）、`docs/DESIGN.md`（v1.29）、`docs/BENCHMARKS.md`（6.20）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |
@@ -16,7 +16,7 @@
 ### 1.1 已完成基线
 
 - 功能实现覆盖 M0–M6：无 IDL trait 契约与宏、四种调用模式、iceoryx2 IPC / TCP 自适应双传输、状态码与详情、截止时间与取消、负载均衡/健康检查、tracing、模糊测试目标、基准脚本与示例。
-- 当前质量检查（阶段 A–E 完成、第七轮评审 22 项整改后，1.0.0-rc.1+）：
+- 当前质量检查（阶段 A–E 完成、第九轮评审 19 项整改后，1.0.0-rc.1+）：
   - `cargo test --all-features` 及各 feature 组合（`--no-default-features`、`macros`、`ipc`、`serde-adapter`）全部通过；
   - `cargo fmt --check`、`cargo clippy -D warnings`、`RUSTDOCFLAGS="-D warnings" cargo doc`、MSRV 1.89 check、`cargo deny check`、`cargo audit`、文档/API 快照检查通过；
   - 5 个 fuzz 目标（含 `compression_decode`）通过 `cargo check` 并纳入 CI smoke；
@@ -30,7 +30,7 @@
 | G2（已解决：阶段 A `decode_alloc` 测试） | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
 | G3（已解决：阶段 A trybuild 反例，阶段 D/E 扩充） | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
 | G4（已解决：阶段 A 补齐 LICENSE 文件） | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
-| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.19 当前口径同步） | WP-A3 |
+| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.20 当前口径同步） | WP-A3 |
 
 ### 1.3 对标 gRPC 的能力差距（规划时点；阶段 B–E 已完成全部对应工作包并同步 PRD/DESIGN）
 
@@ -66,7 +66,7 @@
 | ID | 任务 | 关键点 | 交付物/验收 |
 |---|---|---|---|
 | WP-B1 | 完整状态码集合 | 在 `StatusCode` 补齐 `AlreadyExists(6)`、`PermissionDenied(7)`、`FailedPrecondition(9)`、`Aborted(10)`、`OutOfRange(11)`、`DataLoss(15)`、`Unauthenticated(16)`；同步线编码、`from_u32`/`raw_code`、错误映射表、PRD/README 状态码表、`status_codes_and_details` 测试 | 全部 17 个 gRPC 标准码可构造、跨双传输传播、未知码保留原值；单测/集成通过 |
-| WP-B2 | 调用级重试与 `wait_for_ready` | 设计先行：新增 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总截止时间预算）与 `CallOptions` 的幂等/等待就绪选项；仅对一元及标记幂等的方法生效，流式默认不重试；对冲（hedging）先给出语义设计与评估结论，不默认开启 | 设计章节写入 DESIGN；故障注入测试覆盖重试成功/耗尽/非幂等不重试/截止时间预算；Span 记录尝试次数与最终状态 |
+| WP-B2 | 调用级重试与 `wait_for_ready` | 设计先行：新增 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总截止时间预算）与 `CallOptions` 的幂等/等待就绪选项；策略重试仅对一元及标记幂等的方法生效；`wait_for_ready` 对一元幂等或 pre-send 错误、流式启动的 pre-send 阶段生效，已发送部分请求的流不重放；对冲（hedging）先给出语义设计与评估结论，不默认开启 | 设计章节写入 DESIGN；故障注入测试覆盖重试成功/耗尽/非幂等不重试/截止时间预算；Span 记录尝试次数与最终状态 |
 | WP-B3 | 负载均衡与解析增强 | 新增 `PickFirst`、`ConsistentHash` 策略；局域感知策略（Local 端点优先 IPC，Remote 走 TCP，避免混合后端误选）；异常端点剔除（连续失败退避+冷却恢复）；提供可选 DNS Resolver 实现（独立 crate 或 feature `dns-resolver`，不引入重量级依赖）；补充多后端混合传输测试 | 策略单测（分布/确定性/故障切换）；集成测试覆盖同主机+远程混合后端、摘除与恢复；DESIGN 10 章与 PRD FR-11/12 同步 |
 | WP-B4 | 健康检查细化 | 保留 `__fh_rpc/health` 方法，扩展按服务返回 `Serving/NotServing/Unknown`；优雅关闭时先将状态置 `NotServing` 再排空在途调用；负载均衡将该状态纳入候选过滤；健康探测事件保持无调用级 Span | 单测/集成：优雅下线期间新调用路由到其他后端、在途调用完成；文档同步 |
 | WP-B5 | 可选压缩（协议版本化） | 先做协议设计评审：通过 `PROTOCOL_VERSION = 2` 或连接/通道前导能力协商声明压缩算法（zstd/gzip 可选 feature，默认关闭）与阈值；仅压缩消息/状态载荷，不影响控制帧与 Preamble；压缩失败/超限返回明确错误；IPC 默认不启用 | 设计写入 DESIGN；开启/关闭/协商降级/畸形压缩流测试；压缩前后基准对比（跨主机收益、CPU 代价）记录于 BENCHMARKS |

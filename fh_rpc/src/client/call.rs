@@ -653,6 +653,19 @@ pub(crate) async fn get_tcp_client(
     Ok(conn)
 }
 
+fn fail_pending_isolated(pending: &PendingStreamMap, err: RpcError) {
+    let drained: Vec<_> = {
+        let mut map = lock(pending);
+        map.drain_pending()
+            .into_iter()
+            .map(|item| item.tx)
+            .collect()
+    };
+    for tx in drained {
+        let _ = tx.send(Err(err.clone()));
+    }
+}
+
 fn fail_unidentified_pending(
     pending: &PendingStreamMap,
     conn: &MuxConnection,
@@ -732,6 +745,14 @@ async fn tcp_incoming_loop(
                                             {
                                                 let _ = item.tx.send(Err(e.clone()));
                                             }
+                                        } else {
+                                            // A reset without any buffered
+                                            // PREAMBLE cannot be mapped to a
+                                            // call_id; isolate the stream
+                                            // (keep the shared connection
+                                            // open) but fail pending waiters
+                                            // so they cannot hang forever.
+                                            fail_pending_isolated(&pending, e.clone());
                                         }
                                         let _ = stream.release().await;
                                         return;
@@ -776,15 +797,21 @@ async fn tcp_incoming_loop(
                                 }
                             };
                             if pre.method_name.is_some() {
-                                let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                 let sender = take_or_note_cancelled(&pending, pre.call_id);
                                 if let Some(item) = sender {
+                                    let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                     let _ = item.tx.send(Err(RpcError::new(
                                         StatusCode::Internal,
                                         Origin::Remote,
                                     )
                                     .with_message("response preamble must not carry method name")));
+                                } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
+                                    // Late/cancelled call: isolate this stream
+                                    // instead of closing the shared connection
+                                    // or failing unrelated pending calls.
+                                    let _ = stream.reset(reset_code::CANCELLED).await;
                                 } else {
+                                    let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                     fail_unidentified_pending(
                                         &pending,
                                         &stream_conn,
@@ -2032,11 +2059,34 @@ where
     let mut send_done = false;
     loop {
         if send_done {
-            return response.await;
+            return match response.await {
+                Err(e)
+                    if !stream.has_sent_data()
+                        && e.origin() == Origin::Transport
+                        && matches!(e.code(), StatusCode::Unavailable | StatusCode::Internal) =>
+                {
+                    Err(e.mark_pre_send())
+                }
+                other => other,
+            };
         }
         tokio::select! {
             biased;
-            res = &mut response => return res,
+            res = &mut response => {
+                return match res {
+                    Err(e)
+                        if !stream.has_sent_data()
+                            && e.origin() == Origin::Transport
+                            && matches!(
+                                e.code(),
+                                StatusCode::Unavailable | StatusCode::Internal
+                            ) =>
+                    {
+                        Err(e.mark_pre_send())
+                    }
+                    other => other,
+                };
+            }
             res = &mut send => {
                 send_done = true;
                 if res.is_ok() {

@@ -817,6 +817,10 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => {
+                // Retire the request reader before the terminal STATUS is
+                // published so a cloned ServerCall from this call cannot race
+                // the next call on a reused slot for its PREAMBLE.
+                b.retire_request_reader();
                 let payload: &[u8] = if !encoded_payload_vec.is_empty() {
                     &encoded_payload_vec
                 } else {
@@ -904,6 +908,16 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => b.cleanup().await,
+        }
+    }
+
+    /// Stop accepting further request samples for this call (IPC terminal
+    /// phase) while keeping the slot's control routing alive until cleanup.
+    #[cfg_attr(not(feature = "ipc"), allow(dead_code))]
+    pub(crate) fn retire_request_reader(&self) {
+        #[cfg(feature = "ipc")]
+        if let CallBackend::Ipc(b) = &self.inner.backend {
+            b.retire_request_reader();
         }
     }
 

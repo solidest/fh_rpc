@@ -39,13 +39,18 @@ impl TestTcpProxy {
                 let Ok((mut inbound, _)) = listener.accept().await else {
                     break;
                 };
+                // Decide synchronously with the accept whether this connection
+                // is dropped or forwarded, before notifying waiters that the
+                // attempt was observed. Otherwise route_to() racing after the
+                // notify could turn a supposed rejection into a forward.
+                let forward_to = if ready_task.load(Ordering::Acquire) {
+                    *target_task.lock().unwrap()
+                } else {
+                    None
+                };
                 attempts_task.fetch_add(1, Ordering::SeqCst);
                 notify_task.notify_waiters();
-                if !ready_task.load(Ordering::Acquire) {
-                    drop(inbound);
-                    continue;
-                }
-                let Some(dst) = *target_task.lock().unwrap() else {
+                let Some(dst) = forward_to else {
                     drop(inbound);
                     continue;
                 };

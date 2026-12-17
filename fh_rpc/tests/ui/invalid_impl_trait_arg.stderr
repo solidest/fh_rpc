@@ -1,0 +1,5 @@
+error: impl Trait in service method signatures is not supported; use concrete request/response types
+ --> tests/ui/invalid_impl_trait_arg.rs:6:35
+  |
+6 |     async fn echo<'a>(&self, req: impl Into<String> + 'a) -> Result<String, RpcError>;
+  |                                   ^^^^^^^^^^^^^^^^^^^^^^

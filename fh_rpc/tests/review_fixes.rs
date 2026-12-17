@@ -1173,6 +1173,103 @@ async fn response_stream_reset_before_preamble_consumption_isolates_and_wakes_ca
 }
 
 #[tokio::test]
+async fn response_stream_reset_without_preamble_wakes_pending_caller_isolated() {
+    use fh_rpc::mux::{
+        ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
+    };
+    use fh_rpc::proto::PROTOCOL_VERSION;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut client_preface = [0u8; PREFACE_LEN];
+            sock.read_exact(&mut client_preface).await.unwrap();
+            let server_preface =
+                ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode();
+            sock.write_all(&server_preface).await.unwrap();
+            for _ in 0..8 {
+                let mut hdr = [0u8; MUX_FRAME_HEADER_LEN];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let header = MuxFrameHeader::decode(&hdr).unwrap();
+                header.validate().unwrap();
+                let mut payload = vec![0u8; header.payload_len as usize];
+                if !payload.is_empty() {
+                    sock.read_exact(&mut payload).await.unwrap();
+                }
+                if matches!(
+                    MuxFrame::decode_body(&header, &payload),
+                    Ok(MuxFrame::StreamData { .. })
+                ) {
+                    break;
+                }
+            }
+            // Open a Uni response stream and reset it immediately without any
+            // PREAMBLE; the shared connection must stay open and the pending
+            // caller must not hang without a deadline.
+            let mut wire = Vec::new();
+            wire.extend_from_slice(
+                &MuxFrame::StreamOpen {
+                    stream_id: 3,
+                    kind: StreamKind::Uni,
+                }
+                .encode()
+                .unwrap(),
+            );
+            wire.extend_from_slice(
+                &MuxFrame::StreamReset {
+                    stream_id: 3,
+                    error_code: 0x01,
+                }
+                .encode()
+                .unwrap(),
+            );
+            sock.write_all(&wire).await.unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("ReviewSvc", vec![addr]);
+        let mut cfg = ClientConfig::default();
+        cfg.transport_mode = TransportMode::Tcp;
+        cfg.resolver = resolver;
+        let client = Client::new(cfg).await.unwrap();
+        let stub: ReviewSvcClient = client.stub();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            stub.stream_ok_with(CallOptions::default(), 1),
+        )
+        .await
+        .expect("reset without preamble left pending call hanging");
+        let err = result.err().expect("stream reset must fail the call");
+        assert_eq!(err.code(), StatusCode::Cancelled);
+        // Follow-up call still reaches the open raw server connection.
+        let follow = tokio::time::timeout(
+            Duration::from_secs(3),
+            stub.stream_ok_with(CallOptions::deadline(Duration::from_millis(150)), 2),
+        )
+        .await
+        .expect("follow-up call hung");
+        let follow_err = match follow {
+            Ok(_) => panic!("follow-up stream unexpectedly succeeded"),
+            Err(e) => e,
+        };
+        assert_eq!(follow_err.code(), StatusCode::DeadlineExceeded);
+        client.close().await;
+        server_task.abort();
+    })
+    .await
+    .expect("reset without preamble test timed out");
+}
+
+#[tokio::test]
 async fn trailing_frame_after_status_is_detected_across_tcp_segments_and_reset() {
     use bytes::Bytes;
     use fh_rpc::mux::{
@@ -1398,8 +1495,8 @@ async fn streaming_start_wait_for_ready_waits_until_server_starts() {
         let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default())
             .await
             .unwrap();
-        proxy.route_to(server.local_addr());
         register_review_svc(&mut server, ArcImpl(svc)).unwrap();
+        proxy.route_to(server.local_addr());
         let mut stream = tokio::time::timeout(Duration::from_secs(5), waiter)
             .await
             .expect("streaming wait_for_ready hung")

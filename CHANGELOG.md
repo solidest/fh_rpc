@@ -10,10 +10,23 @@
 
 ## [1.0.0-rc.1] - 2026-12-17
 
+### 第九轮全量评审 19 项整改（PRD v1.30、DESIGN v1.29，2026-12-18）
+
+- **压缩读预算/工作区精确化**：读预算门控改按实际占用字节 + 单帧 Mux 头余量计算并限制单次读取（压缩读缓冲按需分配并避免 capacity 计入窗口门槛），修复最小 64 KiB 连接窗口下满窗口 MuxFrame 死锁与容量余量导致的 head-of-line 阻塞；入站 `STREAM_DATA` 内存检查改用真实流接收缓冲与在途 inflight（未解析读缓冲由读门控按实际占用计入），不再把未到半窗口阈值的 pending credit 当作 live wire 误关健康连接；zstd workspace 使用运行时 `DCtx::sizeof()` 且流式解码计入 inBuff/outBuff，64 KiB 最小窗口下 zstd 明确返回 `ResourceExhausted`；gzip 改为自实现零分配 header 解析（跳过 FEXTRA/FNAME/FCOMMENT、校验保留位与 FHCRC）+ CRC32/ISIZE 校验 + `DeflateDecoder`，workspace 计 48 KiB（覆盖 flate2 backend >42,368 字节状态）；`DecompressionSession` 取消冻结 `wire_floor`，按当前真实线上占用动态预留并校验在途 inflight。
+- **IPC 生命周期/错误/队列**：未知控制版本错误在发送/结束路径优先映射 `Unimplemented`（不再被 `closed` 覆盖为 `Unavailable` 或触发 INTERNAL cancel/端点失效）；拒绝路径改有界 mpsc 队列 + 固定 worker 池、pending discovery 去重并监听 `shutdown_notify`；终态 STATUS 发布前将旧 `ServerCall` 标记 retired，防止克隆窃取下一调用请求样本；控制队列满设置 `peer_gone` 并唤醒信用等待者，服务端接收循环检查槽位关闭；关闭/中断不再以 INTERNAL 覆盖真实错误。
+- **流式/发送路径**：响应流 PREAMBLE 跨 assembler/recv_buf 分段可提取 call_id；无 PREAMBLE 的 RESET 以隔离方式唤醒 pending（不关闭共享连接）；迟到/已取消调用的带 method_name 响应前导只 reset 该流不 `fail_unidentified_pending`；`send_bytes`/`send_frame_ack`/`send_small_ack`/`send_frames_ack`/fallback 与响应读取在未发送请求数据时将错误标记 `pre_send`；多批次发送的 `CreditGuard` 支持按批 commit 并在取消/丢弃时退还未发送余额；初始 `open_stream_with_frames`/`open_stream_batch_split` 与 `send_frames_and_finish` 使用有界批次/提前 fallback，不再物化无界 `Vec<MuxFrame>`；非法服务端 stream_id（如 1）低于 peer_base 拒绝；Deadline 分支移除重复 abort。
+- **LB/扩展/宏**：`OutlierEjection` 通过内层 token-aware 接口建立外层→内层 token 映射，修复嵌套组合 probe 泄漏；`fh_rpc_ext` 的 `RateLimiter` 支持 `std`/`tokio` 时间戳统一虚拟时钟、`RetryBudget` 修正 f64 累加精度并拒绝极端 `max_tokens`、取消错误改零分配 `RpcError::cancelled()`、断路器 consecutive 按时间序重算、pre-send 本地拒绝退还速率令牌；宏显式拒绝 `impl Trait` 参数/返回与 trait 类型/常量泛型并补 UI 反例。
+- **测试/工具/文档**：修复 `TestTcpProxy` accept 竞态（先同步决定转发/丢弃再通知 attempts）、`review_fixes` 注册后再路由、测试服务/断连事件等待与 backoff 窗口稳定性；API 快照脚本纳入顶层 `attrs`/`deprecation`，`reset_code_for_status` 弃用标记入锁；移除 `ProtoError` 中从未由解码器构造的 `UnsupportedVersion`/`UnknownMode` 死变体（未知版本/模式继续由 PREAMBLE 原始字段保留并在调用层映射 `Unimplemented`）；修正 CHANGELOG/RELEASE_NOTES/README/DEV_PLAN/DESIGN/BENCHMARKS 的 wait_for_ready、最小窗口、宏名、追溯矩阵、复现命令与旧基线口径；版本同步至 PRD v1.30 / DESIGN v1.29 / BENCHMARKS 6.20。
+
 ### 第八轮全量评审 25 项整改（PRD v1.29、DESIGN v1.28，2026-12-18）
 
-- **压缩与内存预算**：解压计划区分解码 workspace 与声明输出（zstd 已知内容大小一次解码，未知大小流式解码并计入 `DCtx`+窗口+`window + 3×min(window,128 KiB)`），按法律最小配置 `conn_recv_window=128 KiB`/`stream_recv_window=64 KiB` 正确放行 gzip/zstd；解压输入、workspace 与实际输出容量通过 RAII `DecompressionSession` 预占/收缩/释放，连接读任务增加预算门控，已缓冲线上字节、读缓冲容量与在途解压预留之和不超过连接窗口，防止输出与线上窗口叠加；`append_bounded` 对精确 16 KiB 分块几何扩容消除 O(N²) 重分配；gzip 严格拒绝截断、多 member 与尾随垃圾，zstd 严格单帧遍历拒绝尾随/串联/保留头位/保留块类型，窗口超限仅按 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge`；压缩 fuzz 覆盖多档输出上限。
-- **响应流与协议严格性**：响应流在 PREAMBLE 前收到 RESET 仅隔离该逻辑流并唤醒/清理对应调用，不关闭共享 TCP 连接，且保留已收前导；响应 PREAMBLE 禁止携带方法名；PREAMBLE 流内帧头 flags 统一为 0（能力位位于载荷 flags），超长 PREAMBLE 统一 `PreambleTooLarge`；`reset_code_for_status` 作为 `#[deprecated]` 兼容 API 恢复并委托 `reset_code_for_error`；`ResourceExhausted` 统一映射 `REFUSED`，IPC 终态失败不再重复发送 `STOP_SENDING` + `FIN`，一元响应最多一条 MESSAGE。
+#### Deprecated
+
+- `fh_rpc::proto::reset_code_for_status(StatusCode) -> u32` 已恢复并标记 `#[deprecated(since = "1.0.0-rc.1", note = "use reset_code_for_error(&RpcError) to classify the actual failure")]`；保留历史状态码映射行为以维持 rc.1 兼容性，新代码应调用 `reset_code_for_error`。
+
+
+- **压缩与内存预算**：解压计划区分解码 workspace 与声明输出（zstd 已知内容大小一次解码，未知大小流式解码并计入 `DCtx`+窗口+`window + 3×min(window,128 KiB)`），合法最小配置 `conn_recv_window=64 KiB`/`stream_recv_window=64 KiB` 下可放行 gzip 小帧（zstd 因 decoder workspace >64 KiB 需更大连接窗口，超出返回 `ResourceExhausted`）；解压输入、workspace 与实际输出容量通过 RAII `DecompressionSession` 预占/收缩/释放，连接读任务增加预算门控，已缓冲线上字节、读缓冲实际占用与在途解压预留之和不超过连接窗口，防止输出与线上窗口叠加；`append_bounded` 对精确 16 KiB 分块几何扩容消除 O(N²) 重分配；gzip 严格拒绝截断、多 member 与尾随垃圾，zstd 严格单帧遍历拒绝尾随/串联/保留头位/保留块类型，窗口超限仅按 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge`；压缩 fuzz 覆盖多档输出上限。
+- **响应流与协议严格性**：响应流在 PREAMBLE 前收到 RESET 仅隔离该逻辑流并唤醒/清理对应调用，不关闭共享 TCP 连接，且保留已收前导；响应 PREAMBLE 禁止携带方法名；PREAMBLE 流内帧头 flags 统一为 0（能力位位于载荷 flags），超长 PREAMBLE 统一 `PreambleTooLarge`；`reset_code_for_status` 作为 `#[deprecated]` 兼容 API 恢复并保留历史状态码映射（`NotFound` 等返回 `PROTOCOL_ERROR`，新代码应使用 `reset_code_for_error`）；`ResourceExhausted` 统一映射 `REFUSED`，IPC 终态失败不再重复发送 `STOP_SENDING` + `FIN`，一元响应最多一条 MESSAGE。
 - **IPC 生命周期与隔离**：slot 归还/清理/代际与运行时关闭在池锁内校验，setup 在 await 前捕获代际，活跃调用注册与关闭原子竞争修复；未知控制信封版本错误优先于关闭态映射 `Unimplemented`；陈旧 `ServerCall` 克隆发现调用已失活即停止读取；拒绝等待队列满时异步等待而不丢弃 discovery；预编码批量发送容忍 early FIN 并保留排队 STATUS；`Client::close` 可及时中断 IPC 建立/发送重试与 TCP 建连/握手（取消发送变体 + `try_lock` 关闭端点），不等连接锁；本地取消/超时不触发 `invalidate_endpoint` 清空池。
 - **Mux/LB/重试/宏**：大载荷分片发送改为有界批次流式 flush（≤64 帧/1 MiB，不预分配无界 `Vec<MuxFrame>`）；非幂等调用的快速写路径正确标记 pre-send；`OutlierEjection` 转发真实令牌给内层并限制移除墓碑 4096；一元幂等或所有 pre-send 可 `wait_for_ready`，流式仅 pre-send 重试启动（不重放已发请求）；宏显式拒绝方法级类型/常量泛型并新增 try-pass/fail UI 用例。 
 - **扩展层（`fh_rpc_ext`）**：断路器窗口用 `retain` 清理所有过期样本并按时间戳有界淘汰，修正失败标记反相；`RateLimiter` 统一 tokio 时钟支持暂停时间，对高速率等待施加 1µs 最小退避避免空转；在途 future drop 记中性并释放半开槽；并发准入失败退还已消耗速率令牌。

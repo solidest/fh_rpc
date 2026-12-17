@@ -45,6 +45,17 @@ impl<'ast> Visit<'ast> for InputLifetimeCollector {
     }
 }
 
+struct ImplTraitDetector {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for ImplTraitDetector {
+    fn visit_type_impl_trait(&mut self, node: &'ast syn::TypeImplTrait) {
+        self.found = true;
+        visit::visit_type_impl_trait(self, node);
+    }
+}
+
 struct ReplaceLifetime {
     fresh: Ident,
 }
@@ -288,6 +299,28 @@ fn parse_method(
         }
     }
     let sig = &method.sig;
+    for arg in &sig.inputs {
+        if let FnArg::Typed(PatType { ty, .. }) = arg {
+            let mut detector = ImplTraitDetector { found: false };
+            detector.visit_type(ty);
+            if detector.found {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "impl Trait in service method signatures is not supported; use concrete request/response types",
+                ));
+            }
+        }
+    }
+    if let ReturnType::Type(_, ty) = &sig.output {
+        let mut detector = ImplTraitDetector { found: false };
+        detector.visit_type(ty);
+        if detector.found {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "impl Trait in service method signatures is not supported; use concrete request/response types",
+            ));
+        }
+    }
     let receiver_ok = matches!(
         sig.inputs.first(),
         Some(FnArg::Receiver(recv))
@@ -589,6 +622,16 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     if register_override.is_none() {
         register_override = inner_register;
+    }
+    for param in &trait_item.generics.params {
+        match param {
+            syn::GenericParam::Type(_) | syn::GenericParam::Const(_) => {
+                return compile_error(
+                    "service traits with type or const generic parameters are not supported; use concrete types",
+                );
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
     }
     let trait_ident = trait_item.ident.clone();
     let vis = trait_item.vis.clone();

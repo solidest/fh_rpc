@@ -610,8 +610,21 @@ async fn timeout_cancel_and_drop_cleanup() {
         );
 
         // Dropping the call future cancels server processing
-        let fut = env.stub.slow_with(deadline_opts(), 1000);
-        let _ = tokio::time::timeout(Duration::from_millis(60), fut).await;
+        let drop_stub = env.stub.clone();
+        let drop_task =
+            tokio::spawn(async move { drop_stub.slow_with(deadline_opts(), 1000).await });
+        assert!(
+            wait_counter(
+                &env.c.active_slow,
+                &env.c.active_slow_notify,
+                |v| v > 0,
+                Duration::from_secs(1)
+            )
+            .await,
+            "drop-cancel handler never started"
+        );
+        drop_task.abort();
+        let _ = drop_task.await;
         assert!(
             wait_counter(
                 &env.c.active_slow,
@@ -946,8 +959,10 @@ async fn tcp_reconnect_with_backoff() {
     ccfg.transport_mode = TransportMode::Tcp;
     ccfg.ipc.namespace = ns.clone();
     ccfg.resolver = resolver;
-    ccfg.backoff.base = Duration::from_millis(20);
-    ccfg.backoff.max = Duration::from_millis(40);
+    // Long enough that the immediate retry below reliably lands inside the
+    // backoff window even on a slow/loaded CI worker.
+    ccfg.backoff.base = Duration::from_secs(1);
+    ccfg.backoff.max = Duration::from_secs(2);
     ccfg.backoff.jitter = 0.0;
     let client = Client::new(ccfg).await.unwrap();
     let stub = TestServiceClient::new(client.handle());
@@ -998,9 +1013,9 @@ async fn tcp_reconnect_with_backoff() {
     register_test_service(&mut server2, TestSvc { c: c.clone() }).unwrap();
     proxy.route_to(server2.local_addr());
     let resp = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         stub.echo_with(
-            CallOptions::deadline(Duration::from_secs(2)).with_wait_for_ready(true),
+            CallOptions::deadline(Duration::from_secs(4)).with_wait_for_ready(true),
             build_doc(4),
         ),
     )
@@ -1122,18 +1137,23 @@ async fn load_balancing_and_active_health_recovery() {
     // checks should remove it from the candidate set without any port rebind.
     s2.shutdown().await;
     proxy2.set_down();
-    let mut saw_unavailable = false;
-    for i in 0..6 {
-        match stub.echo_with(deadline_opts(), build_doc(i)).await {
-            Ok(_) => {}
-            Err(e) => {
-                assert_eq!(e.code(), StatusCode::Unavailable);
-                saw_unavailable = true;
+    // Wait until active health checks mark the downed endpoint unhealthy,
+    // then verify all new calls succeed on server 1.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let unhealthy = client
+                .diagnostics()
+                .iter()
+                .any(|d| d.address == a2 && !d.healthy);
+            if unhealthy {
+                break;
             }
+            let _ = stub.echo_with(deadline_opts(), build_doc(1)).await;
+            tokio::task::yield_now().await;
         }
-        wait_duration(Duration::from_millis(60)).await;
-    }
-    let _ = saw_unavailable;
+    })
+    .await
+    .expect("health check did not mark downed endpoint unhealthy");
     let before = c1.calls.load(Ordering::SeqCst);
     for i in 0..4 {
         stub.echo_with(deadline_opts(), build_doc(i)).await.unwrap();
@@ -1152,17 +1172,17 @@ async fn load_balancing_and_active_health_recovery() {
     register_test_service(&mut s2b, TestSvc { c: c2.clone() }).unwrap();
     proxy2.route_to(s2b.local_addr());
     let c2_before = c2.calls.load(Ordering::SeqCst);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut recovered = false;
-    while tokio::time::Instant::now() < deadline {
-        let _ = stub.echo_with(deadline_opts(), build_doc(1)).await;
-        if c2.calls.load(Ordering::SeqCst) > c2_before {
-            recovered = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let _ = stub.echo_with(deadline_opts(), build_doc(1)).await;
+            if c2.calls.load(Ordering::SeqCst) > c2_before {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        wait_duration(Duration::from_millis(40)).await;
-    }
-    assert!(recovered, "unhealthy endpoint did not recover");
+    })
+    .await
+    .expect("unhealthy endpoint did not recover");
 
     client.close().await;
     s1.shutdown().await;
@@ -1366,8 +1386,8 @@ timeout_test! {
 async fn tcp_keepalive_preserves_idle_connection() {
     let env = Env::start(Tr::Tcp, |s, c| {
         for cfg in [&mut s.mux, &mut c.mux] {
-            cfg.keepalive_interval = Some(Duration::from_millis(30));
-            cfg.keepalive_timeout = Duration::from_millis(400);
+            cfg.keepalive_interval = Some(Duration::from_millis(15));
+            cfg.keepalive_timeout = Duration::from_millis(60);
         }
     })
     .await;
@@ -1379,7 +1399,9 @@ async fn tcp_keepalive_preserves_idle_connection() {
         .await
         .unwrap();
     assert_eq!(doc_value(&warm.as_doc()), 40);
-    wait_duration(Duration::from_millis(160)).await;
+    // Idle for several keepalive intervals and longer than keepalive_timeout:
+    // without working PING/PONG the connection would be considered dead.
+    wait_duration(Duration::from_millis(180)).await;
     let resp = env
         .stub
         .echo_with(deadline_opts(), build_doc(41))

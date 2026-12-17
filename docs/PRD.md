@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.29 |
+| 文档版本 | v1.30 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-18 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.28）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.29）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -47,6 +47,7 @@
 | v1.27 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 流式按有效 `max_borrowed_samples` 自适应复制并释放共享内存样本（含服务实际静态配置不一致场景），修正 STATUS 后尾帧检测、early reject/queue=1 信用归还与远端 FIN 感知；响应 PREAMBLE 畸形/类型错误唤醒挂起流式调用；解压输出纳入连接级接收内存预算，zstd 窗口超限归类 `ResourceExhausted`；重试/LB 探针令牌租约、旧结果隔离、端点移除清理、远端响应重置被动失败；默认截止时间校验与流式/流式重试总预算执行、关闭感知等待、选择器本地配置错误不触发重试/剔除；扩展韧性层有界窗口、中性计数、半开探针与令牌预算/限流时钟修正；协议细节集中 reset 映射、响应流 Uni 校验、STATUS 失败兜底、尾帧 RESET 与 STOP_SENDING 修正、健康检查精确跳过、messages_sent 成功计数与 resolver 端点池清理；宏 `'_` 生命周期独立展开；文档、基准、脚本与测试门禁一致性修正。对应 DESIGN v1.26。 |
 | v1.28 | 2026-12-17 | 第七轮全量评审 22 项整改同步：IPC 远端 FIN 唤醒请求信用阻塞发送者、server-stream 发送失败保留已入队 STATUS、manual dispatch/queue=1 早退不死锁与拒绝等待队列有界不丢弃、客户端 close 取消在途调用与 handler、端点移除后 in-flight slot 代际校验不复写池；一元调用 drop 释放 LB 半开探针；响应前导前 RESET/未知 call_id 唤醒挂起并以取消历史避免误伤；解压按连接窗口合并线上字节/工作区/输入/实际容量预算；zstd 按结构化错误码归类窗口超限；`reset_code_for_error`/`ProtoError::reset_code`/终态 STATUS 失败映射修正与 backoff 时长校验；扩展韧性层 neutral 释放半开槽、准入前 permit 中性、`record_at` 半开语义、`minimum_calls <= 4096`、重试预算后置扣减、取消/截止优先就绪等待；`LocalityAware` 令牌转发与 `OutlierEjection` 移除端点迟到结果隔离；`STOP_SENDING` 语义文档与 `StreamLifecycle` 修正；宏输入实际生命周期计数与泛型参数顺序；API 快照纳入 doc(hidden) 项、测试端口竞态/墙钟断言/真实 sleep 清理与 CI 扩展 clippy。对应 DESIGN v1.27。 |
 | v1.29 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压 workspace/声明输出与连接内存预算（含读缓冲/线上字节/in-flight）防叠加、严格 gzip/zstd 帧校验与精确窗口错误分类、块大小几何扩容与压缩 fuzz 变上限；响应流 PREAMBLE 前 RESET 隔离与严格响应前导；IPC close/generation/slot 复用竞态、控制错误优先级、拒绝等待队列、early FIN 批量容忍、本地取消保留端点池、一元单消息；Mux 有限批量发送、pre-send 标记与 LB 令牌/墓碑界限；流式 wait_for_ready 仅 pre-send、宏泛型明确拒绝、兼容 API 弃用恢复；扩展韧性层时钟/窗口/中性 drop/速率令牌退还；PREAMBLE 头 flags 归零与 reset 映射统一；文档一致性与测试确定性/去端口竞态修正。对应 DESIGN v1.28。 |
+| v1.30 | 2026-12-18 | 第九轮全量评审 19 项整改同步：压缩读预算门控按实际占用/单帧 Mux 头余量计算并采用有界读，消除 64 KiB 最小连接窗口满窗口帧死锁；入站内存检查改用真实流接收缓冲忽略未归还 pending credit；gzip 自解析无分配头 + 48 KiB workspace，zstd workspace 纳入运行时 DCtx/流缓冲并以真实最小 64 KiB 窗口明确 zstd 需更大连接窗口；解压预留动态读取当前线上占用并校验在途 inflight；IPC 控制未知版本错误优先于关闭态、拒绝队列改有界 mpsc + 固定 worker + 去重 + 关闭响应、终态发布前退休请求读取、控制队列满唤醒信用等待者并检查槽位关闭、关闭中断不覆盖真实错误；响应 PREAMBLE 分段 RESET 唤醒与无 PREAMBLE reset 隔离唤醒、迟到 method_name 不误伤连接；流式/非幂等 fallback 发送与 UNARY 未发送响应错误标记 pre-send；嵌套 token-aware LB 令牌映射；多批次信用按批提交并退还未发送余额；初始打开批量改为有界 fallback 不物化巨量帧向量；非法服务端 stream_id 下界校验、去重 Deadline abort 与 ResourceExhausted 映射统一；扩展 RateLimiter 支持 std/tokio 时间戳、RetryBudget 精度/上界、零分配 Cancelled、chronological consecutive、pre-send 本地拒绝退速率令牌；宏拒绝 impl Trait/Trait 泛型；测试代理竞态与弱断言修正；API 快照纳入 deprecation/attrs；CHANGELOG/RELEASE/DESIGN/BENCHMARKS/DEV_PLAN 文档修正。对应 DESIGN v1.29。 |
 
 ---
 
@@ -580,6 +581,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.27 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 流式按有效 `max_borrowed_samples` 自适应复制并释放共享内存样本（含服务实际静态配置不一致场景），修正 STATUS 后尾帧检测、early reject/queue=1 信用归还与远端 FIN 感知；响应 PREAMBLE 畸形/类型错误唤醒挂起流式调用；解压输出纳入连接级接收内存预算，zstd 窗口超限归类 `ResourceExhausted`；重试/LB 探针令牌租约、旧结果隔离、端点移除清理、远端响应重置被动失败；默认截止时间校验与流式/流式重试总预算执行、关闭感知等待、选择器本地配置错误不触发重试/剔除；扩展韧性层有界窗口、中性计数、半开探针与令牌预算/限流时钟修正；协议细节集中 reset 映射、响应流 Uni 校验、STATUS 失败兜底、尾帧 RESET 与 STOP_SENDING 修正、健康检查精确跳过、messages_sent 成功计数与 resolver 端点池清理；宏 `'_` 生命周期独立展开；文档、基准、脚本与测试门禁一致性修正。对应 DESIGN v1.26。 |
 | v1.28 | 2026-12-17 | 第七轮全量评审 22 项整改同步：IPC 远端 FIN 唤醒请求信用阻塞发送者、server-stream 发送失败保留已入队 STATUS、manual dispatch/queue=1 早退不死锁与拒绝等待队列有界不丢弃、客户端 close 取消在途调用与 handler、端点移除后 in-flight slot 代际校验不复写池；一元调用 drop 释放 LB 半开探针；响应前导前 RESET/未知 call_id 唤醒挂起并以取消历史避免误伤；解压按连接窗口合并线上字节/工作区/输入/实际容量预算；zstd 按结构化错误码归类窗口超限；`reset_code_for_error`/`ProtoError::reset_code`/终态 STATUS 失败映射修正与 backoff 时长校验；扩展韧性层 neutral 释放半开槽、准入前 permit 中性、`record_at` 半开语义、`minimum_calls <= 4096`、重试预算后置扣减、取消/截止优先就绪等待；`LocalityAware` 令牌转发与 `OutlierEjection` 移除端点迟到结果隔离；`STOP_SENDING` 语义文档与 `StreamLifecycle` 修正；宏输入实际生命周期计数与泛型参数顺序；API 快照纳入 doc(hidden) 项、测试端口竞态/墙钟断言/真实 sleep 清理与 CI 扩展 clippy。对应 DESIGN v1.27。 |
 | v1.29 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压 workspace/声明输出与连接内存预算（含读缓冲/线上字节/in-flight）防叠加、严格 gzip/zstd 帧校验与精确窗口错误分类、块大小几何扩容与压缩 fuzz 变上限；响应流 PREAMBLE 前 RESET 隔离与严格响应前导；IPC close/generation/slot 复用竞态、控制错误优先级、拒绝等待队列、early FIN 批量容忍、本地取消保留端点池、一元单消息；Mux 有限批量发送、pre-send 标记与 LB 令牌/墓碑界限；流式 wait_for_ready 仅 pre-send、宏泛型明确拒绝、兼容 API 弃用恢复；扩展韧性层时钟/窗口/中性 drop/速率令牌退还；PREAMBLE 头 flags 归零与 reset 映射统一；文档一致性与测试确定性/去端口竞态修正。对应 DESIGN v1.28。 |
+| v1.30 | 2026-12-18 | 第九轮全量评审 19 项整改同步：压缩读预算门控按实际占用/单帧 Mux 头余量计算并采用有界读，消除 64 KiB 最小连接窗口满窗口帧死锁；入站内存检查改用真实流接收缓冲忽略未归还 pending credit；gzip 自解析无分配头 + 48 KiB workspace，zstd workspace 纳入运行时 DCtx/流缓冲并以真实最小 64 KiB 窗口明确 zstd 需更大连接窗口；解压预留动态读取当前线上占用并校验在途 inflight；IPC 控制未知版本错误优先于关闭态、拒绝队列改有界 mpsc + 固定 worker + 去重 + 关闭响应、终态发布前退休请求读取、控制队列满唤醒信用等待者并检查槽位关闭、关闭中断不覆盖真实错误；响应 PREAMBLE 分段 RESET 唤醒与无 PREAMBLE reset 隔离唤醒、迟到 method_name 不误伤连接；流式/非幂等 fallback 发送与 UNARY 未发送响应错误标记 pre-send；嵌套 token-aware LB 令牌映射；多批次信用按批提交并退还未发送余额；初始打开批量改为有界 fallback 不物化巨量帧向量；非法服务端 stream_id 下界校验、去重 Deadline abort 与 ResourceExhausted 映射统一；扩展 RateLimiter 支持 std/tokio 时间戳、RetryBudget 精度/上界、零分配 Cancelled、chronological consecutive、pre-send 本地拒绝退速率令牌；宏拒绝 impl Trait/Trait 泛型；测试代理竞态与弱断言修正；API 快照纳入 deprecation/attrs；CHANGELOG/RELEASE/DESIGN/BENCHMARKS/DEV_PLAN 文档修正。对应 DESIGN v1.29。 |
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

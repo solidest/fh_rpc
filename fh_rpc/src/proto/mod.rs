@@ -74,10 +74,6 @@ pub enum ProtoError {
     TooLarge { len: usize, max: usize },
     /// A PREAMBLE payload exceeds the fixed protocol maximum.
     PreambleTooLarge { len: usize, max: usize },
-    /// Unknown or unsupported protocol version.
-    UnsupportedVersion(u16),
-    /// Unknown calling mode value.
-    UnknownMode(u8),
     /// Method name exceeds 256 bytes or is invalid UTF-8.
     InvalidMethod,
     /// Status message is too long or invalid UTF-8.
@@ -104,8 +100,6 @@ impl std::fmt::Display for ProtoError {
             ProtoError::PreambleTooLarge { len, max } => {
                 write!(f, "preamble length {len} exceeds maximum {max}")
             }
-            ProtoError::UnsupportedVersion(v) => write!(f, "unsupported protocol version {v}"),
-            ProtoError::UnknownMode(m) => write!(f, "unknown call mode {m}"),
             ProtoError::InvalidMethod => f.write_str("invalid method name"),
             ProtoError::InvalidStatusMessage => f.write_str("invalid status message"),
             ProtoError::OkWithDetail => f.write_str("OK status must not carry detail"),
@@ -126,9 +120,6 @@ impl ProtoError {
             // A structurally oversized PREAMBLE is a framing/protocol error,
             // not an oversized application message.
             ProtoError::PreambleTooLarge { .. } => reset_code::PROTOCOL_ERROR,
-            ProtoError::UnsupportedVersion(_) | ProtoError::UnknownMode(_) => {
-                reset_code::UNIMPLEMENTED
-            }
             _ => reset_code::PROTOCOL_ERROR,
         }
     }
@@ -188,14 +179,6 @@ mod tests {
             ProtoError::PreambleTooLarge { len: 2, max: 1 }.reset_code(),
             reset_code::PROTOCOL_ERROR,
             "oversized PREAMBLE is a protocol error, not an oversized message"
-        );
-        assert_eq!(
-            ProtoError::UnsupportedVersion(9).reset_code(),
-            reset_code::UNIMPLEMENTED
-        );
-        assert_eq!(
-            ProtoError::UnknownMode(200).reset_code(),
-            reset_code::UNIMPLEMENTED
         );
         assert_eq!(
             ProtoError::Truncated.reset_code(),

@@ -15,7 +15,7 @@ fh_rpc 自 `1.0.0-rc.1` 起遵循语义化版本：
 - 快照文件：[`api/fh_rpc.api`](../api/fh_rpc.api)、[`api/fh_rpc_macros.api`](../api/fh_rpc_macros.api)。
 - 生成方式：`python3 scripts/api_snapshot.py --update`（使用 `RUSTC_BOOTSTRAP=1 cargo rustdoc --output-format json`，提取公开项、re-export、字段/变体、trait 与固有方法及签名；排除文档文本与源码位置）。
 - CI 门禁：`python3 scripts/api_snapshot.py` 对比差异并在失败时打印增删项；任何公共 API 变化必须在 PR 中同时更新快照并说明是否符合同主版本兼容性规则。
-- 快照变化审查要点：删除/重命名公开项、方法签名、trait 超方法与泛型约束、公开字段类型、重导出路径、新增默认 feature、`#[non_exhaustive]` 标记。
+- 快照变化审查要点：删除/重命名公开项、方法签名、trait 超方法与泛型约束、公开字段类型、重导出路径、新增默认 feature、`#[non_exhaustive]`、顶层 `attrs` 与 `#[deprecated]` 标记（脚本一并序列化以便门禁捕获弃用/属性变化）。
 
 ## 3. 弃用策略
 

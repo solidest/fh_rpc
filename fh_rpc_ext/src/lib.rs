@@ -199,9 +199,10 @@ enum BreakerOutcome {
     Neutral,
 }
 
-/// RAII permit representing one admitted call. Dropping an active permit
-/// without an outcome records a failure; a permit still in the admission
-/// phase records a neutral outcome and only releases any half-open slot.
+/// RAII permit representing one admitted call. Dropping a permit without
+/// recording an explicit outcome (external cancellation, timeout, select, or
+/// abandonment) records a neutral outcome and releases any half-open probe
+/// slot; callers must invoke [`BreakerPermit::failure`] for backend failures.
 #[derive(Debug)]
 pub struct BreakerPermit<'a> {
     breaker: &'a CircuitBreaker,
@@ -405,31 +406,59 @@ impl CircuitBreaker {
     }
 
     fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
+        let out_of_order = inner
+            .window
+            .back()
+            .is_some_and(|(last_ts, _)| now < *last_ts);
         inner.window.push_back((now, !ok));
-        // Instants may arrive out of order (explicit timestamps or concurrent
-        // completions). Prune every expired sample, not just a sorted prefix.
+        if out_of_order {
+            // Concurrent/explicit timestamps can arrive out of chronological
+            // order. Keep the bounded window ordered so rate and consecutive
+            // failure calculations follow event time, not lock arrival time.
+            inner.window.make_contiguous().sort_by_key(|(ts, _)| *ts);
+        }
+        // Prune every expired sample, not just a sorted prefix.
         let cutoff = now.checked_sub(self.config.window);
         inner
             .window
             .retain(|(ts, _)| cutoff.is_none_or(|c| *ts >= c));
-        while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
-            let Some(oldest) = inner
-                .window
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(idx, _)| idx)
-            else {
-                break;
-            };
-            inner.window.remove(oldest);
+        if !out_of_order
+            && inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES
+            && inner.window.iter().is_sorted_by_key(|(ts, _)| *ts)
+        {
+            while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
+                inner.window.pop_front();
+            }
+        } else {
+            while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
+                let Some(oldest) = inner
+                    .window
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(idx, _)| idx)
+                else {
+                    break;
+                };
+                inner.window.remove(oldest);
+            }
         }
         inner.window_failures = inner.window.iter().filter(|(_, failed)| *failed).count() as u32;
-        if ok {
-            inner.consecutive_failures = 0;
+        // Recompute from chronological order; an older delayed failure must
+        // not override a newer success (or vice versa).
+        let ordered = inner.window.iter().is_sorted_by_key(|(ts, _)| *ts);
+        inner.consecutive_failures = if ordered {
+            inner
+                .window
+                .iter()
+                .rev()
+                .take_while(|(_, failed)| *failed)
+                .count() as u32
         } else {
-            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-        }
+            let mut sorted: Vec<_> = inner.window.iter().collect();
+            sorted.sort_by_key(|(ts, _)| *ts);
+            sorted.iter().rev().take_while(|entry| entry.1).count() as u32
+        };
         let failures = f64::from(inner.window_failures);
         let total = inner.window.len() as f64;
         let rate_trip = total >= f64::from(self.config.minimum_calls)
@@ -600,6 +629,23 @@ impl fmt::Debug for RateLimiter {
     }
 }
 
+/// Timestamp accepted by [`RateLimiter::try_acquire_at`].
+pub trait RateClockInstant {
+    fn into_tokio_instant(self) -> tokio::time::Instant;
+}
+
+impl RateClockInstant for std::time::Instant {
+    fn into_tokio_instant(self) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self)
+    }
+}
+
+impl RateClockInstant for tokio::time::Instant {
+    fn into_tokio_instant(self) -> tokio::time::Instant {
+        self
+    }
+}
+
 impl RateLimiter {
     pub fn new(rate_per_second: u32, burst: u32) -> Result<Self, ConfigError> {
         if rate_per_second == 0 {
@@ -652,9 +698,19 @@ impl RateLimiter {
         }
     }
 
-    /// Try to consume one token at an explicit timestamp.
-    pub fn try_acquire_at(&self, now: Instant) -> Result<(), Duration> {
-        self.try_acquire_tokio(tokio::time::Instant::from_std(now))
+    /// Try to consume one token at an explicit tokio timestamp. Prefer this
+    /// form in `tokio::time::pause` tests so explicit timestamps and
+    /// [`RateLimiter::acquire`] share the same virtual clock domain.
+    pub fn try_acquire_at_tokio(&self, now: tokio::time::Instant) -> Result<(), Duration> {
+        self.try_acquire_tokio(now)
+    }
+
+    /// Try to consume one token at an explicit timestamp. Accepts either
+    /// `std::time::Instant` (converted directly) or `tokio::time::Instant`
+    /// (kept in the tokio clock domain so `tokio::time::pause` virtual-time
+    /// tests share the same clock as [`RateLimiter::acquire`]).
+    pub fn try_acquire_at<I: RateClockInstant>(&self, now: I) -> Result<(), Duration> {
+        self.try_acquire_tokio(now.into_tokio_instant())
     }
 
     /// Try to consume one token immediately.
@@ -706,8 +762,12 @@ impl Default for RetryBudgetConfig {
 
 impl RetryBudgetConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !(self.max_tokens > 0.0 && self.max_tokens.is_finite()) {
-            return Err(ConfigError("max_tokens must be > 0".into()));
+        if !(self.max_tokens > 0.0 && self.max_tokens.is_finite())
+            || self.max_tokens > MAX_RETRY_BUDGET_TOKENS
+        {
+            return Err(ConfigError(
+                "max_tokens must be finite and in (0, 1e9]".into(),
+            ));
         }
         if !(self.refill_per_success >= 0.0 && self.refill_per_success.is_finite()) {
             return Err(ConfigError("refill_per_success must be >= 0".into()));
@@ -722,6 +782,8 @@ impl RetryBudgetConfig {
 }
 
 /// Shared retry budget across calls.
+const MAX_RETRY_BUDGET_TOKENS: f64 = 1_000_000_000.0;
+
 pub struct RetryBudget {
     config: RetryBudgetConfig,
     tokens: Mutex<f64>,
@@ -740,8 +802,8 @@ impl RetryBudget {
     /// Consume one retry token if available.
     pub fn try_acquire_retry(&self) -> bool {
         let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
+        if *tokens + 1e-9 >= 1.0 {
+            *tokens = (*tokens - 1.0).max(0.0);
             true
         } else {
             false
@@ -751,7 +813,14 @@ impl RetryBudget {
     /// Replenish after a successful call.
     pub fn on_success(&self) {
         let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        *tokens = (*tokens + self.config.refill_per_success).min(self.config.max_tokens);
+        let mut next = (*tokens + self.config.refill_per_success).min(self.config.max_tokens);
+        // Snap accumulated fractional refills (e.g. ten 0.1 refills) so a
+        // token is not lost to binary floating-point drift.
+        let rounded = next.round();
+        if (next - rounded).abs() <= 1e-9 {
+            next = rounded;
+        }
+        *tokens = next;
     }
 
     /// Current token count.
@@ -1007,10 +1076,7 @@ impl ResilientClient {
             }
             if opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
                 permit.neutral();
-                return Err(RpcError::local_message(
-                    StatusCode::Cancelled,
-                    "call cancelled",
-                ));
+                return Err(RpcError::cancelled());
             }
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
@@ -1041,11 +1107,6 @@ impl ResilientClient {
                     }
                 }
             }
-            if attempt == 1 {
-                if let Some(guard) = rate_guard.as_mut() {
-                    guard.charged = false;
-                }
-            }
             let mut inner_opts = opts.clone();
             inner_opts.idempotent = false;
             inner_opts.retry = None;
@@ -1060,13 +1121,27 @@ impl ResilientClient {
                 .await
             {
                 Ok(v) => {
+                    // The request reached the wire; consume the rate token.
+                    if let Some(guard) = rate_guard.as_mut() {
+                        guard.charged = false;
+                    }
                     if let Some(budget) = &self.retry_budget {
                         budget.on_success();
                     }
                     permit.success();
                     return Ok(v);
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    // Local validation rejections and pre-send transport
+                    // failures never left the client; keep the rate token
+                    // refundable via RateTokenGuard if no later attempt sends.
+                    if e.origin() != fh_rpc::Origin::Local && !e.is_pre_send() {
+                        if let Some(guard) = rate_guard.as_mut() {
+                            guard.charged = false;
+                        }
+                    }
+                    last_err = Some(e);
+                }
             }
             let err = match last_err.take() {
                 Some(e) => e,
@@ -1098,10 +1173,7 @@ impl ResilientClient {
             }
             if opts.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
                 permit.neutral();
-                return Err(RpcError::local_message(
-                    StatusCode::Cancelled,
-                    "call cancelled",
-                ));
+                return Err(RpcError::cancelled());
             }
             // Verify a retry token is available before waiting; consume it
             // only after the backoff completes so cancellation/deadline/drop
@@ -1241,7 +1313,7 @@ where
     tokio::select! {
         biased;
         _ = handle.closed() => Err(client_closed_error()),
-        _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
+        _ = cancel_fut => Err(RpcError::cancelled()),
         _ = deadline_sleep => Err(RpcError::deadline_exceeded()),
         res = &mut fut => Ok(res),
     }
@@ -1263,10 +1335,7 @@ async fn wait_retry_delay(
         return Err(client_closed_error());
     }
     if cancel.is_some_and(|t| t.is_cancelled()) {
-        return Err(RpcError::local_message(
-            StatusCode::Cancelled,
-            "call cancelled",
-        ));
+        return Err(RpcError::cancelled());
     }
     if let Some(limit) = deadline {
         if tokio::time::Instant::now() >= limit {
@@ -1280,10 +1349,7 @@ async fn wait_retry_delay(
             return Err(client_closed_error());
         }
         if cancel.is_some_and(|t| t.is_cancelled()) {
-            return Err(RpcError::local_message(
-                StatusCode::Cancelled,
-                "call cancelled",
-            ));
+            return Err(RpcError::cancelled());
         }
         return Ok(());
     }
@@ -1310,7 +1376,7 @@ async fn wait_retry_delay(
     tokio::select! {
         biased;
         _ = handle.closed() => Err(client_closed_error()),
-        _ = cancel_fut => Err(RpcError::local_message(StatusCode::Cancelled, "call cancelled")),
+        _ = cancel_fut => Err(RpcError::cancelled()),
         _ = deadline_fut => Err(RpcError::deadline_exceeded()),
         _ = &mut sleep => Ok(()),
     }
@@ -1840,13 +1906,110 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::DeadlineExceeded);
-        let tokens = resilient.rate.as_ref().unwrap().bucket.lock().unwrap().tokens;
+        let tokens = resilient
+            .rate
+            .as_ref()
+            .unwrap()
+            .bucket
+            .lock()
+            .unwrap()
+            .tokens;
         assert!(
             (tokens - 1.0).abs() < 1e-9,
             "rate token was not refunded after failed admission: {tokens}"
         );
         assert_eq!(resilient.breaker().state(), BreakerState::Closed);
         drop(held);
+        client.close().await;
+    }
+
+    #[test]
+    fn retry_budget_accumulates_fractional_refills_and_rejects_extreme_max() {
+        let b = RetryBudget::new(RetryBudgetConfig {
+            max_tokens: 1.0,
+            refill_per_success: 0.1,
+            initial_tokens: 0.0,
+        })
+        .unwrap();
+        for _ in 0..10 {
+            b.on_success();
+        }
+        assert!(b.tokens() >= 1.0 - 1e-12, "tokens={}", b.tokens());
+        assert!(b.try_acquire_retry());
+        assert!(!b.try_acquire_retry());
+        assert!(RetryBudget::new(RetryBudgetConfig {
+            max_tokens: 1e300,
+            refill_per_success: 0.1,
+            initial_tokens: 1e300,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn breaker_older_failure_after_newer_success_does_not_open() {
+        let cfg = CircuitBreakerConfig {
+            consecutive_failure_threshold: 1,
+            failure_rate_threshold: 1.0,
+            minimum_calls: 10,
+            window: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0 + Duration::from_secs(5), false, true);
+        // Delayed older failure timestamp must not override the newer success.
+        b.record_at(t0, false, false);
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(5)),
+            BreakerState::Closed
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limiter_tokio_timestamps_share_virtual_clock() {
+        let r = RateLimiter::new(1, 1).unwrap();
+        let t0 = tokio::time::Instant::now();
+        r.try_acquire_at_tokio(t0).unwrap();
+        assert!(r.try_acquire_at_tokio(t0).is_err());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(r.try_acquire().is_err());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(r.try_acquire().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_presend_rejection_refunds_rate_token() {
+        let mut cfg = fh_rpc::ClientConfig {
+            transport_mode: fh_rpc::TransportMode::Tcp,
+            ..Default::default()
+        };
+        cfg.ipc.enabled = false;
+        let client = fh_rpc::Client::new(cfg).await.unwrap();
+        let resilient = ResilientClient::new(
+            client.handle(),
+            ResilienceConfig {
+                breaker: CircuitBreakerConfig {
+                    consecutive_failure_threshold: 100,
+                    ..Default::default()
+                },
+                max_concurrent: Some(1),
+                rate_limit: Some((1, 1)),
+                retry: None,
+                retry_budget: None,
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let err = resilient
+                .call_unary("bad-route", vec![], CallOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                StatusCode::InvalidArgument,
+                "local validation should not consume the rate token"
+            );
+        }
         client.close().await;
     }
 

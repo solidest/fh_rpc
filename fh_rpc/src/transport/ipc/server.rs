@@ -196,15 +196,90 @@ async fn accept_loop(
     let reject_limit = Arc::new(tokio::sync::Semaphore::new(
         config.max_concurrent_channels.max(1),
     ));
-    // Rejected channels are serialized by `reject_limit`, but discoveries
-    // must be queued rather than dropped when a prior rejection is still
-    // draining its request subscriber; keep a bounded waiter queue.
-    let reject_waiters = Arc::new(tokio::sync::Semaphore::new(
-        config
-            .max_concurrent_channels
-            .saturating_mul(4)
-            .clamp(64, 1024),
-    ));
+    // Bounded rejected-channel queue with a fixed worker pool. Previously a
+    // saturated server spawned an unbounded task per 28-byte discovery while
+    // waiting on a semaphore; now queue capacity is fixed, duplicate pending
+    // discoveries are dropped, and workers observe shutdown.
+    let reject_queue_capacity = config
+        .max_concurrent_channels
+        .saturating_mul(4)
+        .clamp(64, 1024);
+    let (reject_tx, reject_rx) = tokio::sync::mpsc::channel::<Discovery>(reject_queue_capacity);
+    let reject_rx = Arc::new(tokio::sync::Mutex::new(reject_rx));
+    let pending_rejects: Arc<Mutex<std::collections::HashSet<(u64, u64)>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let reject_workers = config.max_concurrent_channels.clamp(1, 4);
+    for _ in 0..reject_workers {
+        let rx = Arc::clone(&reject_rx);
+        let node = Arc::clone(&node);
+        let cfg = config.clone();
+        let shutdown = Arc::clone(&shutdown);
+        let shutdown_notify = Arc::clone(&shutdown_notify);
+        let sem = Arc::clone(&reject_limit);
+        let pending = Arc::clone(&pending_rejects);
+        tokio::spawn(async move {
+            loop {
+                let notified = shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let discovery = {
+                    let mut guard = rx.lock().await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => return,
+                        item = guard.recv() => match item {
+                            Some(d) => d,
+                            None => return,
+                        },
+                    }
+                };
+                let key = (discovery.client_instance_id, discovery.slot_id);
+                let notified = shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shutdown.load(Ordering::Acquire) {
+                    pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return;
+                }
+                let acquire = Arc::clone(&sem).acquire_owned();
+                tokio::pin!(acquire);
+                let permit = tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        return;
+                    }
+                    p = &mut acquire => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                };
+                reject_channel(
+                    Arc::clone(&node),
+                    cfg.clone(),
+                    bind_ip,
+                    port,
+                    discovery,
+                    Arc::clone(&shutdown),
+                )
+                .await;
+                drop(permit);
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
+        });
+    }
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -231,6 +306,13 @@ async fn accept_loop(
                     if registry.contains_key(&key) {
                         continue;
                     }
+                }
+                if pending_rejects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&key)
+                {
+                    continue;
                 }
                 match ChannelSlot::try_acquire(
                     Arc::clone(&active_channels),
@@ -260,38 +342,40 @@ async fn accept_loop(
                         });
                     }
                     None => {
-                        let waiter_sem = Arc::clone(&reject_waiters);
-                        let sem = Arc::clone(&reject_limit);
-                        let node = Arc::clone(&node);
-                        let cfg = config.clone();
-                        let shutdown = Arc::clone(&shutdown);
-                        let shutdown_notify = Arc::clone(&shutdown_notify);
-                        tokio::spawn(async move {
-                            // Queue if the bounded waiter semaphore is full
-                            // rather than silently dropping the discovery;
-                            // clients keep waiting for a real rejection.
-                            let Ok(_waiter) = waiter_sem.acquire_owned().await else {
-                                return;
-                            };
-                            let notified = shutdown_notify.notified();
-                            tokio::pin!(notified);
-                            notified.as_mut().enable();
-                            if shutdown.load(Ordering::Acquire) {
-                                return;
+                        pending_rejects
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key);
+                        let send = reject_tx.send(discovery);
+                        tokio::pin!(send);
+                        let notified = shutdown_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if shutdown.load(Ordering::Acquire) {
+                            pending_rejects
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&key);
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => {
+                                pending_rejects
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&key);
+                                break;
                             }
-                            let acquire = Arc::clone(&sem).acquire_owned();
-                            tokio::pin!(acquire);
-                            let permit = tokio::select! {
-                                biased;
-                                _ = &mut notified => return,
-                                p = &mut acquire => match p {
-                                    Ok(p) => p,
-                                    Err(_) => return,
-                                },
-                            };
-                            let _permit = permit;
-                            reject_channel(node, cfg, bind_ip, port, discovery, shutdown).await;
-                        });
+                            res = &mut send => {
+                                if res.is_err() {
+                                    pending_rejects
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&key);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -433,6 +517,9 @@ struct ServerCallControl {
     resp_credits: CreditLimiter,
     pending_req_credit: AtomicU32,
     req_credit_threshold: u32,
+    /// Set once the call reaches its terminal phase so a cloned ServerCall
+    /// from an older call cannot consume the next call's request samples.
+    retired: AtomicBool,
 }
 
 impl ServerCallControl {
@@ -444,6 +531,7 @@ impl ServerCallControl {
             // The PREAMBLE sample was consumed by wait_next_first_frame.
             pending_req_credit: AtomicU32::new(1),
             req_credit_threshold: threshold,
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -1079,6 +1167,9 @@ impl IpcServerBackend {
                 }
             }
             ControlQueueOutcome::Full => {
+                if let Some(call) = lock(&core.current).as_ref() {
+                    call.ctl_state.set_peer_gone();
+                }
                 core.closed.store(true, Ordering::Release);
                 core.notify.notify_waiters();
             }
@@ -1125,6 +1216,10 @@ impl IpcServerBackend {
             if self.call.ctl_state.is_peer_gone() {
                 return Err(RpcError::cancelled());
             }
+            if self.core.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("IPC slot closed"));
+            }
             if let Some(d) = shared.deadline {
                 if tokio::time::Instant::now() >= d {
                     return Err(RpcError::deadline_exceeded());
@@ -1167,11 +1262,17 @@ impl IpcServerBackend {
                 return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message("IPC client disappeared"));
             }
+            if self.core.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("IPC slot closed"));
+            }
             let received = {
                 let current = lock(&self.core.current);
-                let is_current = current
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &self.call) && c.channel_id == self.channel_id);
+                let is_current = current.as_ref().is_some_and(|c| {
+                    Arc::ptr_eq(c, &self.call)
+                        && c.channel_id == self.channel_id
+                        && !self.call.retired.load(Ordering::Acquire)
+                });
                 if !is_current {
                     return Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
                         .with_message("IPC call backend is no longer active"));
@@ -1499,6 +1600,10 @@ impl IpcServerBackend {
 
     pub(crate) fn reset_code(&self) -> Option<u32> {
         self.call.ctl_state.error()
+    }
+
+    pub(crate) fn retire_request_reader(&self) {
+        self.call.retired.store(true, Ordering::Release);
     }
 
     pub(crate) async fn cleanup(&self) {
@@ -1930,6 +2035,7 @@ async fn run_ipc_pipeline(
         Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
         Err(()) => DispatchOutcome::Panicked,
     };
+    call.retire_request_reader();
 
     match outcome {
         DispatchOutcome::Done => {
@@ -2005,9 +2111,8 @@ async fn run_ipc_pipeline(
                 if !call.status_done_flag() {
                     let status =
                         Status::new(StatusCode::DeadlineExceeded).with_message("deadline exceeded");
-                    if call.finish_status(status).await.is_err() {
-                        call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
-                    }
+                    // finish_status internally aborts once on failure.
+                    let _ = call.finish_status(status).await;
                 } else {
                     call.abort_response(reset_code::DEADLINE_EXCEEDED).await;
                 }

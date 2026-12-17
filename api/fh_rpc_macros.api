@@ -1,2 +1,2 @@
 crate fh_rpc_macros
-proc_macro fh_rpc_macros::service :: {"proc_macro":{"helpers":[],"kind":"attr"}}
+proc_macro fh_rpc_macros::service :: {"inner":{"proc_macro":{"helpers":[],"kind":"attr"}},"item_attrs":{"attrs":[{"other":"#[attr = ProcMacroAttribute]"}]}}

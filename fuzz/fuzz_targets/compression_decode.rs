@@ -17,4 +17,13 @@ fuzz_target!(|data: &[u8]| {
         _ => 16 * 1024 * 1024,
     };
     fh_rpc::fuzz_support::decompress(alg, &data[2..], max_output);
+    // Also exercise the incremental GrowBudget path (including exhaustion)
+    // with a small derived budget.
+    let budget_bytes = match data[1] / 6 {
+        0 => 0,
+        1 => 4096,
+        2 => 64 * 1024,
+        _ => 1024 * 1024,
+    };
+    fh_rpc::fuzz_support::decompress_with_budget(alg, &data[2..], max_output, budget_bytes);
 });
