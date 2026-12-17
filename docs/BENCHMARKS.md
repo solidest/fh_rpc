@@ -54,7 +54,7 @@ cargo run --release --example alloc_probe --all-features
 CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/测试矩阵/bench 编译，
 在 pull request、push 与定时任务运行本门禁与 nightly cargo-fuzz smoke。
 
-## 3. 实测结果与判定（2026-12-17 第 7–9 轮优化，3 次重复中位数）
+## 3. 实测结果与判定（2026-12-17 第 7–12 轮优化与评审修复后，3 次中位数口径；6.10 复测见 §3.3）
 
 | 指标 | PRD 6.1 达标线 | 实测（p50 估计，3 次中位数） | 判定 |
 |---|---|---|---|
@@ -97,9 +97,9 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B）加客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 future `Box::pin`（约 8 KiB）；`ServerCallControl` 已按 slot 复用不再计入每调用分配。
 
-### 3.2 与上一版（v5.0，2026-12-17 第 4–6 轮优化）对比
+### 3.2 与上一版（v5.0，2026-12-17 第 4–6 轮优化）对比（历史口径）
 
-| 指标 | v5.0 | v6.0（本轮） |
+| 指标 | v5.0（历史） | v6.0（第 7–9 轮历史；6.10 数值见 §3.3） |
 |---|---:|---:|
 | TCP 一元顺序延迟 / 吞吐 | ~32.5 µs / ~30.8k/s | ~32.2 µs / ~31.1k/s |
 | TCP 一元 32 并发吞吐 | ~97.7k/s | ~120.1k/s |

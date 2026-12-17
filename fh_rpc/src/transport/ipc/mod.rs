@@ -478,44 +478,39 @@ pub(crate) async fn send_sample_parts(
     let total = parts
         .iter()
         .fold(0usize, |acc, p| acc.saturating_add(p.len()));
-    // Small multi-part frames are assembled on the stack; large multi-part
-    // frames are written directly into the loaned shared-memory sample without
-    // an intermediate heap copy.
+    // Small multi-part frames are assembled on the stack; larger frames use a
+    // contiguous buffer written into the loaned shared-memory sample in one
+    // copy (keeps large-frame streaming fast; one temporary buffer per send).
     const STACK_PARTS_LIMIT: usize = 2048;
     let mut stack_buf = [0u8; STACK_PARTS_LIMIT];
-    let use_stack = parts.len() > 1 && total <= STACK_PARTS_LIMIT;
-    if use_stack {
-        let mut off = 0usize;
+    let heap_buf: Option<Vec<u8>> = if parts.len() > 1 && total > STACK_PARTS_LIMIT {
+        let mut buf = Vec::with_capacity(total);
         for part in parts {
-            stack_buf[off..off + part.len()].copy_from_slice(part);
-            off += part.len();
+            buf.extend_from_slice(part);
         }
-    }
+        Some(buf)
+    } else {
+        if parts.len() > 1 {
+            let mut off = 0usize;
+            for part in parts {
+                stack_buf[off..off + part.len()].copy_from_slice(part);
+                off += part.len();
+            }
+        }
+        None
+    };
+    let contiguous: &[u8] = if let Some(buf) = &heap_buf {
+        buf.as_slice()
+    } else if parts.len() == 1 {
+        parts.first().copied().unwrap_or(&[])
+    } else {
+        &stack_buf[..total]
+    };
     let mut attempts = 0u32;
     loop {
         match publisher.loan_slice_uninit(total) {
             Ok(sample) => {
-                let sample = if parts.len() == 1 {
-                    sample.write_from_slice(parts.first().copied().unwrap_or(&[]))
-                } else if use_stack {
-                    sample.write_from_slice(&stack_buf[..total])
-                } else {
-                    let mut part_idx = 0usize;
-                    let mut part_off = 0usize;
-                    sample.write_from_fn(|_| {
-                        while part_idx < parts.len() && part_off >= parts[part_idx].len() {
-                            part_idx += 1;
-                            part_off = 0;
-                        }
-                        let b = parts
-                            .get(part_idx)
-                            .and_then(|p| p.get(part_off))
-                            .copied()
-                            .unwrap_or(0);
-                        part_off += 1;
-                        b
-                    })
-                };
+                let sample = sample.write_from_slice(contiguous);
                 match sample.send() {
                     Ok(0) => {
                         attempts = attempts.saturating_add(1);
@@ -788,6 +783,10 @@ impl PollWaiter {
 
     pub(crate) fn activity(&mut self) {
         self.start = std::time::Instant::now();
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.start.elapsed()
     }
 
     pub(crate) async fn wait(&mut self) {

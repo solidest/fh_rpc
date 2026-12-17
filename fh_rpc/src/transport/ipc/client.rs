@@ -1106,7 +1106,10 @@ impl IpcResponseReader {
                     return Ok(frame);
                 }
                 None => {
-                    if self.pending_credit > 0 {
+                    // Flush sub-threshold response credit only after a short
+                    // idle window so steady streaming keeps half-window batching
+                    // while mismatched peer queue capacities cannot deadlock.
+                    if self.pending_credit > 0 && waiter.elapsed() >= Duration::from_millis(1) {
                         let credit = std::mem::take(&mut self.pending_credit);
                         self.resources.send_credit(credit);
                     }

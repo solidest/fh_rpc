@@ -31,6 +31,21 @@
 //! ```compile_fail
 //! use fh_rpc::proto::TraceContext;
 //! ```
+//!
+//! Service macro compile-time validation (receiver and stream generic):
+//!
+//! ```compile_fail
+//! #[fh_rpc::service]
+//! pub trait BadReceiver {
+//!     async fn m(&mut self, req: i64) -> Result<i64, fh_rpc::RpcError>;
+//! }
+//! ```
+//! ```compile_fail
+//! #[fh_rpc::service]
+//! pub trait BadStreamType {
+//!     async fn up(&self, req: fh_rpc::RequestStream) -> Result<i64, fh_rpc::RpcError>;
+//! }
+//! ```
 
 #[cfg(target_endian = "big")]
 compile_error!("fh_rpc only supports little-endian targets");

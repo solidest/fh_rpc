@@ -1145,9 +1145,11 @@ impl IpcServerBackend {
                     }
                 }
                 Ok(None) => {
-                    let pending = self.call.pending_req_credit.swap(0, Ordering::AcqRel);
-                    if pending > 0 {
-                        self.send_control_sync(ControlMessage::credit(pending));
+                    if waiter.elapsed() >= Duration::from_millis(1) {
+                        let pending = self.call.pending_req_credit.swap(0, Ordering::AcqRel);
+                        if pending > 0 {
+                            self.send_control_sync(ControlMessage::credit(pending));
+                        }
                     }
                     if self.call.ctl_state.is_remote_fin() {
                         // FIN control and request data use independent IPC
