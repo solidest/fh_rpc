@@ -505,15 +505,21 @@ impl MuxConn {
         if bytes.is_empty() {
             return Ok(true);
         }
-        if let Err(e) = writer.writable().await {
-            let _ = guard.take();
-            drop(guard);
-            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("mux write failed: {e}"));
-            self.close_with(err.clone());
-            return Err(err);
-        }
-        match writer.try_write(bytes) {
+        let write_res = match writer.try_write(bytes) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Err(e) = writer.writable().await {
+                    let _ = guard.take();
+                    drop(guard);
+                    let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message(format!("mux write failed: {e}"));
+                    self.close_with(err.clone());
+                    return Err(err);
+                }
+                writer.try_write(bytes)
+            }
+            other => other,
+        };
+        match write_res {
             Ok(n) if n == bytes.len() => Ok(true),
             Ok(0) => Ok(false),
             Ok(n) => {
@@ -624,16 +630,22 @@ impl MuxConn {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message("mux writer closed"));
         };
-        if let Err(e) = writer.writable().await {
-            let _ = guard.take();
-            drop(guard);
-            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("mux write failed: {e}"));
-            self.close_with(err.clone());
-            return Err(err);
-        }
         let iov = [IoSlice::new(&header), IoSlice::new(payload.as_ref())];
-        match writer.try_write_vectored(&iov) {
+        let write_res = match writer.try_write_vectored(&iov) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Err(e) = writer.writable().await {
+                    let _ = guard.take();
+                    drop(guard);
+                    let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message(format!("mux write failed: {e}"));
+                    self.close_with(err.clone());
+                    return Err(err);
+                }
+                writer.try_write_vectored(&iov)
+            }
+            other => other,
+        };
+        match write_res {
             Ok(n) if n == wire_len => Ok(true),
             Ok(0) => Ok(false),
             Ok(n) => {
@@ -770,14 +782,6 @@ impl MuxConn {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message("mux writer closed"));
         };
-        if let Err(e) = writer.writable().await {
-            let _ = guard.take();
-            drop(guard);
-            let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message(format!("mux write failed: {e}"));
-            self.close_with(err.clone());
-            return Err(err);
-        }
         let mut iov = [IoSlice::new(&[]); MAX_SCATTER_FRAMES * 2];
         let mut n_iov = 0usize;
         for i in 0..count {
@@ -792,7 +796,21 @@ impl MuxConn {
                 n_iov += 1;
             }
         }
-        match writer.try_write_vectored(&iov[..n_iov]) {
+        let write_res = match writer.try_write_vectored(&iov[..n_iov]) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Err(e) = writer.writable().await {
+                    let _ = guard.take();
+                    drop(guard);
+                    let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message(format!("mux write failed: {e}"));
+                    self.close_with(err.clone());
+                    return Err(err);
+                }
+                writer.try_write_vectored(&iov[..n_iov])
+            }
+            other => other,
+        };
+        match write_res {
             Ok(n) if n == total => Ok(true),
             Ok(0) => Ok(false),
             Ok(n) => {

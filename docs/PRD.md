@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.12 |
+| 文档版本 | v1.13 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.11）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.12）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -30,6 +30,7 @@
 | v1.10 | 2026-12-17 | 优化第 7–9 轮同步：TCP 流控唤醒改为按流登记 `Waker` 并在读任务批末定向唤醒（避免连接级 `notify_waiters` 抖动），32 并发一元吞吐提升至 ~105k 次/秒；IPC 服务端每调用 `ServerCallControl` 改为按 slot 复用 Arc（取消/超时调用标记槽位不可复用以避免旧管线误消费新调用前言，修复槽位复用竞态），每调用总分配由 IPC 11.0 降至 ~10.0；`bench_gate.py` 默认 3 次重复取中位数并对 <100 µs 指标使用 25% 噪声容差（其余 15%）；6.1 节更新 3 次中位数口径；与 DESIGN v1.9 交叉引用一致。 |
 | v1.11 | 2026-12-17 | 单帧编码快路径与多进程验证同步：TCP 消息发送新增单 `MuxFrame` 编码帧快路径（≤2 KiB 线长栈内组装，单块大载荷用 2 个 `IoSlice` 零拷贝 `try_write_vectored`，信用预留/失败回退退款），替代每消息帧 `Vec` 分配与双重复制；新增独立子进程 IPC 崩溃清理测试；3 次中位数门禁下 TCP 一元 ~31.7 µs / ~106k 并发，TCP 服务端流逐消息 ~271 MiB/s、`send_batch` ~491 MiB/s（~514 MB/s），客户端流预编码 ~640 MiB/s；与 DESIGN v1.10 交叉引用一致。 |
 | v1.12 | 2026-12-17 | 内置字符串/字节编码快路径同步：`String`/`str`/`Vec<u8>`/`[u8]` 的 `Encode` 改用 fh_data 借用源构造（`DocBuilder::with_source` + `bytes_borrowed`/`str_borrowed`）并预保留输出缓冲容量，消除 builder 复制与多次 `Vec` 扩容；3 次中位数下 TCP 客户端流 8×4 KiB 逐消息 ~490 MiB/s（~514 MB/s，达标）、服务端流逐消息 ~294 MiB/s、`send_batch` ~509 MiB/s，IPC 服务端流 32×1 KiB ~967 MiB/s、客户端流 ~1.27–1.83 GiB/s；与 DESIGN v1.11 交叉引用一致。 |
+| v1.13 | 2026-12-17 | TCP 直写就绪探测与部分写回归同步：`fast_write_wire`/`fast_write_encoded_frame`/`fast_write_frame_refs` 优先直接 `try_write`/`try_write_vectored`，仅在 `WouldBlock` 时等待 `writable()` 后重试，减少连续小消息写入的异步就绪检查开销；新增长消息 + 4 KiB 发送缓冲的 `tcp_small_send_buffer_partial_writes_roundtrip` 测试覆盖部分写回退与顺序正确性；3 次中位数下 TCP 一元 ~31.7 µs / 32 并发 ~107k 次/秒，客户端流 8×4 KiB 逐消息 ~502 MiB/s（~526 MB/s）、服务端流逐消息 ~299 MiB/s、`send_batch` ~515 MiB/s，IPC 服务端流 32×1 KiB ~1.27 GiB/s、8×16 KiB ~5.41 GiB/s、客户端流 8×64 KiB ~5.33 GiB/s；与 DESIGN v1.12 交叉引用一致。 |
 
 ---
 
@@ -372,7 +373,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | 编解码开销 | 典型小文档的 FhBin 编码 + 解码 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点与每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配不超过 2 次 |
 
-> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–9 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~13.5 µs（~74k 次/秒顺序、32 并发 ~184k 次/秒）、回环 TCP 一元 ~31.8 µs（~31.4k 次/秒顺序、32 并发 ~105k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~509 MiB/s（~534 MB/s，达标）、预编码批量 ~565 MiB/s、逐消息 ~294 MiB/s，客户端流 8×4 KiB `send_batch` ~604 MiB/s、预编码批量 ~636 MiB/s、逐消息 ~490 MiB/s（~514 MB/s，达标），TCP 大消息 ~1.47–2.63 GiB/s，IPC 服务端流 ~0.97–1.18 GiB/s（8×16 KiB ~3.57 GiB/s）、客户端流 ~1.27–1.83 GiB/s（大消息 ~5.01 GiB/s），预编码/批量/客户端 8×4 KiB 逐消息流式达到 ≥500 MB/s 目标，服务端逐消息小消息仍有偏差并在报告说明；内存：空闲端点 TCP ~13.8 KB、IPC ~231.8 KB（均 <256 KB），IPC 活跃 slot ~3.44 MB（<4 MiB），空闲 CPU ~0–0.66%，每调用总堆分配 TCP ~12.2 次 / IPC ~10.0 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁。
+> 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–9 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序、32 并发 ~183k 次/秒）、回环 TCP 一元 ~31.7 µs（~31.6k 次/秒顺序、32 并发 ~107k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~515 MiB/s（~540 MB/s，达标）、预编码批量 ~573 MiB/s、逐消息 ~299 MiB/s，客户端流 8×4 KiB `send_batch` ~615 MiB/s、预编码批量 ~643 MiB/s、逐消息 ~502 MiB/s（~526 MB/s，达标），TCP 大消息 ~1.47–2.60 GiB/s，IPC 服务端流 ~1.27–1.55 GiB/s（8×16 KiB ~5.41 GiB/s）、客户端流 ~1.22–1.80 GiB/s（大消息 ~5.33 GiB/s），预编码/批量/客户端 8×4 KiB 逐消息流式达到 ≥500 MB/s 目标，服务端逐消息小消息仍有偏差并在报告说明（~299 MiB/s 目标 320）；内存：空闲端点 TCP ~13.8 KB、IPC ~231.8 KB（均 <256 KB），IPC 活跃 slot ~3.44 MB（<4 MiB），空闲 CPU ~0–0.66%，每调用总堆分配 TCP ~12.2 次 / IPC ~10.0 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁。
 
 ### 6.2 安全与鲁棒性
 
@@ -491,7 +492,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 |---|---|---|---|
 | 1 | **链路上下文如何关联**：在“无元数据”约束下，是通过保留的协议字段（框架私有、非业务可写）在客户端与服务端 Span 之间传递 trace 标识，还是仅依赖 tracing 的全局上下文？ | 已裁决 | 采用框架私有固定字段：流前导帧的 `trace_context`（trace_id / span_id / trace_flags，共 25 字节；trace_flags bit0 为采样标志）；由框架运行时生成并写入 Span 字段（`fh.trace_id`/`fh.span_id`/`fh.parent_span_id`），不依赖 `tracing-subscriber` 扩展；调用方可关闭传播，此时服务端 Span 为根 Span（DESIGN 6.3、11.3） |
 | 2 | **流式帧边界与流控**：流式帧是否需要显式消息边界与消息级流控，还是由传输层流控加长度前缀承担？ | 已裁决 | 每条消息一帧（流内帧头含长度前缀）；背压由多路复用层的逻辑流/连接接收窗口（信用流控）承担，不引入消息级流控协议（DESIGN 6.1、6.9） |
-| 3 | **性能数字校准**：6.1 节性能数字为初稿目标，需在 M1 基准完成后校准并回填本 PRD。 | 已校准（M1/M6，v1.12 复测） | 基准脚本 `benches/rpc_bench.rs`、`examples/alloc_probe.rs` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差原因记录于报告并在 6.1 节引用；2026-12-17 三轮、第 4–6 轮与第 7–9 轮优化新增预编码帧批量 API、TCP 直写/分散写与零拷贝分段写、流式响应等待管线化、按流定向唤醒、IPC 栈上分段组装、控制对象池复用与活跃 slot 预算，后续迭代按门禁继续调优（DESIGN 12.4） |
+| 3 | **性能数字校准**：6.1 节性能数字为初稿目标，需在 M1 基准完成后校准并回填本 PRD。 | 已校准（M1/M6，v1.13 复测） | 基准脚本 `benches/rpc_bench.rs`、`examples/alloc_probe.rs` 与门禁脚本 `scripts/bench_gate.py` 已建立，实测与偏差原因记录于报告并在 6.1 节引用；2026-12-17 三轮、第 4–6 轮与第 7–9 轮优化新增预编码帧批量 API、TCP 直写/分散写与零拷贝分段写、流式响应等待管线化、按流定向唤醒、IPC 栈上分段组装、控制对象池复用与活跃 slot 预算，后续迭代按门禁继续调优（DESIGN 12.4） |
 | 4 | **单消息大小上限**：是否沿用 fh_data 的 4 GiB，还是设置更严格的框架级上限以约束背压与内存？ | 已裁决 | 框架级可配置上限 `max_message_size`，默认 64 MiB，可配范围至 `u32::MAX` 字节；大载荷走流式多消息（FR-05.6、DESIGN 5.3） |
 | 5 | **TCP 传输如何承载多条独立 RPC 与独立流控**（PRD v1.2 新增） | 已裁决 | 在 TCP 之上实现轻量多路复用层：连接前导 + 固定头 MuxFrame + 逻辑流 ID 空间 + 每流/连接窗口信用流控；四种模式的逻辑流布局保持不变（DESIGN 6.2、6.9、8.2） |
 | 6 | **传输安全如何在 TCP 上落地**（PRD v1.2 新增） | 已裁决 | 直接使用明文 TCP，不提供 `CryptoConfig`；TLS/加密/鉴权由调用方或部署层承担（DESIGN 8.3） |

@@ -1499,6 +1499,32 @@ async fn client_stream_unknown_method_and_drop_cleanup() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_small_send_buffer_partial_writes_roundtrip() {
+    let env = Env::start(Tr::Tcp, |s, c| {
+        s.tcp.send_buffer_size = Some(4096);
+        c.tcp.send_buffer_size = Some(4096);
+    })
+    .await;
+    let mut call = env.stub.upload().await.unwrap();
+    let chunk = "p".repeat(100_000);
+    let mut expected = String::new();
+    for _ in 0..4 {
+        tokio::time::timeout(Duration::from_secs(10), call.send(chunk.clone()))
+            .await
+            .expect("large send blocked under small send buffer")
+            .unwrap();
+        expected.push_str(&chunk);
+    }
+    let total = tokio::time::timeout(Duration::from_secs(10), call.finish())
+        .await
+        .expect("large upload finish hung under small send buffer")
+        .unwrap();
+    assert_eq!(total.len(), expected.len());
+    assert_eq!(total, expected);
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_returns_unimplemented() {
     for tr in Tr::modes() {
