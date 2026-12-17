@@ -165,6 +165,9 @@ macro_rules! int_impl {
 
         impl<'de> Decode<'de> for $ty {
             fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
+                if let Some(FastScalar::Int(v)) = try_fast_scalar(src) {
+                    return Ok(v as $ty);
+                }
                 let doc = decode_doc(src)?;
                 let root = doc.root();
                 if let Some(v) = root.as_i64() {
@@ -179,15 +182,7 @@ macro_rules! int_impl {
 
         impl DecodeOwned for $ty {
             fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
-                let doc = decode_doc(&src)?;
-                let root = doc.root();
-                if let Some(v) = root.as_i64() {
-                    return Ok(v as $ty);
-                }
-                if let Some(v) = root.as_f64() {
-                    return Ok(v as $ty);
-                }
-                Err(DecodeError::InvalidType(stringify!($ty)))
+                <$ty>::decode(&src)
             }
         }
     };
@@ -206,6 +201,9 @@ impl Encode for bool {
 
 impl<'de> Decode<'de> for bool {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
+        if let Some(FastScalar::Bool(v)) = try_fast_scalar(src) {
+            return Ok(v);
+        }
         decode_doc(src)?
             .root()
             .as_bool()
@@ -215,10 +213,7 @@ impl<'de> Decode<'de> for bool {
 
 impl DecodeOwned for bool {
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
-        decode_doc(&src)?
-            .root()
-            .as_bool()
-            .ok_or(DecodeError::InvalidType("bool"))
+        <bool>::decode(&src)
     }
 }
 
@@ -230,6 +225,9 @@ impl Encode for f64 {
 
 impl<'de> Decode<'de> for f64 {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
+        if let Some(FastScalar::Dec(v)) = try_fast_scalar(src) {
+            return Ok(v);
+        }
         decode_doc(src)?
             .root()
             .as_f64()
@@ -239,10 +237,7 @@ impl<'de> Decode<'de> for f64 {
 
 impl DecodeOwned for f64 {
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
-        decode_doc(&src)?
-            .root()
-            .as_f64()
-            .ok_or(DecodeError::InvalidType("f64"))
+        <f64>::decode(&src)
     }
 }
 
@@ -330,6 +325,123 @@ fn encode_f64_scalar(out: &mut Vec<u8>, v: f64) -> Result<(), EncodeError> {
     finish_scalar(out)
 }
 
+enum FastScalar<'a> {
+    Text(&'a str),
+    Bin(&'a [u8]),
+    Int(i64),
+    Bool(bool),
+    Dec(f64),
+}
+
+fn read_canonical_varint(node: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let first = *node.get(pos)?;
+    pos += 1;
+    if first < 0x80 {
+        return Some((first as u64, pos));
+    }
+    let mut result = (first & 0x7f) as u64;
+    let mut shift = 7u32;
+    for i in 1..10 {
+        let b = *node.get(pos)?;
+        pos += 1;
+        if i == 9 {
+            if b != 1 {
+                return None;
+            }
+            result |= 1u64 << 63;
+            return Some((result, pos));
+        }
+        result |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            if b & 0x7f == 0 {
+                return None;
+            }
+            return Some((result, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn try_fast_scalar(src: &[u8]) -> Option<FastScalar<'_>> {
+    if src.len() < FHBIN_HEADER.len() {
+        return None;
+    }
+    if src[0..4] != FHBIN_HEADER[0..4] || src[4] != 2 || src[5] != 0 {
+        return None;
+    }
+    let node_len = u32::from_le_bytes([src[6], src[7], src[8], src[9]]) as usize;
+    let node = src.get(FHBIN_HEADER.len()..)?;
+    if node.len() != node_len {
+        return None;
+    }
+    let tag = *node.first()?;
+    let rest = &node[1..];
+    match tag {
+        0x09..=0x18 => {
+            let len = (tag - 0x09) as usize;
+            if rest.len() != len {
+                return None;
+            }
+            let text = std::str::from_utf8(rest).ok()?;
+            Some(FastScalar::Text(text))
+        }
+        0x05 => {
+            let (len, end) = read_canonical_varint(node, 1)?;
+            let bytes = node.get(end..)?;
+            if bytes.len() as u64 != len {
+                return None;
+            }
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(FastScalar::Text(text))
+        }
+        0x19..=0x28 => {
+            let len = (tag - 0x19) as usize;
+            if rest.len() != len {
+                return None;
+            }
+            Some(FastScalar::Bin(rest))
+        }
+        0x06 => {
+            let (len, end) = read_canonical_varint(node, 1)?;
+            let bytes = node.get(end..)?;
+            if bytes.len() as u64 != len {
+                return None;
+            }
+            Some(FastScalar::Bin(bytes))
+        }
+        0x49..=0xc8 => {
+            if !rest.is_empty() {
+                return None;
+            }
+            Some(FastScalar::Int(tag as i64 - 0x49 - 32))
+        }
+        0x03 => {
+            let (z, end) = read_canonical_varint(node, 1)?;
+            if end != node.len() {
+                return None;
+            }
+            let v = ((z >> 1) as i64) ^ -((z & 1) as i64);
+            Some(FastScalar::Int(v))
+        }
+        0x01 | 0x02 => {
+            if !rest.is_empty() {
+                return None;
+            }
+            Some(FastScalar::Bool(tag == 0x02))
+        }
+        0x04 => {
+            if rest.len() != 8 {
+                return None;
+            }
+            let mut b = [0u8; 8];
+            b.copy_from_slice(rest);
+            Some(FastScalar::Dec(f64::from_le_bytes(b)))
+        }
+        _ => None,
+    }
+}
+
 impl Encode for String {
     fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         encode_text(out, self.as_bytes())
@@ -344,6 +456,9 @@ impl Encode for str {
 
 impl<'de> Decode<'de> for String {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
+        if let Some(FastScalar::Text(text)) = try_fast_scalar(src) {
+            return Ok(text.to_owned());
+        }
         decode_doc(src)?
             .root()
             .as_str()
@@ -354,11 +469,7 @@ impl<'de> Decode<'de> for String {
 
 impl DecodeOwned for String {
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
-        decode_doc(&src)?
-            .root()
-            .as_str()
-            .map(|s| s.to_owned())
-            .map_err(|_| DecodeError::InvalidType("String"))
+        <String>::decode(&src)
     }
 }
 
@@ -376,6 +487,9 @@ impl Encode for [u8] {
 
 impl<'de> Decode<'de> for Vec<u8> {
     fn decode(src: &'de [u8]) -> Result<Self, DecodeError> {
+        if let Some(FastScalar::Bin(bytes)) = try_fast_scalar(src) {
+            return Ok(bytes.to_vec());
+        }
         decode_doc(src)?
             .root()
             .as_bytes()
@@ -386,11 +500,7 @@ impl<'de> Decode<'de> for Vec<u8> {
 
 impl DecodeOwned for Vec<u8> {
     fn decode_owned(src: Bytes) -> Result<Self, DecodeError> {
-        decode_doc(&src)?
-            .root()
-            .as_bytes()
-            .map(|b| b.to_vec())
-            .ok_or(DecodeError::InvalidType("Vec<u8>"))
+        <Vec<u8>>::decode(&src)
     }
 }
 
