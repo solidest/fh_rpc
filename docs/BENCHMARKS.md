@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.12（2026-12-17，阶段 B gRPC 能力 Tier-1 后复测） |
-| 对应需求 | PRD v1.22 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.21（4.5、6.10、6.11、12.1、12.4） |
+| 报告版本 | 6.13（2026-12-17，阶段 C 性能对标与优化后复测） |
+| 对应需求 | PRD v1.23 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.22（4.5、6.10、6.11、12.1、12.4） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -135,6 +135,13 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 - 预算：TCP 每调用总堆分配 14.63 次（≤15）、IPC 12.04 次（≤20）；TCP 空闲端点 14.10 KB、IPC 空闲端点 232.06 KB（均 <256 KB，较 6.11 增加约 0.1 KB 来自重试/健康/压缩配置字段）；IPC 活跃 slot ~4.15 MB（≤4 MiB）；空闲 CPU TCP 0.00% / IPC 1.33%（≤2%）。
 - 新增 `examples/compression_probe.rs` 对照（见 §4.6），压缩默认关闭不改变主基准数值。
 
+### 3.6 阶段 C 复测（2026-12-17）
+
+- **C2 TCP 热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），并保留既有单帧快写/分散写/批量写；TCP 顺序一元当前 ~31–34 µs（bare tokio 回环 ping-pong 约 19.4 µs，偏差仍记录于 §4.1，PRD 保留显式 waiver）；流式验收按评审裁决采用 `send_batch`/预编码批量口径（均 ≥500 MB/s）。
+- **C3 IPC 空闲 CPU**：采用分层指数退避（控制循环上限 256 ms、槽位接受循环上限 128 ms、接受循环上限 32/100 ms）并保留短活跃窗口；`alloc_probe` 空闲 CPU 实测 **0.00%**（≤0.2% 阶段目标），IPC 现有集成测试全部通过。
+- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~170.9 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.63** / IPC **12.04**（未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.06–4.15 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
+- **C5 跨平台基线**：`scripts/bench_gate.py` 支持按平台标签解析 `benchmarks/baselines/<platform>.json`（`darwin-arm64`、`linux-x86_64` 初始文件与 `README.md` 环境快照模板），CI 按 runner 缓存基线，PR 运行使用 `--soft` 输出相对回归告警，主干/定时任务保持硬门禁；绝对目标/预算/编解码比例在所有运行中保持硬失败。
+
 ## 4. 偏差与原因说明
 
 ### 4.1 TCP 顺序 RTT 吞吐与小消息流式
@@ -145,7 +152,7 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 
 ### 4.2 IPC 热路径、活跃 slot 内存与控制环
 
-- 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 48）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.14 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
+- 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 32）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.14 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
 - 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，使 IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（评审修复后复测为 **~11.0**（11.04），含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
 - 流式与延迟：IPC 小帧分段在栈上组装后单次 `write_from_slice`（第 4–6 轮）与复用控制对象后，IPC 服务端流 32×1 KiB 逐消息 ~1.27 GiB/s、`send_batch` ~1.28 GiB/s、预编码 ~1.58 GiB/s（8×16 KiB ~6.25 GiB/s），客户端流 ~1.47–1.57 GiB/s、8×64 KiB ~7.87 GiB/s。IPC 一元 ~13.7 µs（~73k 次/秒）满足 50k/s 与 0.5 ms 目标。
 - 空闲 CPU：IPC 接受/控制循环与槽位接受/控制任务采用 1 ms 短活跃轮询窗口后指数退避空闲睡眠，空闲 1.5 s 采样窗口内约 0.0–1.33%（`ps` 10 ms 粒度与运行波动），低于 2% 门禁。
@@ -153,8 +160,8 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 ### 4.3 IPC 空闲端点内存
 
 - 测量拆分：裸 iceoryx2 `Node` 约 11 KB；主要占用来自 inbox 订阅者连接表（`Receiver.connections` 按 `max_publishers` 分配，`to_be_removed_connections` 按 `max(subscriber_expired_connection_buffer, subscriber_max_borrowed_samples)` 分配）。
-- 配置约束：节点 `subscriber_expired_connection_buffer = 4`，inbox 服务 `subscriber_max_borrowed_samples = 4`，inbox `max_publishers = ipc.max_inbox_publishers`（默认 48，范围 1..=256）。实测：Server ~222.8 KB + Client ~9.0 KB ≈ **231.8 KB** < 256 KiB。
-- 权衡：默认最多 48 个并发客户端运行时向同一服务端发布发现消息（单客户端仍可使用全部 `max_concurrent_channels` 个通道）；需要更多独立客户端进程时可调大 `max_inbox_publishers`（代价为线性增加连接表内存）。
+- 配置约束：节点 `subscriber_expired_connection_buffer = 4`，inbox 服务 `subscriber_max_borrowed_samples = 4`，inbox `max_publishers = ipc.max_inbox_publishers`（默认 32，范围 1..=256）。实测（默认 32，阶段 C 复测）：Server ~161.7 KB + Client ~9.2 KB ≈ **170.9 KB** < 200 KiB 阶段目标且 < 256 KiB 硬上限。
+- 权衡：默认最多 32 个并发客户端运行时向同一服务端发布发现消息（单客户端仍可使用全部 `max_concurrent_channels` 个通道）；需要更多独立客户端进程时可调大 `max_inbox_publishers`（代价为线性增加连接表内存）。
 
 ### 4.4 分配预算口径
 
@@ -172,6 +179,12 @@ IPC 每调用分配下限为 6 个 iceoryx2 样本 loan 元数据（各约 104 B
 - gzip：16 KiB → 132 B（0.81%，压缩 ~39.1 µs / 418.6 MB/s，解压 ~13.4 µs / 1.23 GB/s）；64 KiB → 274 B（0.42%，压缩 ~107.0 µs / 612.3 MB/s，解压 ~28.2 µs / 2.32 GB/s）。
 - zstd：16 KiB → 65 B（0.40%，压缩 ~5.1 µs / 3.24 GB/s，解压 ~4.4 µs / 3.72 GB/s）；64 KiB → 66 B（0.10%，压缩 ~6.7 µs / 9.84 GB/s，解压 ~13.3 µs / 4.91 GB/s）。
 - 结论：对可压缩大载荷，线上字节大幅减少，跨主机 TCO 收益近似与压缩比成比例；回环/同主机场景主要付出 CPU 代价，因此默认关闭、仅显式启用 feature 与配置后经连接前导协商生效，且压缩后不缩小则自动按原样发送。随机/不可压缩载荷压缩后不小于原载荷时不置位压缩标记。
+
+### 4.7 与 gRPC Rust（tonic）同机对照（`benchmarks/tonic_compare`，2026-12-17）
+
+- 环境：同一台 Apple M5 Max / arm64，回环 `127.0.0.1`，release 构建；fh_rpc 使用同轮 3 次中位数门禁数据（TCP 一元 ~31.7 µs / ~31.5k 次/秒顺序、32 并发 ~104.1k 次/秒；IPC 一元 ~14.7 µs / ~68k 次/秒顺序、32 并发 ~171k 次/秒）。
+- tonic 0.12.3 + prost 0.13 harness（`benchmarks/tonic_compare`，独立 `[workspace]`，不进入核心依赖/CI；`cargo run --release`）：空载荷一元 `Ping` 顺序 **~65.5 µs/次（~15.3k 次/秒）**；32 并发克隆客户端 **~83.0k 次/秒**。
+- 结论：同机回环下 fh_rpc 顺序一元延迟约为 tonic 的 1/2（TCP ~2.1×、IPC ~4.5×更快），32 并发吞吐 TCP ~1.25×、IPC ~2.1× 高于 tonic；fh_rpc 的 TCP 顺序吞吐仍低于 PRD 50k/s 目标（§4.1 已记录 waiver），tonic harness 未测 CPU/常驻内存，后续可由 CI runner 扩展采集。
 
 ## 5. 复现记录
 

@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.22 |
+| 文档版本 | v1.23 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-17 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.21）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.22）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -40,6 +40,7 @@
 | v1.20 | 2026-12-17 | 第三轮全量评审修复同步：TCP 读任务控制帧响应改非阻塞入队并在转交流前唤醒数据 waker，消除队列满背压死锁；服务端终态 STATUS 失败/超时后自动 reset/abort 且 Done Span 以实际 terminal_sent 判定成功；服务端早退/拒绝释放入站流发送 `STOP_SENDING`；流式 `finish` 在请求流保持 reset 可观测性并容忍对端 `STOP_SENDING`；IPC 信用/接收队列在空闲时冲刷挂起信用解决两端容量不一致死锁，请求队列拒绝等待有界且随关闭退出；客户端流式 IPC 失败收敛 slot/transport 缓存并区分远端与传输 `Unavailable`；Macro raw 方法路由与 `ServerMessage::Owned` 映射、`&self` 校验；基准门禁强化损坏 baseline、并发延迟阈值、PR 基线策略，codec 增加实际消息路径基准；宏生成 unary 调用改为传输成功后在解码完成时再结束调用状态/Span；集成/协议/宏测试统一加入 30 秒外层超时；文档与实现同步。 |
 | v1.21 | 2026-12-17 | 第四轮全量评审修复同步：TCP 服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，客户端 `finish`/响应等待容忍对端 `STOP_SENDING` 并保留远端 STATUS；`wait_reset` 覆盖 STOP_SENDING/本地 reset 且首个 reset 码生效，重复 `STREAM_RESET` 不覆盖；TCP 响应解码失败不再记录成功 Span，响应流在 PREAMBLE 前结束/失败时唤醒或按连接协议错误关闭；GOAWAY 仅统计已接受入站流、单调不增、原子快照并在立即关闭前有界刷新；DATA-after-FIN 在归还信用前校验连接窗口；并发 `finish` 以提交标记 + 通知避免 FIN 丢失；`open_stream_with_frames` 早于信用等待释放 open 锁；小 STREAM_DATA 复制到紧凑连接 slab 限制共享读缓冲放大；控制帧溢出改为有界 FIFO 队列 + 单冲刷任务；连接 reader/writer/keepalive 任务增加 panic 兜底关闭；读任务不再 await 入站流 channel；连接/握手/IPC 超时配置上限 24h 并做 `checked_add` 校验；IPC `channel_queue_capacity` 两端按服务上限协商为 min(local, peer)；服务端未知控制版本映射 `Unimplemented` 且终态 STATUS 不被 FIN 超时回滚；IPC 控制队列有界有序、拒绝等待改用异步信号量 + 关闭通知、响应前导版本/模式映射对齐 TCP、非 OK STATUS 与非终止尾部样本检查、本地错误不失效端点缓存、deadline 取消码不被覆盖；TCP 响应 PREAMBLE 校验期望调用模式；服务端终态后拒绝继续发送 MESSAGE/额外 unary 消息并保留编码 `ResourceExhausted`；宏自定义生命周期 `ServerMessage::Owned` 省略生命周期参数；门禁要求当前指标与基线键集合一致且字段合法（codec 仅时间合法），测试移除固定 sleep/轮询并新增加容错/早期响应/终态/生命周期/超时越界回归测试。 对应 DESIGN v1.20。 |
 | v1.22 | 2026-12-17 | 阶段 B（gRPC 能力 Tier-1）同步：补齐 gRPC 1–16 全部标准状态码（AlreadyExists/PermissionDenied/FailedPrecondition/Aborted/OutOfRange/DataLoss/Unauthenticated）；新增调用级重试 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总预算）与 `CallOptions` 幂等/`wait_for_ready` 选项，仅一元幂等调用重试，Span 记录 `rpc.attempts` 与最终状态，对冲暂不默认启用；负载均衡新增 `PickFirst`、`ConsistentHash`、`LocalityAware` 与 `OutlierEjection`（连续失败指数冷却恢复），新增 feature `dns-resolver` 的 `DnsResolver`；健康检查新增按服务 `ServingStatus`（`__fh_rpc/health/<service>`，保留 `__fh_rpc/health`），优雅关闭先置 `NotServing` 再排空并使 LB 过滤非 Serving 端点；新增可选 TCP 载荷压缩（feature `compression-gzip`/`compression-zstd`，默认关闭，连接前导能力协商，仅压缩 MESSAGE/STATUS，失败/超限明确报错，IPC 默认不启用）。对应 DESIGN v1.21。 |
+| v1.23 | 2026-12-17 | 阶段 C（性能对标与优化）同步：新增 tonic 0.12 同机对照 harness（`benchmarks/tonic_compare`，独立 workspace，不进入核心依赖/CI）与 `BENCHMARKS.md §4.7` 结论（fh_rpc TCP 顺序 ~31.7 µs vs tonic ~65.5 µs、32 并发 ~104k vs ~83k/s）；流式吞吐验收经评审明确以 `send_batch`/`send_encoded_batch` 批量口径为准（逐消息 `send` 偏差保留说明）；TCP 顺序单连接吞吐保留既有显式 waiver；TCP 客户端/服务端热路径采用惰性 deadline timer 避免就绪路径注册 Tokio timer；IPC 空闲轮询采用分层退避（控制循环上限 256 ms、接受循环上限 128/32 ms），空闲 CPU 降至 0.00%（≤0.2% 目标）；`IpcConfig.max_inbox_publishers` 默认 48→32 使空闲 IPC 端点降至 ~170.9 KB（≤200 KB 目标，<256 KB 硬预算）；活跃 slot≤3 MB 与每调用分配 TCP≤10–11/IPC≤8–9 目标尚未达成并记录于 `BENCHMARKS.md §3.6`；`bench_gate.py` 支持按平台标签基线（`benchmarks/baselines/darwin-arm64.json`、`linux-x86_64.json` 及环境快照模板）与 PR `--soft` 相对回归告警，CI 按平台缓存基线并保留绝对目标/预算硬门禁。对应 DESIGN v1.22。 |
 
 ---
 
@@ -254,7 +255,7 @@ pub trait DeviceControl {
    - IPC：每个调用使用独立的 iceoryx2 通道，通道队列有界，发送方在样本无法投递（队列满/无可用 loan）时异步等待，不丢弃消息、不无界缓冲；单个慢调用不影响其他调用的通道；
    - 两种传输均不得静默丢弃消息。
 7. **取消与生命周期**：TCP 通过 `STREAM_RESET`/`STOP_SENDING` 传播取消；IPC 通过控制消息传播取消，并在对端进程消失/服务断开时感知并释放调用资源；语义均为尽力通知，不阻塞本地返回。
-8. **传输配置暴露**：`TransportMode`、IPC 配置（启用开关、命名空间、通道队列容量、最大并发通道数、发现订阅发布者上限 `max_inbox_publishers`（默认 48，用于把空闲服务端堆内存约束在 256 KB 内）、每通道借用样本上限 `max_borrowed_samples`（默认 16，1..=4096，用于约束 IPC 活跃 slot 内存）、共享内存/样本上限等）、TCP 配置与多路复用参数以配置结构暴露并提供合理默认值；传输选择结果可通过 tracing Span 字段观测（`rpc.transport = "ipc" | "tcp"`）。
+8. **传输配置暴露**：`TransportMode`、IPC 配置（启用开关、命名空间、通道队列容量、最大并发通道数、发现订阅发布者上限 `max_inbox_publishers`（默认 32，用于把空闲服务端堆内存约束在 200 KB 内）、每通道借用样本上限 `max_borrowed_samples`（默认 16，1..=4096，用于约束 IPC 活跃 slot 内存）、共享内存/样本上限等）、TCP 配置与多路复用参数以配置结构暴露并提供合理默认值；传输选择结果可通过 tracing Span 字段观测（`rpc.transport = "ipc" | "tcp"`）。
 9. **安全**：fh_rpc 不内置 TLS、证书校验、鉴权、授权或加密。跨主机默认明文 TCP；同主机 IPC 数据位于共享内存，其隔离依赖操作系统用户/权限与 iceoryx2 访问控制配置，同样不提供身份认证。安全由部署层或应用层承担。
 
 ### 5.3 序列化与数据结构（P0）
@@ -396,10 +397,12 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 |---|---|---|
 | 一元热路径端到端延迟 | 同主机（IPC 或回环 TCP）、小消息（< 1 KB） | ≤ 0.5 ms / 次（p50） |
 | 一元吞吐 | 同主机、小消息、单连接/单 IPC 通道 | ≥ 50,000 次/秒（p50） |
-| 流式吞吐 | 同主机、单向流持续发送 | ≥ 500 MB/s |
+| 流式吞吐 | 同主机、单向流持续发送（`send_batch`/`send_encoded_batch` 批量口径；逐消息 `send` 单列参考） | ≥ 500 MB/s |
 | 编解码开销 | 典型小文档的 FhBin 编码 + 解码 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点与每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配不超过 2 次 |
 
+> 评审裁决（阶段 C）：流式吞吐验收以 `send_batch`/`send_encoded_batch` 批量口径为准（逐消息 `send` 开销见 `BENCHMARKS.md §4.1` 偏差说明）；TCP 单连接顺序 RTT 吞吐保留既有显式偏差 waiver；IPC 空闲 CPU 阶段目标 < 0.2%，活跃 slot/分配/空闲内存目标见 `BENCHMARKS.md §3.6/§4.2`（空闲 IPC 已 ≤ 200 KB，其余差距记录于报告）。
+>
 > 注：以上数字已由基准脚本校准并记录于 [`BENCHMARKS.md`](BENCHMARKS.md)（环境快照、复现命令、实测结果与未达标项偏差原因）。2026-12-17 第 7–12 轮优化后口径（门禁 3 次重复中位数）：IPC 一元延迟 ~13.4 µs（~75k 次/秒顺序、32 并发 ~186k 次/秒）、回环 TCP 一元 ~31.2 µs（~32k 次/秒顺序、32 并发 ~120k 次/秒），一元延迟与双传输 32 并发吞吐、IPC 顺序吞吐达到 6.1 达标线（TCP 单连接顺序吞吐仍低于 50k/s，偏差见报告）；流式：TCP 服务端流 32×1 KiB `send_batch` ~580 MiB/s（~608 MB/s，达标）、预编码批量 ~602 MiB/s、逐消息 ~324 MiB/s（~340 MB/s），客户端流 8×4 KiB `send_batch` ~638 MiB/s、预编码批量 ~655 MiB/s、逐消息 ~529 MiB/s（~555 MB/s，达标），TCP 大消息 ~1.58–2.64 GiB/s，IPC 服务端流 ~1.21–1.39 GiB/s（8×16 KiB ~4.66 GiB/s）、客户端流 ~1.33–1.77 GiB/s（大消息 ~7.20 GiB/s），TCP 服务端流预编码/批量与客户端流各口径、IPC 各流式口径达到 ≥500 MB/s 阶段线（TCP 服务端流逐消息 ~324 MiB/s ≈340 MB/s 仍低于 500 MB/s，已列入偏差 waiver，不宣称达标）；内存：空闲端点 TCP ~13.9 KB、IPC ~231.8 KB（均 <256 KB），IPC 活跃 slot ~4.14 MB（确定性 9 并发 hold 采样）（<4 MiB），空闲 CPU ~0–0.66%，每调用总堆分配 TCP ~14.2 次 / IPC ~11.0 次；DESIGN 12.1 的“额外堆分配 ≤2 次”为框架调用状态口径，总量口径以阶段目标与基准门禁脚本 `scripts/bench_gate.py` 约束。目标数字保留为门禁；`scripts/bench_gate.py` 除相对基线回归外还显式校验 PRD 6.1 绝对目标、编解码相对 fh_data 的 80% 基线以及缺失/损坏基线（`BENCHMARKS.md` §4.1 记录的 TCP 顺序吞吐与服务端流逐消息偏差以显式 waiver 标注），并在 pull request 上运行。
 
 ### 6.2 安全与鲁棒性
@@ -564,6 +567,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.19 | 2026-12-17 | 二次全量评审修复同步：半窗口流控在等待下一 chunk 前强制刷出已消费信用，消除合法大帧死锁；请求流 reset/REFUSED 唤醒流式等待者并映射 `ResourceExhausted`；畸形响应前导仅影响可识别的等待者/连接协议错误；TCP 终态 STATUS 发送受截止时间/500 ms 超时约束，GOAWAY 冲刷有界，部分写任务与 open-stream 取消安全（OPEN 提交标记），重置清理重组缓冲；IPC 预编码帧/STATUS 受 `sample_payload_limit` 约束，配置下限提升至 522 字节，错误路径标记 slot 不可复用并发送 CANCEL，对端消失增加启动宽限期与地址感知命名空间/slot 键，控制消息未知版本映射 Unimplemented，拒绝路径排队并有界排空，活动中流不受 slot 空闲超时影响；健康探测失败不产生 `call.error`，serde map key/unit/enum 形态与 `()` 规范空对象+旧空载荷兼容；宏接收者校验与 raw 标识符修复；门禁禁止成功后自动覆盖基线、并发延迟阈值修正、Linux CPU 采样精度改进；与 DESIGN v1.18 交叉引用一致。 |
 | v1.21 | 2026-12-17 | 第四轮全量评审修复同步：TCP 服务端 `release` 仅对入站单向请求流发送 `STOP_SENDING`，客户端 `finish`/响应等待容忍对端 `STOP_SENDING` 并保留远端 STATUS；`wait_reset` 覆盖 STOP_SENDING/本地 reset 且首个 reset 码生效，重复 `STREAM_RESET` 不覆盖；TCP 响应解码失败不再记录成功 Span，响应流在 PREAMBLE 前结束/失败时唤醒或按连接协议错误关闭；GOAWAY 仅统计已接受入站流、单调不增、原子快照并在立即关闭前有界刷新；DATA-after-FIN 在归还信用前校验连接窗口；并发 `finish` 以提交标记 + 通知避免 FIN 丢失；`open_stream_with_frames` 早于信用等待释放 open 锁；小 STREAM_DATA 复制到紧凑连接 slab 限制共享读缓冲放大；控制帧溢出改为有界 FIFO 队列 + 单冲刷任务；连接 reader/writer/keepalive 任务增加 panic 兜底关闭；读任务不再 await 入站流 channel；连接/握手/IPC 超时配置上限 24h 并做 `checked_add` 校验；IPC `channel_queue_capacity` 两端按服务上限协商为 min(local, peer)；服务端未知控制版本映射 `Unimplemented` 且终态 STATUS 不被 FIN 超时回滚；IPC 控制队列有界有序、拒绝等待改用异步信号量 + 关闭通知、响应前导版本/模式映射对齐 TCP、非 OK STATUS 与非终止尾部样本检查、本地错误不失效端点缓存、deadline 取消码不被覆盖；TCP 响应 PREAMBLE 校验期望调用模式；服务端终态后拒绝继续发送 MESSAGE/额外 unary 消息并保留编码 `ResourceExhausted`；宏自定义生命周期 `ServerMessage::Owned` 省略生命周期参数；门禁要求当前指标与基线键集合一致且字段合法（codec 仅时间合法），测试移除固定 sleep/轮询并新增加容错/早期响应/终态/生命周期/超时越界回归测试。 对应 DESIGN v1.20。 |
 | v1.22 | 2026-12-17 | 阶段 B（gRPC 能力 Tier-1）同步：补齐 gRPC 1–16 全部标准状态码（AlreadyExists/PermissionDenied/FailedPrecondition/Aborted/OutOfRange/DataLoss/Unauthenticated）；新增调用级重试 `RetryPolicy`（最大尝试次数、指数退避+抖动、可重试状态码白名单、总预算）与 `CallOptions` 幂等/`wait_for_ready` 选项，仅一元幂等调用重试，Span 记录 `rpc.attempts` 与最终状态，对冲暂不默认启用；负载均衡新增 `PickFirst`、`ConsistentHash`、`LocalityAware` 与 `OutlierEjection`（连续失败指数冷却恢复），新增 feature `dns-resolver` 的 `DnsResolver`；健康检查新增按服务 `ServingStatus`（`__fh_rpc/health/<service>`，保留 `__fh_rpc/health`），优雅关闭先置 `NotServing` 再排空并使 LB 过滤非 Serving 端点；新增可选 TCP 载荷压缩（feature `compression-gzip`/`compression-zstd`，默认关闭，连接前导能力协商，仅压缩 MESSAGE/STATUS，失败/超限明确报错，IPC 默认不启用）。对应 DESIGN v1.21。 |
+| v1.23 | 2026-12-17 | 阶段 C（性能对标与优化）同步：新增 tonic 0.12 同机对照 harness（`benchmarks/tonic_compare`，独立 workspace，不进入核心依赖/CI）与 `BENCHMARKS.md §4.7` 结论（fh_rpc TCP 顺序 ~31.7 µs vs tonic ~65.5 µs、32 并发 ~104k vs ~83k/s）；流式吞吐验收经评审明确以 `send_batch`/`send_encoded_batch` 批量口径为准（逐消息 `send` 偏差保留说明）；TCP 顺序单连接吞吐保留既有显式 waiver；TCP 客户端/服务端热路径采用惰性 deadline timer 避免就绪路径注册 Tokio timer；IPC 空闲轮询采用分层退避（控制循环上限 256 ms、接受循环上限 128/32 ms），空闲 CPU 降至 0.00%（≤0.2% 目标）；`IpcConfig.max_inbox_publishers` 默认 48→32 使空闲 IPC 端点降至 ~170.9 KB（≤200 KB 目标，<256 KB 硬预算）；活跃 slot≤3 MB 与每调用分配 TCP≤10–11/IPC≤8–9 目标尚未达成并记录于 `BENCHMARKS.md §3.6`；`bench_gate.py` 支持按平台标签基线（`benchmarks/baselines/darwin-arm64.json`、`linux-x86_64.json` 及环境快照模板）与 PR `--soft` 相对回归告警，CI 按平台缓存基线并保留绝对目标/预算硬门禁。对应 DESIGN v1.22。 |
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

@@ -10,6 +10,14 @@
 
 ## [未发布]
 
+### 阶段 C：性能对标与优化（PRD v1.23、DESIGN v1.22，2026-12-17）
+
+- **C1 tonic 对照基准**：新增独立 `benchmarks/tonic_compare`（tonic 0.12 + prost 0.13，独立 `[workspace]`，不进入核心依赖/CI），同机回环空载荷一元对照：tonic 顺序 ~65.5 µs（~15.3k 次/秒）、32 并发 ~83.0k 次/秒；fh_rpc 同轮 TCP 顺序 ~31.7 µs（~31.5k）/32 并发 ~104.1k，IPC 顺序 ~14.7 µs（~68k）/32 并发 ~171k，结论记录于 `BENCHMARKS.md §4.7`。
+- **C2 TCP 写路径与热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），保留既有单帧直写/分散写/批量写；PRD 6.1 流式吞吐经评审明确采用 `send_batch`/`send_encoded_batch` 批量口径（逐消息偏差保留 waiver），TCP 单连接顺序吞吐保留既有显式 waiver（当前 ~31–34 µs / ~30–31k/s，低于 20 µs/50k 目标，报告记录偏差）。
+- **C3 IPC 事件驱动评估与退避**：评估 iceoryx2 `Listener`/`WaitSet` 代价后采用分层指数退避（控制循环上限 256 ms、槽位接受 128 ms、接受循环 32/100 ms）保持短活跃窗口与退出检测；`alloc_probe` 空闲 IPC CPU 实测 **0.00%**（≤0.2% 目标），IPC 集成测试全部通过。
+- **C4 内存与分配余量**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点 ~231.9→161.7 KB（≤200 KB 目标，<256 KB 硬预算）；客户端选端点热路径去除临时 Vec/Arc 分配，每调用总分配保持 TCP 14.63 / IPC 12.04（硬预算 TCP≤15/IPC≤20 未放宽）；活跃 slot ~4.06–4.15 MB（≤4 MiB 门禁）与 TCP≤10–11/IPC≤8–9 结构性目标未达成，原因与后续方向记录于 `BENCHMARKS.md §3.6`。
+- **C5 跨平台基线**：`scripts/bench_gate.py` 支持 `benchmarks/baselines/<platform>.json` 解析（新增 `darwin-arm64` 基线、`linux-x86_64` 种子与环境快照模板 README）；CI 按 runner 平台缓存种子基线，PR 使用 `--soft` 对相对基线回归输出告警，主干/定时任务与绝对目标/预算/编解码比例保持硬门禁。
+
 ### 阶段 B：gRPC 能力 Tier-1（PRD v1.22、DESIGN v1.21，2026-12-17）
 
 - **完整状态码（WP-B1）**：`StatusCode` 补齐 gRPC 标准码 `AlreadyExists(6)`、`PermissionDenied(7)`、`FailedPrecondition(9)`、`Aborted(10)`、`OutOfRange(11)`、`DataLoss(15)`、`Unauthenticated(16)`，同步 `from_u32`/`raw_code`/名称/双传输 STATUS 与 PRD/README 状态码表；单测与集成测试覆盖全部 17 个标准码及未知码保留。

@@ -81,7 +81,7 @@ pub struct IpcConfig {
     pub namespace: String,
     pub max_concurrent_channels: usize,
     /// Maximum concurrent client inbox publishers (bounded discovery
-    /// connection table; default 48 keeps idle heap under 256 KiB).
+    /// connection table; default 32 keeps idle heap under 200 KiB).
     pub max_inbox_publishers: usize,
     pub channel_queue_capacity: usize,
     /// Maximum concurrently borrowed shared-memory samples per channel
@@ -98,7 +98,7 @@ impl Default for IpcConfig {
             enabled: true,
             namespace: "fh_rpc".into(),
             max_concurrent_channels: 256,
-            max_inbox_publishers: 48,
+            max_inbox_publishers: 32,
             channel_queue_capacity: 64,
             max_borrowed_samples: 16,
             channel_idle_timeout: Duration::from_secs(30),

@@ -373,11 +373,15 @@ pub(crate) async fn interruptible<T, F>(state: &Arc<CallState>, fut: F) -> Resul
 where
     F: Future<Output = Result<T, RpcError>>,
 {
+    state.check_interrupt()?;
     tokio::pin!(fut);
     tokio::select! {
         biased;
+        res = &mut fut => {
+            state.check_interrupt()?;
+            res
+        }
         err = state.wait_interrupt() => Err(err),
-        res = &mut fut => res,
     }
 }
 

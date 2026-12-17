@@ -760,10 +760,16 @@ impl ServerCall {
                     tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(500))
                 };
                 let res = match deadline {
-                    Some(limit) => match tokio::time::timeout_at(limit, send_fut).await {
-                        Ok(r) => r,
-                        Err(_) => Err(RpcError::deadline_exceeded()),
-                    },
+                    Some(limit) => {
+                        tokio::pin!(send_fut);
+                        tokio::select! {
+                            biased;
+                            r = &mut send_fut => r,
+                            _ = async {
+                                tokio::time::sleep_until(limit).await;
+                            } => Err(RpcError::deadline_exceeded()),
+                        }
+                    }
                     None => send_fut.await,
                 };
                 if res.is_ok() {

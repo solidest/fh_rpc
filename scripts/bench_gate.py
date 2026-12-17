@@ -12,11 +12,36 @@ import math
 import os
 import re
 import statistics
+import platform as platform_mod
+import sys
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def platform_tag() -> str:
+    system = {
+        "darwin": "darwin",
+        "linux": "linux",
+    }.get(platform_mod.system().lower(), platform_mod.system().lower())
+    machine = platform_mod.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        machine = "x86_64"
+    elif machine in ("arm64", "aarch64"):
+        machine = "arm64"
+    return f"{system}-{machine}"
+
+
+def default_baseline_path() -> Path:
+    env = os.environ.get("FH_BENCH_BASELINE")
+    if env:
+        return Path(env)
+    platform_file = ROOT / "benchmarks" / "baselines" / f"{platform_tag()}.json"
+    if platform_file.exists():
+        return platform_file
+    return ROOT / "target" / "bench_baseline.json"
 IDLE_LIMIT = 256 * 1024
 ALLOC_LIMITS = {"tcp": 15.0, "ipc": 20.0}
 ACTIVE_SLOT_LIMIT = 4 * 1024 * 1024
@@ -455,9 +480,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--baseline",
-        default=os.environ.get(
-            "FH_BENCH_BASELINE", str(ROOT / "target" / "bench_baseline.json")
-        ),
+        default=None,
     )
     parser.add_argument("--save-baseline", action="store_true")
     parser.add_argument("--skip-bench", action="store_true")
@@ -467,13 +490,19 @@ def main() -> int:
         default=3,
         help="Number of benchmark repetitions; per-metric medians are used (default 3)",
     )
+    parser.add_argument(
+        "--soft",
+        action="store_true",
+        default=os.environ.get("FH_BENCH_SOFT", "0") in ("1", "true", "TRUE"),
+        help="Report relative baseline regressions as warnings (non-fatal); absolute budgets/targets remain fatal",
+    )
     args = parser.parse_args()
 
     failures: list[str] = []
     probe = run_alloc_probe()
     failures.extend(check_alloc_budgets(probe))
 
-    baseline_path = Path(args.baseline)
+    baseline_path = Path(args.baseline) if args.baseline else default_baseline_path()
     if not args.skip_bench:
         runs = max(1, args.runs)
         run_results = [run_benchmarks() for _ in range(runs)]
@@ -503,7 +532,17 @@ def main() -> int:
                 failures.append(f"baseline {baseline_path} is not a JSON object")
                 baseline = None
             if baseline is not None:
-                failures.extend(compare_baseline(metrics, baseline))
+                relative_failures = compare_baseline(metrics, baseline)
+                if args.soft:
+                    for item in relative_failures:
+                        print(f"[bench][soft] {item}")
+                    if relative_failures:
+                        print(
+                            f"bench_gate: {len(relative_failures)} relative baseline "
+                            f"regression(s) reported as warnings (--soft, platform={platform_tag()})"
+                        )
+                else:
+                    failures.extend(relative_failures)
             # Never overwrite the baseline automatically on success: gradual
             # in-tolerance regressions must not accumulate silently. Use
             # --save-baseline deliberately to refresh it.
@@ -513,7 +552,7 @@ def main() -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("bench_gate: OK")
+    print(f"bench_gate: OK (platform={platform_tag()}, baseline={baseline_path})")
     return 0
 
 

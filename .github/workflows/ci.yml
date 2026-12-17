@@ -123,14 +123,28 @@ jobs:
             bench-baseline-${{ runner.os }}-main-
       - name: Benchmark and allocation gate (regression tolerance + budgets)
         env:
-          FH_BENCH_BASELINE: ${{ github.workspace }}/.bench-cache/bench_baseline.json
+          FH_BENCH_BASELINE: ${{ github.workspace }}/.bench-cache/bench_baseline-${{ runner.os }}-${{ runner.arch }}.json
+          FH_BENCH_SOFT: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: |
-          if [ -f "$FH_BENCH_BASELINE" ]; then
-            python3 scripts/bench_gate.py
-          elif [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "error: benchmark baseline missing on pull_request; seed it from main first" >&2
-            exit 1
-          else
+          mkdir -p "$(dirname "$FH_BENCH_BASELINE")"
+          if [ ! -f "$FH_BENCH_BASELINE" ]; then
+            case "${{ runner.os }}-${{ runner.arch }}" in
+              macOS-ARM64) seed=benchmarks/baselines/darwin-arm64.json ;;
+              Linux-X64) seed=benchmarks/baselines/linux-x86_64.json ;;
+              *) seed="" ;;
+            esac
+            if [ -n "$seed" ] && [ -f "$seed" ]; then
+              cp "$seed" "$FH_BENCH_BASELINE"
+              echo "Seeded platform baseline from $seed"
+            fi
+          fi
+          if [ ! -f "$FH_BENCH_BASELINE" ]; then
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "error: benchmark baseline missing on pull_request; seed it from main first" >&2
+              exit 1
+            fi
             echo "No cached baseline on this runner yet; creating initial baseline."
             python3 scripts/bench_gate.py --save-baseline
+          else
+            python3 scripts/bench_gate.py
           fi

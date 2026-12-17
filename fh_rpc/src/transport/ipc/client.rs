@@ -861,7 +861,7 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                             idle_backoff = Duration::from_micros(50);
                         }
                         _ = tokio::time::sleep(idle_backoff) => {
-                            idle_backoff = (idle_backoff * 2).min(Duration::from_millis(8));
+                            idle_backoff = (idle_backoff * 2).min(Duration::from_millis(256));
                         }
                     }
                 }

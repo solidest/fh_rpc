@@ -294,7 +294,7 @@ async fn accept_loop(
                 tokio::select! {
                     _ = &mut notified => break,
                     _ = tokio::time::sleep(idle_backoff) => {
-                        idle_backoff = (idle_backoff * 2).min(Duration::from_millis(2));
+                        idle_backoff = (idle_backoff * 2).min(Duration::from_millis(128));
                     }
                 }
             }
@@ -771,7 +771,7 @@ async fn wait_next_first_frame(
                     waiter.wait().await;
                 } else {
                     tokio::time::sleep(idle_backoff).await;
-                    idle_backoff = (idle_backoff * 2).min(Duration::from_millis(2));
+                    idle_backoff = (idle_backoff * 2).min(Duration::from_millis(128));
                 }
             }
             Err(_) => return None,
@@ -906,7 +906,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                             idle_backoff = Duration::from_micros(50);
                         }
                         _ = tokio::time::sleep(idle_backoff) => {
-                            idle_backoff = (idle_backoff * 2).min(Duration::from_millis(8));
+                            idle_backoff = (idle_backoff * 2).min(Duration::from_millis(256));
                         }
                     }
                 }

@@ -1,0 +1,8 @@
+syntax = "proto3";
+package echo;
+service Echo {
+  rpc Ping (Payload) returns (Payload);
+}
+message Payload {
+  bytes data = 1;
+}

@@ -1,0 +1,114 @@
+{
+  "codec/fhbin_decode": {
+    "median_ns": 68.106
+  },
+  "codec/fhbin_encode": {
+    "median_ns": 74.6
+  },
+  "codec/rpc_decode": {
+    "median_ns": 70.086
+  },
+  "codec/rpc_encode": {
+    "median_ns": 73.432
+  },
+  "stream_ipc/client_stream_8x4k": {
+    "median_ns": 25502.0,
+    "throughput": 1284946840.7808,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/client_stream_8x64k": {
+    "median_ns": 67560.0,
+    "throughput": 7760254284.5952,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/client_stream_batch_8x4k": {
+    "median_ns": 22776.0,
+    "throughput": 1438706669.9776,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/client_stream_encoded_batch_8x4k": {
+    "median_ns": 15552.0,
+    "throughput": 2107003581.2352,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/server_stream_32x1k": {
+    "median_ns": 26859.0,
+    "throughput": 1219985460.4288,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/server_stream_8x16k": {
+    "median_ns": 25956.0,
+    "throughput": 5049807798.272,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/server_stream_batch_32x1k": {
+    "median_ns": 23205.0,
+    "throughput": 1412185246.9248,
+    "throughput_unit": "B/s"
+  },
+  "stream_ipc/server_stream_encoded_batch_32x1k": {
+    "median_ns": 21586.0,
+    "throughput": 1518056190.7712,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/client_stream_8x4k": {
+    "median_ns": 56596.0,
+    "throughput": 578981724.16,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/client_stream_8x64k": {
+    "median_ns": 188970.0,
+    "throughput": 2774548873.216,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/client_stream_batch_8x4k": {
+    "median_ns": 58124.0,
+    "throughput": 563756400.64,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/client_stream_encoded_batch_8x4k": {
+    "median_ns": 57532.0,
+    "throughput": 569565511.68,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/server_stream_32x1k": {
+    "median_ns": 102390.0,
+    "throughput": 320046366.72,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/server_stream_8x16k": {
+    "median_ns": 95720.0,
+    "throughput": 1369342948.1472,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/server_stream_batch_32x1k": {
+    "median_ns": 63019.0,
+    "throughput": 519967866.88,
+    "throughput_unit": "B/s"
+  },
+  "stream_tcp/server_stream_encoded_batch_32x1k": {
+    "median_ns": 61073.0,
+    "throughput": 536535367.68,
+    "throughput_unit": "B/s"
+  },
+  "unary_ipc/echo_small_message": {
+    "median_ns": 14524.0,
+    "throughput": 68850.0,
+    "throughput_unit": "elem/s"
+  },
+  "unary_ipc/echo_small_message_32_concurrent": {
+    "median_ns": 187840.0,
+    "throughput": 170360.0,
+    "throughput_unit": "elem/s"
+  },
+  "unary_tcp/echo_small_message": {
+    "median_ns": 32279.000000000004,
+    "throughput": 30980.0,
+    "throughput_unit": "elem/s"
+  },
+  "unary_tcp/echo_small_message_32_concurrent": {
+    "median_ns": 305480.0,
+    "throughput": 104750.0,
+    "throughput_unit": "elem/s"
+  }
+}

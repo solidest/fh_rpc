@@ -38,22 +38,23 @@ pub(crate) async fn run_dispatch(
     cancel: impl Future<Output = ()>,
     deadline: Option<tokio::time::Instant>,
 ) -> DispatchOutcome {
+    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        return DispatchOutcome::Deadline;
+    }
     let mut guarded = CatchUnwind(fut);
     tokio::pin!(cancel);
-    let deadline_fut = async {
-        match deadline {
-            Some(d) => tokio::time::sleep_until(d).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(deadline_fut);
     tokio::select! {
         biased;
-        _ = &mut deadline_fut => DispatchOutcome::Deadline,
-        _ = &mut cancel => DispatchOutcome::Cancelled,
         res = &mut guarded => match res {
             Ok(()) => DispatchOutcome::Done,
             Err(()) => DispatchOutcome::Panicked,
         },
+        _ = &mut cancel => DispatchOutcome::Cancelled,
+        _ = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => DispatchOutcome::Deadline,
     }
 }
