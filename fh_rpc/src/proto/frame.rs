@@ -100,7 +100,9 @@ impl FrameHeader {
         let ty = FrameType::from_u8(self.ty).ok_or(ProtoError::UnknownFrameType(self.ty))?;
         match ty {
             FrameType::Preamble => {
-                if self.flags & !0x03 != 0 {
+                // PREAMBLE feature bits live in the payload flags byte; the
+                // stream-frame header flags for PREAMBLE are reserved (0).
+                if self.flags != 0 {
                     return Err(ProtoError::InvalidFlags(self.flags));
                 }
                 if self.len as usize > MAX_PREAMBLE_LEN {
@@ -277,7 +279,7 @@ mod tests {
         assert!(Frame::decode(&h, &FrameLimits::default()).is_ok());
         h[0] = 0x02;
         assert!(Frame::decode(&h, &FrameLimits::default()).is_ok());
-        // Preamble only allows HAS_METHOD/TRACE_CONTEXT bits, not 0x04.
+        // PREAMBLE stream-frame header flags are reserved and must be zero.
         h[0] = 0x00;
         h[1] = 0x04;
         assert_eq!(

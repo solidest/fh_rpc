@@ -493,16 +493,35 @@ impl ClientInner {
     }
 }
 
-async fn close_endpoint_entry(entry: &EndpointEntry, reason: &'static str, clear_pending: bool) {
+async fn close_endpoint_entry(
+    entry: &Arc<EndpointEntry>,
+    reason: &'static str,
+    clear_pending: bool,
+) {
     entry.retire();
-    {
-        let mut guard = entry.tcp_conn.lock().await;
+    // Never block close() waiting for an in-progress TCP connect/handshake;
+    // get_tcp_client selects on the client-close notification and rechecks the
+    // retired flag after connecting. If the lock is momentarily held, finish
+    // the Ready-connection teardown on a detached cleanup task so close()
+    // returns promptly without leaving an old socket alive.
+    if let Ok(mut guard) = entry.tcp_conn.try_lock() {
         if let endpoint::EndpointConnState::Ready(conn) = &*guard {
             conn.close(
                 RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(reason),
             );
         }
         *guard = endpoint::EndpointConnState::Idle;
+    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let entry = Arc::clone(entry);
+        handle.spawn(async move {
+            let mut guard = entry.tcp_conn.lock().await;
+            if let endpoint::EndpointConnState::Ready(conn) = &*guard {
+                conn.close(
+                    RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(reason),
+                );
+            }
+            *guard = endpoint::EndpointConnState::Idle;
+        });
     }
     if clear_pending {
         let drained: Vec<_> = {
@@ -768,6 +787,7 @@ fn wait_for_ready_retry_allowed(
     opts: &CallOptions,
     err: &RpcError,
     attempt: u32,
+    streaming: bool,
 ) -> bool {
     if !opts.wait_for_ready
         || err.code() != StatusCode::Unavailable
@@ -781,11 +801,13 @@ fn wait_for_ready_retry_allowed(
             return false;
         }
     }
-    if opts.idempotent {
+    // Streaming calls are never replayed once any request bytes may have
+    // reached the server, even when marked idempotent. Unary idempotent calls
+    // retain wait_for_ready replay on transport Unavailable; other calls may
+    // only retry failures that happened before request bytes left the client.
+    if !streaming && opts.idempotent {
         return true;
     }
-    // For non-idempotent calls wait_for_ready may only retry failures that
-    // happened before any request bytes could have reached a handler.
     let _ = entry;
     err.is_pre_send()
 }
@@ -1026,8 +1048,14 @@ impl ClientHandle {
                 && attempts_left
                 && err.origin() != Origin::Local
                 && policy.as_ref().is_some_and(|p| p.should_retry(&err));
-            let wait_retry =
-                wait_for_ready_retry_allowed(&self.inner, entry.as_ref(), &opts, &err, attempt);
+            let wait_retry = wait_for_ready_retry_allowed(
+                &self.inner,
+                entry.as_ref(),
+                &opts,
+                &err,
+                attempt,
+                false,
+            );
             let can_retry = policy_retry || wait_retry;
             if !can_retry || self.inner.closed.load(Ordering::Acquire) {
                 return Err(err);
@@ -1154,7 +1182,7 @@ impl ClientHandle {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt, true) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1169,8 +1197,14 @@ impl ClientHandle {
                         .config
                         .load_balancer
                         .on_local_error(&entry, token);
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
-                    {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &err,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1222,7 +1256,14 @@ impl ClientHandle {
             match result {
                 Ok(raw) => return Ok(ResponseStream::new(raw)),
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &e,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1271,7 +1312,7 @@ impl ClientHandle {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt, true) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1286,8 +1327,14 @@ impl ClientHandle {
                         .config
                         .load_balancer
                         .on_local_error(&entry, token);
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
-                    {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &err,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1331,7 +1378,14 @@ impl ClientHandle {
             match result {
                 Ok(raw) => return Ok(ClientStreamCall::new(raw)),
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &e,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1380,7 +1434,7 @@ impl ClientHandle {
             {
                 Ok(v) => v,
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(&self.inner, None, &opts, &e, attempt, true) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1395,8 +1449,14 @@ impl ClientHandle {
                         .config
                         .load_balancer
                         .on_local_error(&entry, token);
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &err, attempt)
-                    {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &err,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -1432,7 +1492,14 @@ impl ClientHandle {
             match result {
                 Ok(raw) => return Ok(BidiCall::new(raw)),
                 Err(e) => {
-                    if wait_for_ready_retry_allowed(&self.inner, Some(&entry), &opts, &e, attempt) {
+                    if wait_for_ready_retry_allowed(
+                        &self.inner,
+                        Some(&entry),
+                        &opts,
+                        &e,
+                        attempt,
+                        true,
+                    ) {
                         ready_retry_delay(&self.inner, &opts, attempt, deadline).await?;
                         attempt = attempt.saturating_add(1);
                         continue;

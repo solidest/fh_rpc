@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.28）、`docs/DESIGN.md`（v1.27）、`docs/BENCHMARKS.md`（6.18）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.29）、`docs/DESIGN.md`（v1.28）、`docs/BENCHMARKS.md`（6.19）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |
@@ -30,7 +30,7 @@
 | G2（已解决：阶段 A `decode_alloc` 测试） | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
 | G3（已解决：阶段 A trybuild 反例，阶段 D/E 扩充） | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
 | G4（已解决：阶段 A 补齐 LICENSE 文件） | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
-| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.18 当前口径同步） | WP-A3 |
+| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.19 当前口径同步） | WP-A3 |
 
 ### 1.3 对标 gRPC 的能力差距（规划时点；阶段 B–E 已完成全部对应工作包并同步 PRD/DESIGN）
 
@@ -82,7 +82,7 @@
 | WP-C1 | 建立与 gRPC Rust（tonic）的对照基准 | 同机同负载：一元 P50/P99 延迟与吞吐（顺序/32 并发）、1 KiB/64 KiB 流式吞吐、CPU 与内存；输出对照脚本与 `BENCHMARKS.md` 章节；明确 fh_rpc IPC 与 TCP 相对 gRPC 的定位结论 |
 | WP-C2 | TCP 写路径与一元热路径优化 | 实现连接级写批处理（group commit：短窗口聚合多流/多调用帧，`writev` 一次写出，`send()` 仍等待批次完成）；一元路径 profiling 后减少任务跳转/通道唤醒；验证不破坏取消安全、背压与部分写回归 | TCP 顺序一元 ≤ 20 µs / ≥ 50k/s；TCP 服务端流 32×1 KiB 逐消息 ≥ 500 MB/s（或经 PRD 评审明确将 `send_batch` 定为该口径并更新验收表）；bench gate 无回归 |
 | WP-C3 | IPC 事件驱动化 | 评估 iceoryx2 `Listener`/`WaitSet` 替代 1 ms 活跃轮询（或分层退避）；保持跨进程退出检测时延（~0.3 s 映射 `Unavailable`） | IPC 空闲 CPU < 0.2%；空闲/退出检测集成测试通过 |
-| WP-C4 | 内存与分配余量优化 | 优化 IPC 活跃 slot（当前 ~4.149 MB，门禁上限 4 MiB，余量约 1.2%）与空闲端点（当前 IPC ~171.5 KB，上限 256 KB）：slot 常驻复用小对象、惰性初始化、共享 inbox/发现端点评估；改善每调用总分配 | 目标：空闲 IPC ≤ 200 KB；活跃 slot ≤ 3 MB（或门禁保留 ≥20% 余量）；每调用总分配 TCP ≤ 10–11 次、IPC ≤ 8–9 次；硬预算不放宽 |
+| WP-C4 | 内存与分配余量优化 | 优化 IPC 活跃 slot（当前 ~4.150 MB，门禁上限 4 MiB，余量约 1.2%）与空闲端点（当前 IPC ~171.6 KB，上限 256 KB）：slot 常驻复用小对象、惰性初始化、共享 inbox/发现端点评估；改善每调用总分配 | 目标：空闲 IPC ≤ 200 KB；活跃 slot ≤ 3 MB（或门禁保留 ≥20% 余量）；每调用总分配 TCP ≤ 10–11 次、IPC ≤ 8–9 次；硬预算不放宽 |
 | WP-C5 | 跨平台基准基线 | 引入 Linux x86_64 专用基准 runner 与按平台区分的基线文件；PR 使用软告警、定时/主干使用硬门禁；记录环境快照模板 | 至少 Darwin arm64 与 Linux x86_64 双基线；CI 报告可按平台复现比较 |
 
 **阶段 C 退出标准**：对照报告完成；PRD 6.1 所有指标达标或经评审确认偏差口径；bench gate 在双平台基线稳定通过。

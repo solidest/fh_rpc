@@ -10,6 +10,15 @@
 
 ## [1.0.0-rc.1] - 2026-12-17
 
+### 第八轮全量评审 25 项整改（PRD v1.29、DESIGN v1.28，2026-12-18）
+
+- **压缩与内存预算**：解压计划区分解码 workspace 与声明输出（zstd 已知内容大小一次解码，未知大小流式解码并计入 `DCtx`+窗口+`window + 3×min(window,128 KiB)`），按法律最小配置 `conn_recv_window=128 KiB`/`stream_recv_window=64 KiB` 正确放行 gzip/zstd；解压输入、workspace 与实际输出容量通过 RAII `DecompressionSession` 预占/收缩/释放，连接读任务增加预算门控，已缓冲线上字节、读缓冲容量与在途解压预留之和不超过连接窗口，防止输出与线上窗口叠加；`append_bounded` 对精确 16 KiB 分块几何扩容消除 O(N²) 重分配；gzip 严格拒绝截断、多 member 与尾随垃圾，zstd 严格单帧遍历拒绝尾随/串联/保留头位/保留块类型，窗口超限仅按 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge`；压缩 fuzz 覆盖多档输出上限。
+- **响应流与协议严格性**：响应流在 PREAMBLE 前收到 RESET 仅隔离该逻辑流并唤醒/清理对应调用，不关闭共享 TCP 连接，且保留已收前导；响应 PREAMBLE 禁止携带方法名；PREAMBLE 流内帧头 flags 统一为 0（能力位位于载荷 flags），超长 PREAMBLE 统一 `PreambleTooLarge`；`reset_code_for_status` 作为 `#[deprecated]` 兼容 API 恢复并委托 `reset_code_for_error`；`ResourceExhausted` 统一映射 `REFUSED`，IPC 终态失败不再重复发送 `STOP_SENDING` + `FIN`，一元响应最多一条 MESSAGE。
+- **IPC 生命周期与隔离**：slot 归还/清理/代际与运行时关闭在池锁内校验，setup 在 await 前捕获代际，活跃调用注册与关闭原子竞争修复；未知控制信封版本错误优先于关闭态映射 `Unimplemented`；陈旧 `ServerCall` 克隆发现调用已失活即停止读取；拒绝等待队列满时异步等待而不丢弃 discovery；预编码批量发送容忍 early FIN 并保留排队 STATUS；`Client::close` 可及时中断 IPC 建立/发送重试与 TCP 建连/握手（取消发送变体 + `try_lock` 关闭端点），不等连接锁；本地取消/超时不触发 `invalidate_endpoint` 清空池。
+- **Mux/LB/重试/宏**：大载荷分片发送改为有界批次流式 flush（≤64 帧/1 MiB，不预分配无界 `Vec<MuxFrame>`）；非幂等调用的快速写路径正确标记 pre-send；`OutlierEjection` 转发真实令牌给内层并限制移除墓碑 4096；一元幂等或所有 pre-send 可 `wait_for_ready`，流式仅 pre-send 重试启动（不重放已发请求）；宏显式拒绝方法级类型/常量泛型并新增 try-pass/fail UI 用例。 
+- **扩展层（`fh_rpc_ext`）**：断路器窗口用 `retain` 清理所有过期样本并按时间戳有界淘汰，修正失败标记反相；`RateLimiter` 统一 tokio 时钟支持暂停时间，对高速率等待施加 1µs 最小退避避免空转；在途 future drop 记中性并释放半开槽；并发准入失败退还已消耗速率令牌。
+- **测试与文档**：`TestTcpProxy` 稳定代理替换重连/负载均衡/`wait_for_ready` 的 bind-drop 端口竞态并加入确定性连接尝试计数与退避断言；测试服务慢调用/慢流改用可控门控，移除真实 sleep；新增严格压缩、预算、协议重置、扩展虚拟时钟/乱序窗口回归测试；`COVERAGE.md` 修正 Lines/Regions 列颠倒（行 77.44%/函数 77.05%/区域 76.74%），同步 DESIGN PREAMBLE/STOP_SENDING/生命周期/预发送字段/压缩/覆盖率、PRD wait_for_ready 与压缩要求、COOKBOOK 断路器语义、DEV_PLAN 与 BENCHMARKS 4.2 口径。
+
 ### 第七轮全量评审 22 项整改（PRD v1.28、DESIGN v1.27，2026-12-17）
 
 - **IPC 信用/拒绝/关闭**：`IpcControlState::wait_cancel_or_fin` 使远端 FIN 唤醒被请求信用阻塞的发送者；server-stream 发送失败且收到 FIN 时继续读取已排队 STATUS，client-stream/bidi 遇到 early FIN 将发送错误延迟到终态读取；拒绝等待队列有界且不丢弃 discovery、排空在客户端发布者退出后立即结束；`Client::close` 通过活跃调用表取消在途 IPC 调用、发送 CANCEL 并唤醒等待；IPC slot 携带端点代际，resolver 移除/清理后 in-flight 调用不再把 slot 写回池；STATUS 后迟到样本会退休旧 slot 而不是误报下一次调用。

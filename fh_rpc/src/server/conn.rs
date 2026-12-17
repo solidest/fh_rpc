@@ -144,11 +144,10 @@ fn response_preamble_frame(
 ) -> Result<Bytes, RpcError> {
     let remaining = deadline.map(remaining_ms_ceil).unwrap_or(u64::MAX);
     let pre = Preamble::response(mode, call_id, remaining, None);
-    let flags = pre.flags;
     let payload = pre
         .encode()
         .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
-    let frame = Frame::preamble(flags, Bytes::from(payload))
+    let frame = Frame::preamble(0, Bytes::from(payload))
         .encode()
         .map_err(|e| RpcError::local_message(StatusCode::Internal, format!("{e}")))?;
     Ok(Bytes::from(frame))
@@ -179,8 +178,7 @@ async fn handle_unimplemented(
                 trace_context: None,
             };
             if let Ok(encoded) = pre.encode() {
-                let flags = if pre.trace_context.is_some() { 0x02 } else { 0 };
-                if let Ok(frame) = Frame::preamble(flags, Bytes::from(encoded)).encode() {
+                if let Ok(frame) = Frame::preamble(0, Bytes::from(encoded)).encode() {
                     let _ = tokio::time::timeout(
                         std::time::Duration::from_millis(500),
                         response.send_bytes(Bytes::from(frame)),

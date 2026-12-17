@@ -14,6 +14,9 @@ macro_rules! timeout_test {
     };
 }
 
+mod common;
+use common::TestTcpProxy;
+
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
@@ -243,15 +246,14 @@ async fn retry_success_exhaustion_non_idempotent_and_budget() {
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_for_ready_survives_unavailable_until_server_starts() {
-    let svc = Arc::new(StageSvc::default());
-    let (server, addr) = start_server(Arc::clone(&svc)).await;
-    server.shutdown().await;
-
+    // A stable proxy keeps the endpoint address fixed while the backend is
+    // absent, avoiding ephemeral bind/drop port races.
+    let proxy = TestTcpProxy::bind().await;
     let mut ccfg = ClientConfig::default();
-    ccfg.backoff.base = Duration::from_millis(10);
-    ccfg.backoff.max = Duration::from_millis(50);
+    ccfg.backoff.base = Duration::from_millis(5);
+    ccfg.backoff.max = Duration::from_millis(20);
     ccfg.backoff.jitter = 0.0;
-    let client = start_client(addr, ccfg).await;
+    let client = start_client(proxy.addr, ccfg).await;
     let handle = client.handle();
     let req = handle.encode_request(&20i64).unwrap();
     let call = tokio::spawn(async move {
@@ -263,10 +265,15 @@ async fn wait_for_ready_survives_unavailable_until_server_starts() {
             )
             .await
     });
-    wait_duration(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(2), proxy.wait_attempts(1))
+        .await
+        .expect("wait_for_ready made no initial connection attempt");
     let svc2 = Arc::new(StageSvc::default());
-    let mut server2 = Server::bind(addr, ServerConfig::default()).await.unwrap();
+    let mut server2 = Server::bind("127.0.0.1:0".parse().unwrap(), ServerConfig::default())
+        .await
+        .unwrap();
     register_stage(&mut server2, Arc::clone(&svc2));
+    proxy.route_to(server2.local_addr());
     let out = tokio::time::timeout(Duration::from_secs(3), call)
         .await
         .expect("wait_for_ready call hung")
@@ -274,8 +281,10 @@ async fn wait_for_ready_survives_unavailable_until_server_starts() {
         .unwrap();
     assert_eq!(out, 21);
     assert_eq!(svc2.attempts.load(Ordering::SeqCst), 1);
+    assert!(proxy.attempts() >= 2, "expected a retry after backoff");
     client.close().await;
     server2.shutdown().await;
+    proxy.abort();
 }
 }
 

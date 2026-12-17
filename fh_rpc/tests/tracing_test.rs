@@ -43,7 +43,7 @@ impl TraceService for TraceSvc {
         Ok(req)
     }
     async fn delay(&self, req: i64) -> Result<i64, RpcError> {
-        tokio::time::sleep(Duration::from_millis(req.max(0) as u64)).await;
+        tokio::task::yield_now().await;
         Ok(req)
     }
     async fn flaky(&self, req: i64) -> Result<i64, RpcError> {

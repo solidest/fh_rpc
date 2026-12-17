@@ -3,10 +3,10 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.28 |
-| 文档版本 | v1.27 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.29 |
+| 文档版本 | v1.28 |
 | 状态 | 已实现同步 |
-| 日期 | 2026-12-17 |
+| 日期 | 2026-12-18 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
 
 ### 修订记录
@@ -41,6 +41,7 @@
 | v1.25 | 2026-12-17 | 第五轮全量评审 19 项整改同步：协议版本升至 `PROTOCOL_VERSION=2`（v2 起连接前导能力位协商压缩，v1 对端显式版本拒绝而非因未知 flags 误报协议错误）；解压移出连接全局锁并按接收窗口约束输出、zstd 窗口限制与编码器窗口绑定输入；IPC 拒绝 COMPRESSED 标志、低 `max_borrowed_samples=1/2` 支持、控制错误码全 u32 空间与未知码保留、迟到旧 `channel_id` 样本安全忽略、信封长度上溢校验；Mux 退休流 ID 下界校验、非法反向发送拒绝、STOP_SENDING 不中断接收、取消码随截止时间传播、STATUS 后迟到 RESET 忽略、连接句柄引用计数 Drop 自动关闭；客户端默认截止时间纳入重试总期限、wait_for_ready 仅重试发送前/传输可用性且受 max_attempts/预算约束、本地确定性错误不重试不记端点失败、OutlierEjection 失败码过滤与半开单探针、流式完成结果与 wait_for_ready、resolver 截止时间/取消与端点退役、诊断作用域与健康缓存修正、关闭与 active_calls 原子门控；宏保持接收者借用与显式生命周期独立；fuzz-support 隐藏入口与压缩 fuzz、API 快照字段/变体稳定化。对应 PRD v1.26。 |
 | v1.26 | 2026-12-17 | 第六轮全量评审 17 项整改同步：IPC 自适应借用（按实际打开服务静态 `subscriber_max_borrowed_samples` 上限复制并释放样本，覆盖流式持有 DocBuf/Message 与配置不一致）、STATUS 尾帧检测严格、远端 FIN/信用归还/queue=1 拒绝路径不死锁；响应首帧畸形/类型错误唤醒挂起调用；解压输出纳入连接级内存预算、zstd 窗口超限映射 ResourceExhausted；OutlierEjection 探针令牌+租约+旧结果隔离、端点移除清理与本地错误释放、远端响应重置被动失败；默认截止时间校验、流式重试总预算/尝试期限、关闭感知等待、选择器本地配置错误不重试；扩展韧性层有界窗口/中性计数/半开探针/令牌预算/限流时钟；reset 映射集中、响应流必须 Uni、服务端响应流保留截止时间/重置码、STATUS 编码失败兜底、STATUS 后尾帧显式 RESET、MuxStream::finish 检查 STOP_SENDING、健康检查精确匹配保留前缀、messages_sent 成功后计数、resolver 移除清理 IPC 端点池；宏 `'_` 生命周期独立展开。对应 PRD v1.27。 |
 | v1.27 | 2026-12-17 | 第七轮全量评审 22 项整改同步：IPC FIN 唤醒 `acquire_req_credit`、server-stream 发送失败继续读取排队 STATUS、拒绝等待队列与排空修正、客户端 close 取消在途调用、IPC slot 代际校验防止端点移除后回池；一元 future drop 释放 LB 探针；响应前导 RESET/未知 call_id 唤醒与取消历史隔离；解压预算合并线上字节/工作区/输入/输出容量；zstd 结构化错误码分类；reset 映射与 backoff 时长校验；扩展韧性层半开 neutral/准入 drop/record_at/窗口上限/预算令牌/就绪等待优先级；LocalityAware 令牌转发与 OutlierEjection 移除结果隔离；STOP_SENDING 生命周期语义与文档修正；宏输入生命周期计数与泛型参数顺序；API 快照纳入隐藏项、测试去竞态/墙钟断言与 CI clippy。对应 PRD v1.28。 |
+| v1.28 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压计划/预算区分 workspace 与声明输出并纳入 zstd `DCtx`+流式块窗口，读任务按连接内存预算门控防止解压输出与线上窗口叠加；zstd 严格单帧遍历与结构化错误分类、gzip 严格单 member/尾随检查、16 KiB 分块几何扩容；响应流 PREAMBLE 前 RESET 仅隔离该流；IPC 关闭/代际/slot 复用与陈旧后端隔离、未知控制版本错误优先级、拒绝等待队列不丢弃、预编码批量容忍 early FIN、本地取消不清空端点池、一元响应最多一条 MESSAGE；Mux 大帧批量流式分批不预分配无界帧向量、非幂等 fast-write pre-send 标记、OutlierEjection 令牌转发与有界墓碑；流式 `wait_for_ready` 仅重试 pre-send、宏显式拒绝方法级泛型；恢复弃用 `reset_code_for_status` 兼容 API；`fh_rpc_ext` 非单调窗口清理、tokio 虚拟时钟限流、在途 future drop 中性、准入失败退还速率令牌；PREAMBLE 流内帧头 flags 归零与错误码统一；文档/覆盖率/测试去竞态与确定性改造；对应 PRD v1.29。 |
 
 ---
 
@@ -223,7 +224,7 @@ fh_rpc/src/
 ### 3.1 状态码
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum StatusCode {
     Ok = 0,
@@ -262,6 +263,9 @@ pub struct RpcError {
     detail: Option<Bytes>,
     /// 错误来源：本地传输/本地逻辑/远端应用
     origin: Origin,
+    /// 该错误是否发生在请求尚未向端点发出之前（传输层内部标记，
+    /// 供 wait_for_ready 判断安全重试；公共访问器为 `is_pre_send()`）
+    pre_send: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +281,7 @@ pub enum Origin {
 
 设计要点：
 
-- 错误对象为轻量记录体（`code`/`raw_code`/`origin` 与两个 `Option` 指针字段；实际大小由单元测试中的 `size_of::<RpcError>()` 断言约束，目标 ≤ 64 字节），可克隆且无 `Box`/`Vec` 等独占堆分配。常见调用层错误（`DeadlineExceeded`、`Cancelled`、`Unavailable`）**不产生堆分配**；`Arc<str>` 与 `Bytes` 只在存在远端消息或应用详情时分配，克隆只增加引用计数。
+- 错误对象为轻量记录体（`code`/`raw_code`/`origin`/`pre_send` 与两个 `Option` 指针字段；实际大小由单元测试中的 `size_of::<RpcError>()` 断言约束，目标 ≤ 64 字节），可克隆且无 `Box`/`Vec` 等独占堆分配。常见调用层错误（`DeadlineExceeded`、`Cancelled`、`Unavailable`）**不产生堆分配**；`Arc<str>` 与 `Bytes` 只在存在远端消息或应用详情时分配，克隆只增加引用计数。
 - 应用层错误访问：
   ```rust
   impl RpcError {
@@ -370,10 +374,10 @@ pub trait DeviceControl {
            &self,
            req: Doc<'__fh_rpc_a>,
        ) -> impl Future<Output = Result<Doc<'__fh_rpc_a>, RpcError>> + Send;
-       fn status_stream<'__fh_rpc_a, '__fh_rpc_b>(
+       fn status_stream<'__fh_rpc_a, '__fh_rpc_a1>(
            &self,
            req: Doc<'__fh_rpc_a>,
-           tx: ResponseSink<Doc<'__fh_rpc_b>>,
+           tx: ResponseSink<Doc<'__fh_rpc_a1>>,
        ) -> impl Future<Output = Result<(), RpcError>> + Send;
    }
    ```
@@ -664,7 +668,7 @@ StreamFrameHeader:
 
 ### 6.3 PREAMBLE 帧（流前导）
 
-每条逻辑流（请求方向与响应方向各一条）的首个流内帧必须是 PREAMBLE，且只能出现一次。载荷布局：
+每条逻辑流（请求方向与响应方向各一条）的首个流内帧必须是 PREAMBLE，且只能出现一次。PREAMBLE 流内帧头（6 字节）的 `flags` 保留且必须为 `0`；`HAS_METHOD`/`TRACE_CONTEXT` 位于下方载荷偏移 3 的 `flags` 字节，不得写入流内帧头。载荷布局：
 
 | 偏移 | 大小 | 字段 | 说明 |
 |---|---|---|---|
@@ -735,7 +739,7 @@ payload = 一条完整的编码消息字节序列（默认 FhBin v2 文档；未
 - 同一响应流上 STATUS 帧不得出现多次（解析到 STATUS 后若还有数据则视为协议错误）；
 - 响应流若在 STATUS 之前被 `STREAM_FIN` 关闭（无状态直接结束），接收方映射为 `Cancelled`（流提前关闭，PRD FR-07：`Cancelled = 调用被任一方取消，或流提前关闭`）。
 
-**无状态帧时的错误归类**：对端 `STREAM_RESET` / `STOP_SENDING` 的错误码（见 6.6）映射为对应 `RpcError`；正常 `STREAM_FIN` 但缺 STATUS → `Cancelled`；连接关闭/重置导致读中断 → `Unavailable`。
+**无状态帧时的错误归类**：对端对调用所关联流发送 `STREAM_RESET(code)`，或以 `STOP_SENDING(code)` 取消发送方向并触发调用取消时，按 6.6 错误码映射为对应 `RpcError`；`STOP_SENDING` 仅停止本端发送方向、不丢弃接收方向（响应流仍可读至 STATUS）；正常 `STREAM_FIN` 但缺 STATUS → `Cancelled`；连接关闭/重置导致读中断 → `Unavailable`。
 
 ### 6.6 流重置与取消错误码
 
@@ -746,7 +750,7 @@ payload = 一条完整的编码消息字节序列（默认 FhBin v2 文档；未
 | `0x00` | `NORMAL` | 正常关闭/正常完成 | 未完成流 → `Cancelled` |
 | `0x01` | `CANCELLED` | 调用被取消 | `Cancelled` |
 | `0x02` | `DEADLINE_EXCEEDED` | 截止时间到期 | `DeadlineExceeded` |
-| `0x03` | `PROTOCOL_ERROR` | 帧格式/版本/模式非法 | `Internal` |
+| `0x03` | `PROTOCOL_ERROR` | 帧格式/状态机/协议违规（非未知版本/模式） | `Internal` |
 | `0x04` | `MESSAGE_TOO_LARGE` | 超过 `max_message_size` | `ResourceExhausted` |
 | `0x05` | `INTERNAL` | 服务端内部错误（包含 panic） | `Internal` |
 | `0x06` | `REFUSED` | 并发流数/速率超限拒绝（配合 STATUS `ResourceExhausted`） | `ResourceExhausted` |
@@ -754,8 +758,8 @@ payload = 一条完整的编码消息字节序列（默认 FhBin v2 文档；未
 
 取消传播规则：
 
-- 客户端取消某次调用时：对其请求方向发送 `STREAM_RESET(0x01 或 0x02)`，对响应方向逻辑流发送 `STOP_SENDING(同码)`（若是 Unary 双向逻辑流则对同一流发送 `STREAM_RESET` 与 `STOP_SENDING`）。
-- 服务端检测到请求方向的 `STREAM_RESET(code)` / `STOP_SENDING(code)` 时立即 drop 处理 future（取消），记录 Span 结束事件，状态记为 `Cancelled`/`DeadlineExceeded`。
+- 客户端取消某次调用时：对其请求方向发送 `STREAM_RESET(0x01 或 0x02)`，对响应方向逻辑流发送 `STOP_SENDING(同码)`（若是 Unary 双向逻辑流则对同一流发送 `STREAM_RESET` 与 `STOP_SENDING`）。`STOP_SENDING` 表示“停止向本端发送”，接收方向仍可读取（Unary 响应流上的排队 STATUS 不得因早到 STOP_SENDING 被丢弃）。
+- 服务端检测到请求方向的 `STREAM_RESET(code)` 或响应方向的 `STOP_SENDING(code)` 时取消共享调用句柄并立即 drop 处理 future，记录 Span 结束事件，状态记为 `Cancelled`/`DeadlineExceeded`；服务端早退时对请求方向发送的 `STOP_SENDING` 仅停止客户端继续发送请求，不中断响应读取。
 - 服务端提前结束（返回 Err）时：若响应流仍可写，先写 STATUS 再发送 `STREAM_FIN`；若响应流已被客户端停止发送，直接结束。
 - TCP 下流的重置是连接内控制帧的可靠有序送达通知（除非连接本身已断），属于“尽力通知”语义。
 - IPC 下取消通过控制消息（`CANCEL`/`STOP_SENDING` 携带对应错误码）传递，客户端同时关闭本端通道并释放样本；服务端处理任务被 drop；对端进程退出/通道断开按 `Unavailable` 结束（若已收到 STATUS 则按 STATUS 结束）。语义同样为尽力通知。
@@ -925,7 +929,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 - **帧格式**：流内帧头 `flags` 的 `0x01` 位表示 MESSAGE/STATUS 载荷已压缩；PREAMBLE、PONG、多路复用控制帧不受影响；每帧仍按压缩后线上长度计入流/连接窗口信用与 64 KiB MuxFrame 分片。
 - **阈值与选择**：仅当 MESSAGE/STATUS 载荷长度 ≥ `compression.threshold`（默认 1024 字节）且压缩后严格变小时才置位压缩标记，否则发送原样载荷。
 - **协议版本**：压缩能力位要求 `PROTOCOL_VERSION=2`；v1 对端收到版本 2 时按 `version_unsupported` 显式拒绝，不会把能力位误判为协议错误或静默降级。IPC 无压缩协商，收到 `FRAME_FLAG_COMPRESSED` 的 MESSAGE/STATUS 按协议错误处理。
-- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流），解压前按最大可能输出向连接级接收内存预算 `conn_recv_window` 预留、解压后按实际长度释放/收缩（共享所有权 Bytes 释放即归还），输出同时受流的接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`；zstd 解码设置 `WindowLogMax`（解码窗口超限归类 `CompressionError::TooLarge` → `ResourceExhausted`）且编码窗口绑定输入规模（最大 128 MiB，默认实际远小于此），gzip 使用流式受限读取。所有路径零 panic、受检长度。
+- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流）。解压计划先根据帧头计算解码器 workspace 与实际/声明的输出规模，向连接级接收内存预算 `conn_recv_window` 逐步预留压缩输入、workspace 与几何增长的输出容量（16 KiB 精确块按几何扩容避免 O(N²) 反复重分配），解压结束仅保留实际输出容量，共享所有权 `Bytes` 释放即归还；连接读任务受预算门控，使已缓冲线上字节、未解析读缓冲容量与全部在途解压预留之和不超过 `conn_recv_window`。输出同时受流的接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`。zstd 严格校验单个完整帧（拒绝尾随字节/串联帧/保留头位/保留块类型，声明内容大小时一次性解码并校验长度，未知内容大小时流式解码；workspace 计入 `DCtx` 大小、窗口与 `window + 3×min(window,128 KiB)` 块缓冲）；解码设置 `WindowLogMax`，窗口超限仅按结构化 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge` → `ResourceExhausted`（其他参数错误不误归类）；编码窗口绑定输入规模（10..=27，最大 128 MiB）。gzip 严格校验单个完整 member（截断、多 member 与尾随垃圾均返回解码错误）并使用流式受限读取。所有路径零 panic、受检长度。
 - **基准结论**：`examples/compression_probe.rs` 记录可压缩载荷的压缩比、编解码 CPU 代价与跨主机收益评估（见 `BENCHMARKS.md §4.6`）；默认关闭避免回环/同主机 CPU 放大。
 
 ## 7. 端点、连接与调用运行时
@@ -952,7 +956,7 @@ impl Server {
    - **IPC 接受循环**：iceoryx2 线程/任务发现新请求通道（按 6.10.1 命名规则与命名空间过滤），校验信封/通道归属，接入为同一处理流水线的入站逻辑流；参数非法或超限的通道以错误控制消息/状态结束并销毁。
 2. **连接驱动**（每连接拆分为读任务与写任务，外加流分发状态）：
    - 连接握手：读取客户端连接前导，校验 `magic`/版本/窗口参数，回复服务端连接前导；失败则关闭连接。
-   - **读任务**：循环读取 MuxFrame，按 `stream_id` 分发——`STREAM_OPEN` 建立逻辑流状态；`STREAM_DATA` 写入该流受限接收缓冲并扣减窗口；`STREAM_FIN` 标记入方向结束；`STREAM_RESET`/`STOP_SENDING` 触发取消与错误广播；`WINDOW_UPDATE` 增加本端发送信用并唤醒发送方；`PING` 回复 `PONG`；`GOAWAY` 停止接受新流。
+   - **读任务**：循环读取 MuxFrame，按 `stream_id` 分发——`STREAM_OPEN` 建立逻辑流状态；`STREAM_DATA` 写入该流受限接收缓冲并扣减窗口；`STREAM_FIN` 标记入方向结束；`STREAM_RESET` 终止流并触发取消与错误广播，`STOP_SENDING` 仅停止本端发送方向并通知调用取消/唤醒等待者，不重置或丢弃接收缓冲；`WINDOW_UPDATE` 增加本端发送信用并唤醒发送方；`PING` 回复 `PONG`；`GOAWAY` 停止接受新流。
    - **写任务**：从各逻辑流与控制帧的写出路径获取写权（按帧序列化），向 `TcpStream` 写入 MuxFrame；写失败或对端关闭时关闭连接并唤醒所有在途逻辑流。
    - **调用接入**：当逻辑流的流内 PREAMBLE 到达（一元：双向流；流式：客户端发起的单向请求流，`mode` 为流式之一）时，创建调用上下文；流式调用以 `call_id` 打开响应单向逻辑流。
    - 每个调用按 `tokio::spawn` 启动独立任务处理（避免一个慢调用阻塞连接上的其他流），任务持有该连接的并发许可与 `CallGuard`（RAII，drop 时释放许可、注销调用、归还逻辑流缓冲、结束 Span）。
@@ -1338,7 +1342,7 @@ struct EndpointEntry {
 ### 10.5 调用级重试、幂等性与 wait_for_ready
 
 - **API**：`RetryPolicy { max_attempts, initial_backoff, max_backoff, jitter, retryable_codes, total_budget }`（`ClientConfig::retry` 与 `CallOptions::retry` 覆盖）；`CallOptions` 提供 `idempotent`、`wait_for_ready` 构造/设置方法。策略在构造与每次调用时校验范围（`max_attempts` 1..=100、backoff 合法且 `initial <= max`、jitter 0..=1、预算有限且 ≤24h）。
-- **语义**：策略重试仅对一元且 `idempotent == true` 的调用生效；`wait_for_ready` 仅重试传输层 `Unavailable` 且要求幂等或错误标记为 pre-send（尚未向端点发送请求帧），远端已返回的 `Unavailable` 不重放；客户端关闭、截止时间、取消在每次等待/下一轮尝试前检查。流式调用永不重试；`retryable_codes` 默认 `[Unavailable, ResourceExhausted, Aborted]`；每次重试重新选择一个候选端点并记录结果（与健康/异常剔除联动，本地/确定性错误不记端点失败）。
+- **语义**：策略重试（`RetryPolicy`）仅对一元且 `idempotent == true` 的调用生效；`wait_for_ready` 仅重试传输层 `Unavailable`：一元调用在幂等或错误标记为 pre-send 时可重试，流式调用仅在发送前（error 标记为 pre-send，请求流 OPEN/PREAMBLE 尚未送出）时重试启动，**绝不重放已发送部分请求的流**；远端已返回的 `Unavailable` 不重放；客户端关闭、截止时间、取消在每次等待/下一轮尝试前检查。`retryable_codes` 默认 `[Unavailable, ResourceExhausted, Aborted]`；每次重试重新选择一个候选端点并记录结果（与健康/异常剔除联动，本地/确定性错误不记端点失败）。
 - **预算与取消**：总截止时间为调用截止时间与 `total_budget` 的较小值；每次尝试使用剩余时间作为截止时间；退避等待响应取消令牌与总截止时间，耗尽返回 `DeadlineExceeded`；不做无界缓冲。
 - **观测**：每次尝试的客户端 Span 记录 `rpc.attempts`（1-based）与各自终态，最后一次尝试反映最终状态。
 - **对冲（hedging）评估结论（暂不默认开启）**：语义上可作为 `idempotent` 调用的可选策略（延迟触发阈值 + 最多并行尝试数 + 总预算，先完成者胜出并取消其余）；但当前版本不实现/不默认开启：对流式语义不适用，对非幂等调用会造成重复副作用，且并行尝试会放大服务端负载与连接窗口压力；待后续独立设计评审后再引入。
@@ -1591,5 +1595,5 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 
 - **长稳与故障注入（WP-E1）**：`tests/stage_e.rs` 覆盖 TCP 连接反复建立/关闭资源回收、慢消费者流控背压与恢复无丢失、半开连接保活超时与部分前导超时关闭、随机交错取消/超时请求、IPC 通道槽位池取消/超时交错、`max_inbox_publishers=1` 边界返回 `Unavailable(ExceedsMaxSupportedPublishers)` 并在释放后恢复；`tests/fault_injection.rs` 通过子进程 `SIGKILL` 覆盖服务端流中断（客户端流收到 `Unavailable`、后续调用不挂起）与客户端崩溃（服务端取消调用、释放连接许可、继续服务）；`mux/flow.rs` 与 `transport/ipc/mod.rs` 增加确定性种子随机交错属性测试；`examples/soak.rs` 提供可配置长稳探测。
 - **API 稳定与发布（WP-E2）**：`scripts/api_snapshot.py` 通过 rustdoc JSON 生成/校验 `api/fh_rpc.api` 与 `api/fh_rpc_macros.api`；`docs/RELEASE.md` 定义 SemVer、弃用策略、发布检查清单与迁移指南；`tests/readme_quickstart.rs` + `examples/quickstart.rs` 校验 README 快速开始；示例覆盖四种模式/取消、负载均衡、双传输自动选择、重试、typed、观测与横切包装；`scripts/package_rc.sh` 在 `fh_data` 本地路径依赖约束下生成 1.0.0-rc.1 源码发布包；`fh_rpc_macros` 可独立 `cargo publish --dry-run`。
-- **工程与文档自动化（WP-E3）**：CI 矩阵含 Ubuntu/macOS、feature 组合、可选扩展 crate、API 快照、docs 版本、`cargo-deny`/`audit`、rustdoc、MSRV 1.89、fuzz smoke、bench gate 与新增 `coverage` 作业（cargo-llvm-cov，基线行 76.92%/函数 76.12%/区域 76.78%，见 `docs/COVERAGE.md`）；Windows 平台评估记录；`docs/DEPLOYMENT.md` 补充 IPC `/dev/shm`/用户与命名空间隔离、容器部署与明文 TCP 外围防护（不内置 TLS）。
+- **工程与文档自动化（WP-E3）**：CI 矩阵含 Ubuntu/macOS、feature 组合、可选扩展 crate、API 快照、docs 版本、`cargo-deny`/`audit`、rustdoc、MSRV 1.89、fuzz smoke、bench gate 与新增 `coverage` 作业（cargo-llvm-cov，基线行 77.44%/函数 77.05%/区域 76.74%，见 `docs/COVERAGE.md`）；Windows 平台评估记录；`docs/DEPLOYMENT.md` 补充 IPC `/dev/shm`/用户与命名空间隔离、容器部署与明文 TCP 外围防护（不内置 TLS）。
 - **1.0 发布候选（WP-E4）**：workspace 版本升至 `1.0.0-rc.1`，CHANGELOG 归档折叠开发期逐轮记录，新增 `docs/release/RELEASE_NOTES_1.0.0-rc.1.md` 与发布公告草稿，打 tag `v1.0.0-rc.1`。

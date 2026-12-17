@@ -15,6 +15,9 @@ macro_rules! timeout_test {
     };
 }
 
+mod common;
+use common::TestTcpProxy;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,6 +68,15 @@ struct Counters {
     slow_stream_notify: Arc<Notify>,
     calls: Arc<AtomicUsize>,
     calls_notify: Arc<Notify>,
+    slow_release: Arc<Notify>,
+    slow_open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Counters {
+    fn release_slow(&self) {
+        self.slow_open.store(true, Ordering::SeqCst);
+        self.slow_release.notify_waiters();
+    }
 }
 
 struct ActiveGuard {
@@ -138,7 +150,15 @@ impl TestService for TestSvc {
             Arc::clone(&self.c.active_slow),
             Arc::clone(&self.c.active_slow_notify),
         );
-        tokio::time::sleep(Duration::from_millis(req.max(0) as u64)).await;
+        loop {
+            let notified = self.c.slow_release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.c.slow_open.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
         Ok(req)
     }
 
@@ -229,12 +249,11 @@ impl TestService for TestSvc {
             Arc::clone(&self.c.slow_stream_active),
             Arc::clone(&self.c.slow_stream_notify),
         );
-        for i in 0..100usize {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            if tx.send(format!("s{i}")).await.is_err() {
-                break;
-            }
-        }
+        tx.send("s0".to_string()).await?;
+        // Stay open until the client cancels/drops the stream (or the
+        // connection closes); no wall-clock sleeps are needed to model a
+        // long-lived server stream.
+        std::future::pending::<()>().await;
         Ok(())
     }
 
@@ -651,6 +670,7 @@ async fn concurrency_and_rate_rejection() {
             .await
             .unwrap_err();
         assert_eq!(err.code(), StatusCode::ResourceExhausted);
+        env.c.release_slow();
         assert_eq!(slow_task.await.unwrap().unwrap(), 300);
         let resp = env
             .stub
@@ -788,6 +808,7 @@ async fn ipc_backpressure_queue_and_isolation() {
         )
         .await
         .unwrap();
+    env.c.release_slow();
     assert_eq!(slow.await.unwrap().unwrap(), 400);
     env.shutdown().await;
 }
@@ -820,6 +841,7 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    env.c.release_slow();
     assert_eq!(slow.await.unwrap().unwrap(), 350);
     env.stub
         .echo_with(CallOptions::deadline(Duration::from_secs(2)), build_doc(2))
@@ -850,6 +872,7 @@ async fn ipc_channel_pool_limits_and_sample_limit() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
+    env.c.release_slow();
     assert_eq!(slow.await.unwrap().unwrap(), 300);
     env.shutdown().await;
 
@@ -914,56 +937,84 @@ async fn tcp_reconnect_with_backoff() {
     let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg.clone())
         .await
         .unwrap();
-    let addr = server.local_addr();
+    let proxy = TestTcpProxy::bind().await;
+    proxy.route_to(server.local_addr());
     register_test_service(&mut server, TestSvc { c: c.clone() }).unwrap();
     let resolver = Arc::new(fh_rpc::StaticResolver::new());
-    resolver.insert("TestService", vec![addr]);
+    resolver.insert("TestService", vec![proxy.addr]);
     let mut ccfg = ClientConfig::default();
     ccfg.transport_mode = TransportMode::Tcp;
     ccfg.ipc.namespace = ns.clone();
     ccfg.resolver = resolver;
+    ccfg.backoff.base = Duration::from_millis(20);
+    ccfg.backoff.max = Duration::from_millis(40);
+    ccfg.backoff.jitter = 0.0;
     let client = Client::new(ccfg).await.unwrap();
     let stub = TestServiceClient::new(client.handle());
     stub.echo_with(deadline_opts(), build_doc(1)).await.unwrap();
 
     server.shutdown().await;
+    proxy.set_down();
 
-    let err = stub
-        .echo_with(deadline_opts(), build_doc(2))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), StatusCode::Unavailable);
-    // Immediate retry stays in backoff and fails with Unavailable.
+    // Drive calls until the client observes the closed connection and enters
+    // its reconnect backoff state.
+    let start = tokio::time::Instant::now();
+    loop {
+        let err = stub
+            .echo_with(deadline_opts(), build_doc(2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::Unavailable);
+        if err
+            .message()
+            .is_some_and(|m| m.contains("backoff") || m.contains("backing off"))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "client never entered reconnect backoff; last error: {err:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    let attempts_after_backoff = proxy.attempts();
+    // Immediate retry stays in backoff and does not open a socket attempt.
     let err2 = stub
         .echo_with(deadline_opts(), build_doc(3))
         .await
         .unwrap_err();
     assert_eq!(err2.code(), StatusCode::Unavailable);
+    assert_eq!(
+        proxy.attempts(),
+        attempts_after_backoff,
+        "immediate retry bypassed reconnect backoff"
+    );
 
-    // Restart the server on the same address; client reconnects after backoff.
-    let mut server2 = Server::bind(addr, scfg).await.unwrap();
+    // Restart the backend on a fresh ephemeral port and point the stable
+    // proxy at it; wait_for_ready retries after the backoff expires.
+    let mut server2 = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .unwrap();
     register_test_service(&mut server2, TestSvc { c: c.clone() }).unwrap();
-    let mut ok = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        match stub.echo_with(deadline_opts(), build_doc(4)).await {
-            Ok(resp) => {
-                assert_eq!(doc_value(&resp.as_doc()), 4);
-                ok = true;
-                break;
-            }
-            Err(e) => {
-                assert!(
-                    e.code() == StatusCode::Unavailable || e.code() == StatusCode::DeadlineExceeded,
-                    "unexpected reconnect error: {e:?}"
-                );
-                wait_duration(Duration::from_millis(25)).await;
-            }
-        }
-    }
-    assert!(ok, "client did not reconnect after server restart");
+    proxy.route_to(server2.local_addr());
+    let resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        stub.echo_with(
+            CallOptions::deadline(Duration::from_secs(2)).with_wait_for_ready(true),
+            build_doc(4),
+        ),
+    )
+    .await
+    .expect("reconnect call hung")
+    .unwrap();
+    assert_eq!(doc_value(&resp.as_doc()), 4);
+    assert!(
+        proxy.attempts() > attempts_after_backoff,
+        "client did not attempt a reconnect through the proxy"
+    );
     client.close().await;
     server2.shutdown().await;
+    proxy.abort();
 }
 }
 
@@ -1023,7 +1074,6 @@ timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn load_balancing_and_active_health_recovery() {
     let ns1 = unique_ns();
-    let ns2 = unique_ns();
     let c1 = Counters::default();
     let c2 = Counters::default();
     let mut s1 = Server::bind("127.0.0.1:0".parse().unwrap(), {
@@ -1037,13 +1087,14 @@ async fn load_balancing_and_active_health_recovery() {
     register_test_service(&mut s1, TestSvc { c: c1.clone() }).unwrap();
     let mut s2 = Server::bind("127.0.0.1:0".parse().unwrap(), {
         let mut cfg = ServerConfig::default();
-        cfg.ipc.namespace = ns2.clone();
         cfg.ipc.enabled = false;
         cfg
     })
     .await
     .unwrap();
-    let a2 = s2.local_addr();
+    let proxy2 = TestTcpProxy::bind().await;
+    proxy2.route_to(s2.local_addr());
+    let a2 = proxy2.addr;
     register_test_service(&mut s2, TestSvc { c: c2.clone() }).unwrap();
 
     let resolver = Arc::new(fh_rpc::StaticResolver::new());
@@ -1067,8 +1118,10 @@ async fn load_balancing_and_active_health_recovery() {
     assert_eq!(c1.calls.load(Ordering::SeqCst), 4);
     assert_eq!(c2.calls.load(Ordering::SeqCst), 4);
 
-    // Shut down server 2; health checks should remove it from the candidate set.
+    // Shut down server 2 and keep its stable proxy address down; health
+    // checks should remove it from the candidate set without any port rebind.
     s2.shutdown().await;
+    proxy2.set_down();
     let mut saw_unavailable = false;
     for i in 0..6 {
         match stub.echo_with(deadline_opts(), build_doc(i)).await {
@@ -1087,8 +1140,9 @@ async fn load_balancing_and_active_health_recovery() {
     }
     assert_eq!(c1.calls.load(Ordering::SeqCst), before + 4);
 
-    // Restart server 2 at the same address; active health checks restore it.
-    let mut s2b = Server::bind(a2, {
+    // Start server 2b on a fresh port and route the stable proxy to it;
+    // active health checks restore the endpoint.
+    let mut s2b = Server::bind("127.0.0.1:0".parse().unwrap(), {
         let mut cfg = ServerConfig::default();
         cfg.ipc.enabled = false;
         cfg
@@ -1096,10 +1150,11 @@ async fn load_balancing_and_active_health_recovery() {
     .await
     .unwrap();
     register_test_service(&mut s2b, TestSvc { c: c2.clone() }).unwrap();
+    proxy2.route_to(s2b.local_addr());
     let c2_before = c2.calls.load(Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut recovered = false;
-    while std::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < deadline {
         let _ = stub.echo_with(deadline_opts(), build_doc(1)).await;
         if c2.calls.load(Ordering::SeqCst) > c2_before {
             recovered = true;
@@ -1112,6 +1167,7 @@ async fn load_balancing_and_active_health_recovery() {
     client.close().await;
     s1.shutdown().await;
     s2b.shutdown().await;
+    proxy2.abort();
 }
 }
 
@@ -1354,6 +1410,7 @@ async fn graceful_shutdown_drains_inflight_call() {
     );
     let server = env.server.take().unwrap();
     let shutdown = tokio::spawn(async move { server.shutdown().await });
+    env.c.release_slow();
     let res = tokio::time::timeout(Duration::from_secs(2), slow)
         .await
         .expect("in-flight call did not finish during graceful shutdown")
@@ -1542,6 +1599,7 @@ async fn ipc_graceful_shutdown_drains_inflight_call() {
     );
     let server = env.server.take().unwrap();
     let shutdown = tokio::spawn(async move { server.shutdown().await });
+    env.c.release_slow();
     let res = tokio::time::timeout(Duration::from_secs(2), slow)
         .await
         .expect("in-flight IPC call did not finish during graceful shutdown")

@@ -138,7 +138,7 @@ fn request_payload_len(
             0
         };
     if payload_len > MAX_PREAMBLE_LEN {
-        return Err(ProtoError::TooLarge {
+        return Err(ProtoError::PreambleTooLarge {
             len: payload_len,
             max: MAX_PREAMBLE_LEN,
         });
@@ -170,7 +170,7 @@ pub(crate) fn encode_request_frame_slice(
     }
     let header = FrameHeader {
         ty: FrameType::Preamble.as_u8(),
-        flags,
+        flags: 0,
         len: u32::try_from(payload_len).map_err(|_| ProtoError::EncodeOverflow)?,
     };
     out[..STREAM_FRAME_HEADER_LEN].copy_from_slice(&header.encode());
@@ -215,7 +215,7 @@ pub(crate) fn encode_request_frame_into(
     }
     let header = FrameHeader {
         ty: FrameType::Preamble.as_u8(),
-        flags,
+        flags: 0,
         len: u32::try_from(payload_len).map_err(|_| ProtoError::EncodeOverflow)?,
     };
     out.extend_from_slice(&header.encode());
@@ -313,7 +313,7 @@ impl Preamble {
                 0
             };
         if total > MAX_PREAMBLE_LEN {
-            return Err(ProtoError::TooLarge {
+            return Err(ProtoError::PreambleTooLarge {
                 len: total,
                 max: MAX_PREAMBLE_LEN,
             });
@@ -348,7 +348,7 @@ impl Preamble {
             return Err(ProtoError::Truncated);
         }
         if src.len() > MAX_PREAMBLE_LEN {
-            return Err(ProtoError::TooLarge {
+            return Err(ProtoError::PreambleTooLarge {
                 len: src.len(),
                 max: MAX_PREAMBLE_LEN,
             });
@@ -449,10 +449,7 @@ mod tests {
             encode_request_frame(CallMode::Bidi, 42, 1234, "Svc/method", Some(&tc)).unwrap();
         let header = FrameHeader::decode(&frame).unwrap();
         assert_eq!(header.ty, FrameType::Preamble.as_u8());
-        assert_eq!(
-            header.flags,
-            PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT
-        );
+        assert_eq!(header.flags, 0);
         assert_eq!(header.len as usize, frame.len() - STREAM_FRAME_HEADER_LEN);
         let payload = &frame[STREAM_FRAME_HEADER_LEN..];
         let p = Preamble::decode(payload).unwrap();
@@ -488,6 +485,58 @@ mod tests {
             .unwrap();
             assert_eq!(&slice[..n], &frame[..]);
         }
+    }
+
+    #[test]
+    fn encode_into_reports_preamble_too_large_and_request_header_flags_are_zero() {
+        let mut oversized = Preamble {
+            proto_version: PROTOCOL_VERSION,
+            mode: 0,
+            flags: PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT,
+            call_id: 1,
+            deadline_remaining_ms: 0,
+            method_name: Some("m".repeat(MAX_METHOD_LEN)),
+            trace_context: Some(sample_trace()),
+        };
+        // Exactly fits at MAX_METHOD_LEN; forcing an oversized flag combination
+        // via a direct payload can only come from a malformed internal state,
+        // so assert the error variant on the decoder side boundary as well.
+        let decoded_oversize = vec![0u8; MAX_PREAMBLE_LEN + 1];
+        assert!(matches!(
+            Preamble::decode_ref(&decoded_oversize),
+            Err(ProtoError::PreambleTooLarge { .. })
+        ));
+        let mut out = Vec::new();
+        oversized.method_name = Some("m".repeat(MAX_METHOD_LEN + 1));
+        assert_eq!(
+            oversized.encode_into(&mut out),
+            Err(ProtoError::InvalidMethod)
+        );
+        oversized.method_name = Some("m".repeat(MAX_METHOD_LEN));
+        out.clear();
+        oversized.encode_into(&mut out).unwrap();
+        assert_eq!(out.len(), MAX_PREAMBLE_LEN);
+        assert_eq!(
+            out[3],
+            PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT
+        );
+
+        let tc = sample_trace();
+        let frame = encode_request_frame(CallMode::Unary, 9, 7, "Svc/m", Some(&tc)).unwrap();
+        let header = FrameHeader::decode(&frame).unwrap();
+        assert_eq!(header.ty, FrameType::Preamble.as_u8());
+        assert_eq!(
+            header.flags, 0,
+            "PREAMBLE stream-frame header flags must be 0"
+        );
+        let payload = &frame[STREAM_FRAME_HEADER_LEN..];
+        assert_eq!(
+            payload[3],
+            PREAMBLE_FLAG_HAS_METHOD | PREAMBLE_FLAG_TRACE_CONTEXT,
+            "PREAMBLE feature flags live in the payload flags byte"
+        );
+        let response = Preamble::response(CallMode::ServerStream, 9, u64::MAX, None);
+        assert_eq!(response.method_name, None);
     }
 
     #[test]
@@ -594,11 +643,15 @@ mod tests {
         let large = vec![0u8; MAX_PREAMBLE_LEN + 1];
         assert_eq!(
             Preamble::decode(&large),
-            Err(ProtoError::TooLarge {
+            Err(ProtoError::PreambleTooLarge {
                 len: MAX_PREAMBLE_LEN + 1,
                 max: MAX_PREAMBLE_LEN
             })
         );
+        assert!(matches!(
+            Preamble::decode_ref(&large),
+            Err(ProtoError::PreambleTooLarge { .. })
+        ));
         // Encoding with undefined flags rejects.
         let mut bad_flags = Preamble::response(CallMode::Unary, 1, 0, None);
         bad_flags.flags = 0x80;

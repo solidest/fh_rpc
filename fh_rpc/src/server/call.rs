@@ -138,6 +138,8 @@ pub(crate) struct CallShared {
     pub event_level: EventLevel,
     pub terminal: std::sync::OnceLock<(StatusCode, u32, Option<String>)>,
     pub unary_response_buf: std::sync::OnceLock<Bytes>,
+    #[cfg(feature = "ipc")]
+    pub unary_message_sent: AtomicBool,
 }
 
 impl CallShared {
@@ -280,6 +282,8 @@ impl ServerCall {
             event_level,
             terminal: std::sync::OnceLock::new(),
             unary_response_buf: std::sync::OnceLock::new(),
+            #[cfg(feature = "ipc")]
+            unary_message_sent: AtomicBool::new(false),
         });
         ServerCall { inner }
     }
@@ -316,6 +320,8 @@ impl ServerCall {
             event_level,
             terminal: std::sync::OnceLock::new(),
             unary_response_buf: std::sync::OnceLock::new(),
+            #[cfg(feature = "ipc")]
+            unary_message_sent: AtomicBool::new(false),
         });
         ServerCall { inner }
     }
@@ -518,6 +524,14 @@ impl ServerCall {
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => {
+                if self.inner.mode == CallMode::Unary
+                    && self.inner.unary_message_sent.swap(true, Ordering::AcqRel)
+                {
+                    return Err(RpcError::local_message(
+                        StatusCode::InvalidArgument,
+                        "unary response permits at most one message",
+                    ));
+                }
                 let len = payload.len();
                 b.send_stream_frame(&self.inner, payload).await?;
                 self.inner.messages_sent.fetch_add(1, Ordering::Relaxed);
@@ -846,16 +860,9 @@ impl ServerCall {
             }
         };
         if let Err(err) = &res {
-            // Choose the abort reset code from the actual send failure rather
-            // than the STATUS code being sent: OK/business statuses whose
-            // terminal frame could not be delivered are internal transport
-            // failures, not protocol errors.
-            let reset = match err.code() {
-                StatusCode::Cancelled => crate::proto::reset_code::CANCELLED,
-                StatusCode::DeadlineExceeded => crate::proto::reset_code::DEADLINE_EXCEEDED,
-                StatusCode::ResourceExhausted => crate::proto::reset_code::MESSAGE_TOO_LARGE,
-                _ => crate::proto::reset_code::INTERNAL,
-            };
+            // Use the single centralized error -> reset-code mapping based on
+            // the actual send failure, never the STATUS code being sent.
+            let reset = crate::proto::reset_code_for_error(err);
             self.abort_response(reset).await;
         }
         res

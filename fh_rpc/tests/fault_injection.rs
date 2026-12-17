@@ -28,10 +28,9 @@ struct FaultImpl {
 
 impl FaultSvc for FaultImpl {
     async fn stream_slow(&self, req: String, tx: ResponseSink<String>) -> Result<(), RpcError> {
-        for i in 0..10_000u32 {
-            tx.send(format!("{req}:{i}")).await?;
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        tx.send(format!("{req}:0")).await?;
+        // Keep the stream active until the peer is killed or disconnects.
+        std::future::pending::<()>().await;
         Ok(())
     }
 
@@ -204,7 +203,7 @@ fn child_fault_client() {
             if call.send(String::from("payload")).await.is_err() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
         }
     });
 }

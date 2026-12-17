@@ -1025,6 +1025,154 @@ async fn malformed_response_preamble_wakes_pending_streaming_call() {
 }
 
 #[tokio::test]
+async fn response_stream_reset_before_preamble_consumption_isolates_and_wakes_caller() {
+    use bytes::Bytes;
+    use fh_rpc::mux::{
+        ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
+    };
+    use fh_rpc::proto::{FrameHeader, FrameType, PROTOCOL_VERSION};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut client_preface = [0u8; PREFACE_LEN];
+            sock.read_exact(&mut client_preface).await.unwrap();
+            let server_preface =
+                ConnectionPreface::new(PROTOCOL_VERSION, 256 * 1024, 4 * 1024 * 1024, 256).encode();
+            sock.write_all(&server_preface).await.unwrap();
+            // Read the client's request stream open + request PREAMBLE and
+            // extract call_id from the preamble payload.
+            let mut call_id = 0u64;
+            for _ in 0..8 {
+                let mut hdr = [0u8; MUX_FRAME_HEADER_LEN];
+                sock.read_exact(&mut hdr).await.unwrap();
+                let header = MuxFrameHeader::decode(&hdr).unwrap();
+                header.validate().unwrap();
+                let mut payload = vec![0u8; header.payload_len as usize];
+                if !payload.is_empty() {
+                    sock.read_exact(&mut payload).await.unwrap();
+                }
+                if let Ok(MuxFrame::StreamData { data, .. }) =
+                    MuxFrame::decode_body(&header, &payload)
+                {
+                    if data.len() >= 6 + 12 {
+                        let h = FrameHeader::decode(&data).unwrap();
+                        if h.ty == FrameType::Preamble.as_u8() && data.len() >= 6 + 20 {
+                            call_id = u64::from_le_bytes([
+                                data[6 + 4],
+                                data[6 + 5],
+                                data[6 + 6],
+                                data[6 + 7],
+                                data[6 + 8],
+                                data[6 + 9],
+                                data[6 + 10],
+                                data[6 + 11],
+                            ]);
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_ne!(call_id, 0, "client request preamble call_id missing");
+            // Response PREAMBLE: version, mode=ServerStream, flags=0, call_id,
+            // deadline u64::MAX (no method/trace).
+            let mut pre_payload = Vec::new();
+            pre_payload.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+            pre_payload.push(1u8);
+            pre_payload.push(0u8);
+            pre_payload.extend_from_slice(&call_id.to_le_bytes());
+            pre_payload.extend_from_slice(&u64::MAX.to_le_bytes());
+            let pre_frame = FrameHeader {
+                ty: FrameType::Preamble.as_u8(),
+                flags: 0,
+                len: pre_payload.len() as u32,
+            }
+            .encode()
+            .into_iter()
+            .chain(pre_payload.iter().copied())
+            .collect::<Vec<u8>>();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(
+                &MuxFrame::StreamOpen {
+                    stream_id: 3,
+                    kind: StreamKind::Uni,
+                }
+                .encode()
+                .unwrap(),
+            );
+            wire.extend_from_slice(
+                &MuxFrame::StreamData {
+                    stream_id: 3,
+                    data: Bytes::from(pre_frame),
+                }
+                .encode()
+                .unwrap(),
+            );
+            wire.extend_from_slice(
+                &MuxFrame::StreamReset {
+                    stream_id: 3,
+                    error_code: 0x01, // CANCELLED
+                }
+                .encode()
+                .unwrap(),
+            );
+            sock.write_all(&wire).await.unwrap();
+            // Keep the socket open until the client finishes so the reset must
+            // be handled by isolation of stream 3, not by connection closure.
+            let mut buf = [0u8; 64];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("ReviewSvc", vec![addr]);
+        let mut cfg = ClientConfig::default();
+        cfg.transport_mode = TransportMode::Tcp;
+        cfg.resolver = resolver;
+        let client = Client::new(cfg).await.unwrap();
+        let stub: ReviewSvcClient = client.stub();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            stub.stream_ok_with(CallOptions::deadline(Duration::from_secs(2)), 1),
+        )
+        .await
+        .expect("response reset before preamble left pending call hanging");
+        let err = result.err().expect("reset stream must fail the call");
+        assert_eq!(
+            err.code(),
+            StatusCode::Cancelled,
+            "expected reset-mapped Cancelled, got {err:?}"
+        );
+        // The shared connection remains usable (not closed by stream reset):
+        // a follow-up call reaches the still-open raw server and times out at
+        // its own deadline rather than failing immediately with connection
+        // closed.
+        let follow = tokio::time::timeout(
+            Duration::from_secs(3),
+            stub.stream_ok_with(CallOptions::deadline(Duration::from_millis(150)), 2),
+        )
+        .await
+        .expect("follow-up call hung");
+        let follow_err = match follow {
+            Ok(_) => panic!("follow-up stream unexpectedly succeeded"),
+            Err(e) => e,
+        };
+        assert_eq!(follow_err.code(), StatusCode::DeadlineExceeded);
+        client.close().await;
+        server_task.abort();
+    })
+    .await
+    .expect("reset preamble isolation test timed out");
+}
+
+#[tokio::test]
 async fn trailing_frame_after_status_is_detected_across_tcp_segments_and_reset() {
     use bytes::Bytes;
     use fh_rpc::mux::{

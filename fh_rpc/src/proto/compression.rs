@@ -15,6 +15,9 @@ pub(crate) enum CompressionError {
         len: usize,
         max: usize,
     },
+    BudgetExhausted {
+        requested: usize,
+    },
 }
 
 impl CompressionError {
@@ -28,9 +31,44 @@ impl CompressionError {
             CompressionError::TooLarge { len, max } => {
                 format!("decompressed payload length {len} exceeds limit {max}")
             }
+            CompressionError::BudgetExhausted { requested } => format!(
+                "decompression memory budget exhausted while growing output by {requested} bytes"
+            ),
         }
     }
 }
+
+/// Incremental memory-budget hook used while growing decompressed output.
+/// Implementations return `false` when the reservation cannot be granted.
+#[cfg_attr(
+    not(any(feature = "compression-gzip", feature = "compression-zstd")),
+    allow(dead_code)
+)]
+pub(crate) trait GrowBudget {
+    fn grow(&mut self, additional: usize) -> bool;
+}
+
+#[cfg_attr(not(feature = "fuzz-support"), allow(dead_code))]
+struct NoLimitBudget;
+
+impl GrowBudget for NoLimitBudget {
+    fn grow(&mut self, _additional: usize) -> bool {
+        true
+    }
+}
+
+/// Memory accounting for one decompression attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecompressionPlan {
+    /// Decoder workspace to reserve while decompressing (plus the compressed
+    /// input length, charged separately by the caller).
+    pub workspace: usize,
+    /// Exact output size when the frame header declares it.
+    pub expected_output: Option<usize>,
+}
+
+#[cfg(feature = "compression-gzip")]
+const GZIP_WORKSPACE: usize = 40 * 1024;
 
 #[cfg(feature = "compression-zstd")]
 pub(crate) fn zstd_window_log_for(len: usize) -> u32 {
@@ -41,44 +79,266 @@ pub(crate) fn zstd_window_log_for(len: usize) -> u32 {
     }
 }
 
-/// Conservative decoder workspace/output overhead (in bytes) charged against
-/// the connection receive memory budget while decompressing a payload of at
-/// most `max_output` bytes.
-pub(crate) fn decompression_workspace(algorithm: CompressionAlgorithm, max_output: usize) -> usize {
+#[cfg(feature = "compression-zstd")]
+fn zstd_dctx_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        zstd::zstd_safe::DCtx::try_create()
+            .map(|d| d.sizeof())
+            .unwrap_or(128 * 1024)
+    })
+}
+
+#[cfg(feature = "compression-zstd")]
+fn zstd_max_window_bytes(max_output: usize) -> usize {
+    let log = zstd_window_log_for(max_output);
+    1usize.checked_shl(log).unwrap_or(usize::MAX)
+}
+
+#[cfg(feature = "compression-zstd")]
+fn zstd_stream_workspace(window_size: usize) -> usize {
+    let window = window_size.max(1);
+    let block = window.min(128 * 1024);
+    zstd_dctx_size()
+        .saturating_add(window)
+        .saturating_add(block.saturating_mul(3))
+        .saturating_add(256)
+}
+
+#[cfg(feature = "compression-zstd")]
+#[derive(Debug, Clone, Copy)]
+struct ZstdFrameInfo {
+    window_size: usize,
+    content_size: Option<u64>,
+}
+
+/// Strict, bounds-checked zstd frame header/block walker. It validates that
+/// the input contains exactly one frame (no trailing bytes or concatenated
+/// frames), extracts the declared content size, and computes the decoder
+/// window size without relying on zstd error strings.
+#[cfg(feature = "compression-zstd")]
+fn parse_zstd_frame(input: &[u8]) -> Result<ZstdFrameInfo, CompressionError> {
+    const MAGIC: u32 = 0xFD2F_B528;
+    if input.len() < 5 {
+        return Err(CompressionError::Decompress("truncated zstd frame".into()));
+    }
+    let magic = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+    if magic != MAGIC {
+        return Err(CompressionError::Decompress(
+            "invalid zstd frame magic".into(),
+        ));
+    }
+    let fhd = input[4];
+    if fhd & 0x18 != 0 {
+        return Err(CompressionError::Decompress(
+            "unsupported zstd frame header flags".into(),
+        ));
+    }
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd >> 5) & 1 == 1;
+    let checksum = (fhd >> 2) & 1 == 1;
+    let dict_flag = fhd & 0x03;
+    let mut pos = 5usize;
+    let mut window_size = 0usize;
+    if !single_segment {
+        if pos >= input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated zstd frame header".into(),
+            ));
+        }
+        let wd = input[pos];
+        pos += 1;
+        let exponent = u32::from(wd >> 3);
+        let mantissa = u32::from(wd & 0x07);
+        let window_log = 10u32.saturating_add(exponent);
+        if window_log >= 31 {
+            // Larger than any configured window; report as too large below.
+            window_size = usize::MAX;
+        } else {
+            let base = 1usize << window_log;
+            let add = (base / 8).saturating_mul(mantissa as usize);
+            window_size = base.saturating_add(add);
+        }
+    }
+    let dict_len = match dict_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let Some(after_dict) = pos.checked_add(dict_len) else {
+        return Err(CompressionError::Decompress("zstd header overflow".into()));
+    };
+    if after_dict > input.len() {
+        return Err(CompressionError::Decompress(
+            "truncated zstd dictionary id".into(),
+        ));
+    }
+    pos = after_dict;
+    let fcs_len = match fcs_flag {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let content_size = if fcs_len > 0 {
+        let Some(end) = pos.checked_add(fcs_len) else {
+            return Err(CompressionError::Decompress("zstd header overflow".into()));
+        };
+        if end > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated zstd frame content size".into(),
+            ));
+        }
+        let mut raw = 0u64;
+        for (i, b) in input[pos..end].iter().enumerate() {
+            raw |= u64::from(*b) << (8 * i);
+        }
+        let value = if fcs_len == 2 { raw + 256 } else { raw };
+        pos = end;
+        Some(value)
+    } else {
+        None
+    };
+    if single_segment {
+        let Some(cs) = content_size else {
+            return Err(CompressionError::Decompress(
+                "zstd single-segment frame missing content size".into(),
+            ));
+        };
+        window_size = usize::try_from(cs).unwrap_or(usize::MAX);
+    }
+    let mut last_block = false;
+    let mut blocks = 0usize;
+    while !last_block {
+        let Some(hdr_end) = pos.checked_add(3) else {
+            return Err(CompressionError::Decompress("zstd block overflow".into()));
+        };
+        if hdr_end > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated zstd block header".into(),
+            ));
+        }
+        let h = u32::from(input[pos])
+            | (u32::from(input[pos + 1]) << 8)
+            | (u32::from(input[pos + 2]) << 16);
+        pos = hdr_end;
+        last_block = h & 1 != 0;
+        let block_type = (h >> 1) & 3;
+        let block_size = ((h >> 3) & 0x001F_FFFF) as usize;
+        if block_type == 3 {
+            return Err(CompressionError::Decompress(
+                "reserved zstd block type".into(),
+            ));
+        }
+        let payload_len = if block_type == 1 { 1 } else { block_size };
+        let Some(block_end) = pos.checked_add(payload_len) else {
+            return Err(CompressionError::Decompress("zstd block overflow".into()));
+        };
+        if block_end > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated zstd block payload".into(),
+            ));
+        }
+        pos = block_end;
+        blocks = blocks.saturating_add(1);
+        if blocks > input.len() / 3 + 2 {
+            return Err(CompressionError::Decompress("zstd block loop bound".into()));
+        }
+    }
+    if checksum {
+        let Some(end) = pos.checked_add(4) else {
+            return Err(CompressionError::Decompress(
+                "zstd checksum overflow".into(),
+            ));
+        };
+        if end > input.len() {
+            return Err(CompressionError::Decompress(
+                "truncated zstd checksum".into(),
+            ));
+        }
+        pos = end;
+    }
+    if pos != input.len() {
+        return Err(CompressionError::Decompress(
+            "trailing data after zstd frame".into(),
+        ));
+    }
+    Ok(ZstdFrameInfo {
+        window_size,
+        content_size,
+    })
+}
+
+/// Compute the decoder memory reservation and, when available, the exact
+/// output size for a compressed payload. Frames whose expansion limit is
+/// already known to be exceeded fail with `TooLarge` before any allocation.
+pub(crate) fn decompression_plan(
+    algorithm: CompressionAlgorithm,
+    input: &[u8],
+    max_output: usize,
+) -> Result<DecompressionPlan, CompressionError> {
     match algorithm {
         CompressionAlgorithm::Gzip => {
             #[cfg(feature = "compression-gzip")]
             {
-                64usize.saturating_mul(1024).max(max_output / 8)
+                let _ = input;
+                Ok(DecompressionPlan {
+                    workspace: GZIP_WORKSPACE,
+                    expected_output: None,
+                })
             }
             #[cfg(not(feature = "compression-gzip"))]
             {
-                let _ = max_output;
-                0
+                let _ = (input, max_output);
+                Err(CompressionError::Unsupported("gzip"))
             }
         }
         CompressionAlgorithm::Zstd => {
             #[cfg(feature = "compression-zstd")]
             {
-                let log = zstd_window_log_for(max_output);
-                1usize.checked_shl(log).unwrap_or(usize::MAX)
+                let info = parse_zstd_frame(input)?;
+                let max_window = zstd_max_window_bytes(max_output);
+                if info.window_size > max_window {
+                    return Err(CompressionError::TooLarge {
+                        len: info.window_size,
+                        max: max_window,
+                    });
+                }
+                if let Some(cs) = info.content_size {
+                    let len = usize::try_from(cs).unwrap_or(usize::MAX);
+                    if len > max_output {
+                        return Err(CompressionError::TooLarge {
+                            len,
+                            max: max_output,
+                        });
+                    }
+                    Ok(DecompressionPlan {
+                        workspace: zstd_dctx_size().saturating_add(256),
+                        expected_output: Some(len),
+                    })
+                } else {
+                    Ok(DecompressionPlan {
+                        workspace: zstd_stream_workspace(info.window_size),
+                        expected_output: None,
+                    })
+                }
             }
             #[cfg(not(feature = "compression-zstd"))]
             {
-                let _ = max_output;
-                0
+                let _ = (input, max_output);
+                Err(CompressionError::Unsupported("zstd"))
             }
         }
     }
 }
 
-/// Push decompressed bytes while keeping output length bounded and avoiding
-/// over-allocation beyond the caller's limit.
 #[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
-fn push_bounded(
+fn append_bounded(
     out: &mut Vec<u8>,
     chunk: &[u8],
     max_output: usize,
+    budget: &mut dyn GrowBudget,
 ) -> Result<(), CompressionError> {
     let Some(new_len) = out.len().checked_add(chunk.len()) else {
         return Err(CompressionError::TooLarge {
@@ -92,8 +352,30 @@ fn push_bounded(
             max: max_output,
         });
     }
-    out.try_reserve_exact(chunk.len())
-        .map_err(|_| CompressionError::Decompress("output allocation failed".into()))?;
+    if new_len <= out.capacity() {
+        out.extend_from_slice(chunk);
+        return Ok(());
+    }
+    let current = out.capacity();
+    let mut target = if current == 0 {
+        new_len.max(4096)
+    } else {
+        current.saturating_mul(2).max(new_len)
+    };
+    if target > max_output {
+        target = max_output;
+    }
+    if target < new_len {
+        target = new_len;
+    }
+    let delta = target.saturating_sub(current);
+    if delta > 0 {
+        if !budget.grow(delta) {
+            return Err(CompressionError::BudgetExhausted { requested: delta });
+        }
+        out.try_reserve_exact(target - out.len())
+            .map_err(|_| CompressionError::Decompress("output allocation failed".into()))?;
+    }
     out.extend_from_slice(chunk);
     Ok(())
 }
@@ -103,9 +385,15 @@ fn zstd_window_too_large(code: usize) -> bool {
     use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
     let window_too_large =
         (ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge as usize).wrapping_neg();
-    let window_unsupported =
-        (ZSTD_ErrorCode::ZSTD_error_frameParameter_unsupported as usize).wrapping_neg();
-    code == window_too_large || code == window_unsupported
+    code == window_too_large
+}
+
+#[cfg(feature = "compression-zstd")]
+fn zstd_error(code: usize) -> CompressionError {
+    CompressionError::Decompress(format!(
+        "zstd error code {code} ({})",
+        zstd::zstd_safe::get_error_name(code)
+    ))
 }
 
 pub(crate) fn compress(
@@ -156,17 +444,28 @@ pub(crate) fn compress(
     }
 }
 
+#[cfg_attr(not(feature = "fuzz-support"), allow(dead_code))]
 pub(crate) fn decompress(
     algorithm: CompressionAlgorithm,
     input: &[u8],
     max_output: usize,
+) -> Result<Vec<u8>, CompressionError> {
+    let mut budget = NoLimitBudget;
+    decompress_with_budget(algorithm, input, max_output, &mut budget)
+}
+
+pub(crate) fn decompress_with_budget(
+    algorithm: CompressionAlgorithm,
+    input: &[u8],
+    max_output: usize,
+    budget: &mut dyn GrowBudget,
 ) -> Result<Vec<u8>, CompressionError> {
     match algorithm {
         CompressionAlgorithm::Gzip => {
             #[cfg(feature = "compression-gzip")]
             {
                 use std::io::Read;
-                let mut decoder = flate2::read::GzDecoder::new(input);
+                let mut decoder = flate2::bufread::GzDecoder::new(input);
                 let mut out = Vec::new();
                 let mut buf = [0u8; 16 * 1024];
                 loop {
@@ -176,13 +475,20 @@ pub(crate) fn decompress(
                     if n == 0 {
                         break;
                     }
-                    push_bounded(&mut out, &buf[..n], max_output)?;
+                    append_bounded(&mut out, &buf[..n], max_output, budget)?;
+                }
+                let remaining = decoder.into_inner();
+                if !remaining.is_empty() {
+                    return Err(CompressionError::Decompress(format!(
+                        "trailing data after gzip member ({} bytes)",
+                        remaining.len()
+                    )));
                 }
                 Ok(out)
             }
             #[cfg(not(feature = "compression-gzip"))]
             {
-                let _ = (input, max_output);
+                let _ = (input, max_output, budget);
                 Err(CompressionError::Unsupported("gzip"))
             }
         }
@@ -192,20 +498,69 @@ pub(crate) fn decompress(
                 use zstd::zstd_safe::{
                     zstd_sys::ZSTD_ErrorCode, DCtx, DParameter, InBuffer, OutBuffer,
                 };
-                // Bound the zstd window allocation to the configured output
-                // limit (clamped to the format's 10..=27 range) instead of
-                // accepting the decoder default of up to 128 MiB.
+                let info = parse_zstd_frame(input)?;
+                let max_window = zstd_max_window_bytes(max_output);
+                if info.window_size > max_window {
+                    return Err(CompressionError::TooLarge {
+                        len: info.window_size,
+                        max: max_window,
+                    });
+                }
                 let window_log = zstd_window_log_for(max_output);
                 let mut dctx = DCtx::try_create().ok_or_else(|| {
                     CompressionError::Decompress("zstd context allocation failed".into())
                 })?;
                 dctx.set_parameter(DParameter::WindowLogMax(window_log))
-                    .map_err(|code| {
-                        CompressionError::Decompress(format!(
-                            "zstd window limit failed: {}",
-                            zstd::zstd_safe::get_error_name(code)
-                        ))
+                    .map_err(zstd_error)?;
+                if let Some(cs) = info.content_size {
+                    let expected = usize::try_from(cs).unwrap_or(usize::MAX);
+                    if expected > max_output {
+                        return Err(CompressionError::TooLarge {
+                            len: expected,
+                            max: max_output,
+                        });
+                    }
+                    if !budget.grow(expected) {
+                        return Err(CompressionError::BudgetExhausted {
+                            requested: expected,
+                        });
+                    }
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(expected).map_err(|_| {
+                        CompressionError::Decompress("output allocation failed".into())
                     })?;
+                    match dctx.decompress(&mut out, input) {
+                        Ok(n) => {
+                            if n != expected || out.len() != expected {
+                                return Err(CompressionError::Decompress(
+                                    "zstd content size mismatch".into(),
+                                ));
+                            }
+                            return Ok(out);
+                        }
+                        Err(code) => {
+                            if zstd_window_too_large(code) {
+                                return Err(CompressionError::TooLarge {
+                                    len: max_window.saturating_add(1),
+                                    max: max_window,
+                                });
+                            }
+                            if code
+                                == (ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize)
+                                    .wrapping_neg()
+                            {
+                                return Err(CompressionError::TooLarge {
+                                    len: expected.saturating_add(1),
+                                    max: max_output,
+                                });
+                            }
+                            return Err(zstd_error(code));
+                        }
+                    }
+                }
+                // Unknown content size: stream into bounded, incrementally
+                // charged output. The frame header/block walker already
+                // validated exact length and single-frame framing.
                 let mut in_buf = InBuffer::around(input);
                 let mut out = Vec::new();
                 let mut chunk = [0u8; 16 * 1024];
@@ -216,11 +571,9 @@ pub(crate) fn decompress(
                         Ok(hint) => {
                             let produced = out_buf.pos();
                             if produced > 0 {
-                                push_bounded(&mut out, &chunk[..produced], max_output)?;
+                                append_bounded(&mut out, &chunk[..produced], max_output, budget)?;
                             }
                             if hint == 0 {
-                                // Frame decoded. Reject unread trailing data
-                                // (a single stream frame carries one zstd frame).
                                 if in_buf.pos < input.len() {
                                     return Err(CompressionError::Decompress(
                                         "trailing data after zstd frame".into(),
@@ -237,23 +590,11 @@ pub(crate) fn decompress(
                         Err(code) => {
                             if zstd_window_too_large(code) {
                                 return Err(CompressionError::TooLarge {
-                                    len: max_output.saturating_add(1),
-                                    max: max_output,
+                                    len: max_window.saturating_add(1),
+                                    max: max_window,
                                 });
                             }
-                            if code
-                                == (ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall as usize)
-                                    .wrapping_neg()
-                            {
-                                return Err(CompressionError::TooLarge {
-                                    len: max_output.saturating_add(1),
-                                    max: max_output,
-                                });
-                            }
-                            return Err(CompressionError::Decompress(format!(
-                                "zstd error code {code} ({})",
-                                zstd::zstd_safe::get_error_name(code)
-                            )));
+                            return Err(zstd_error(code));
                         }
                     }
                 }
@@ -261,7 +602,7 @@ pub(crate) fn decompress(
             }
             #[cfg(not(feature = "compression-zstd"))]
             {
-                let _ = (input, max_output);
+                let _ = (input, max_output, budget);
                 Err(CompressionError::Unsupported("zstd"))
             }
         }
@@ -324,6 +665,197 @@ mod tests {
             decompress(CompressionAlgorithm::Zstd, b"not a zstd frame", 64 * 1024),
             Err(CompressionError::Decompress(_))
         ));
+    }
+
+    #[cfg(feature = "compression-gzip")]
+    #[test]
+    fn gzip_rejects_truncated_trailing_and_multimember_input() {
+        let data = b"gzip strict framing payload ".repeat(256);
+        let compressed = compress(CompressionAlgorithm::Gzip, &data).unwrap();
+        assert_eq!(
+            decompress(CompressionAlgorithm::Gzip, &compressed, data.len()).unwrap(),
+            data
+        );
+        for cut in [1usize, 4, 8, 12, compressed.len() / 2, compressed.len() - 1] {
+            let err = decompress(CompressionAlgorithm::Gzip, &compressed[..cut], data.len())
+                .expect_err("truncated gzip must fail");
+            assert!(
+                matches!(err, CompressionError::Decompress(_)),
+                "unexpected error for cut {cut}: {err:?}"
+            );
+        }
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(b"trailing-garbage");
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Gzip, &trailing, data.len()),
+            Err(CompressionError::Decompress(_))
+        ));
+        let mut two_members = compressed.clone();
+        two_members.extend_from_slice(&compressed);
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Gzip, &two_members, data.len() * 2),
+            Err(CompressionError::Decompress(_))
+        ));
+    }
+
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn zstd_strict_frame_framing_and_error_classification() {
+        use std::io::Write;
+
+        let data = b"zstd strict framing payload ".repeat(256);
+        let compressed = compress(CompressionAlgorithm::Zstd, &data).unwrap();
+        assert_eq!(
+            decompress(CompressionAlgorithm::Zstd, &compressed, data.len()).unwrap(),
+            data
+        );
+        for cut in [0usize, 1, 4, 5, compressed.len() / 2, compressed.len() - 1] {
+            let err = decompress(CompressionAlgorithm::Zstd, &compressed[..cut], data.len())
+                .expect_err("truncated zstd must fail");
+            assert!(
+                matches!(err, CompressionError::Decompress(_)),
+                "unexpected error for cut {cut}: {err:?}"
+            );
+        }
+        let mut trailing = compressed.clone();
+        trailing.extend_from_slice(b"x");
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &trailing, 64 * 1024),
+            Err(CompressionError::Decompress(_))
+        ));
+        let mut two_frames = compressed.clone();
+        two_frames.extend_from_slice(&compressed);
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &two_frames, 64 * 1024),
+            Err(CompressionError::Decompress(_))
+        ));
+        // Reserved frame-header bit / reserved block type are malformed
+        // (`Decompress`), not classified as `TooLarge`.
+        let mut reserved_flag = compressed.clone();
+        reserved_flag[4] |= 0x08;
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &reserved_flag, 64 * 1024),
+            Err(CompressionError::Decompress(_))
+        ));
+        let mut reserved_block = compressed.clone();
+        let fhd = reserved_block[4];
+        let single_segment = (fhd >> 5) & 1 == 1;
+        let fcs_flag = fhd >> 6;
+        let dict_flag = fhd & 0x03;
+        let mut pos = 5usize;
+        if !single_segment {
+            pos += 1;
+        }
+        pos += match dict_flag {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        pos += match fcs_flag {
+            0 => usize::from(single_segment),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        assert!(
+            reserved_block.len() > pos + 2,
+            "frame header unexpectedly long"
+        );
+        // Set block type bits (bits 1..2) to 3 (reserved).
+        reserved_block[pos] = (reserved_block[pos] & !0x06) | 0x06;
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &reserved_block, 64 * 1024),
+            Err(CompressionError::Decompress(_))
+        ));
+        // Structured error-code classification is exact: `windowTooLarge`
+        // maps to TooLarge while unrelated parameter errors do not.
+        {
+            use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
+            let window_code =
+                (ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge as usize).wrapping_neg();
+            let unsupported_code =
+                (ZSTD_ErrorCode::ZSTD_error_frameParameter_unsupported as usize).wrapping_neg();
+            assert!(zstd_window_too_large(window_code));
+            assert!(!zstd_window_too_large(unsupported_code));
+        }
+        // Unknown-content-size streaming frame with a tiny window and high
+        // expansion ratio: output must stop at max_output.
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(10))
+            .unwrap();
+        let bomb = vec![b'a'; 512 * 1024];
+        encoder.write_all(&bomb).unwrap();
+        let stream_frame = encoder.finish().unwrap();
+        let info = parse_zstd_frame(&stream_frame).unwrap();
+        assert!(info.content_size.is_none());
+        assert_eq!(info.window_size, 1024);
+        let plan =
+            decompression_plan(CompressionAlgorithm::Zstd, &stream_frame, 512 * 1024).unwrap();
+        assert_eq!(plan.expected_output, None);
+        assert!(plan.workspace >= zstd_stream_workspace(1024));
+        assert!(matches!(
+            decompress(CompressionAlgorithm::Zstd, &stream_frame, 64 * 1024),
+            Err(CompressionError::TooLarge { .. })
+        ));
+        let ok = decompress(CompressionAlgorithm::Zstd, &stream_frame, 512 * 1024).unwrap();
+        assert_eq!(ok, bomb);
+    }
+
+    #[cfg(any(feature = "compression-gzip", feature = "compression-zstd"))]
+    #[test]
+    fn append_bounded_grows_geometrically_and_charges_budget() {
+        struct CountingBudget {
+            calls: usize,
+            charged: usize,
+            cap: usize,
+        }
+        impl GrowBudget for CountingBudget {
+            fn grow(&mut self, additional: usize) -> bool {
+                if self.charged.saturating_add(additional) > self.cap {
+                    return false;
+                }
+                self.calls += 1;
+                self.charged += additional;
+                true
+            }
+        }
+        let mut budget = CountingBudget {
+            calls: 0,
+            charged: 0,
+            cap: usize::MAX,
+        };
+        let chunk = vec![0x5a_u8; 16 * 1024];
+        let mut out = Vec::new();
+        let max = 1024 * 1024;
+        for _ in 0..(max / chunk.len()) {
+            append_bounded(&mut out, &chunk, max, &mut budget).unwrap();
+        }
+        assert_eq!(out.len(), max);
+        assert!(
+            budget.calls <= 16,
+            "exact 16 KiB chunks caused {} reallocations",
+            budget.calls
+        );
+        assert!(out.capacity() <= max);
+        // Once the limit is reached, another byte fails as TooLarge without
+        // charging; a tight budget fails as BudgetExhausted without mutation.
+        assert!(matches!(
+            append_bounded(&mut out, b"x", max, &mut budget),
+            Err(CompressionError::TooLarge { .. })
+        ));
+        let mut out = Vec::new();
+        let mut tight = CountingBudget {
+            calls: 0,
+            charged: 0,
+            cap: 1024,
+        };
+        assert!(matches!(
+            append_bounded(&mut out, &vec![0u8; 8192], 8192, &mut tight),
+            Err(CompressionError::BudgetExhausted { .. })
+        ));
+        assert!(out.is_empty());
     }
 
     #[test]

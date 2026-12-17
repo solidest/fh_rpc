@@ -25,10 +25,10 @@ use super::{
     channel_id_for, channel_names, create_node, create_publisher, create_service,
     create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
     encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
-    parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes,
-    send_stream_frame_bytes, send_stream_frame_parts, service_borrow_limit, ChannelSlot,
-    ControlKind, ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery,
-    FrameKind, IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber,
+    parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes_with_cancel,
+    send_stream_frame_bytes_with_cancel, send_stream_frame_parts_with_cancel, service_borrow_limit,
+    ChannelSlot, ControlKind, ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit,
+    Discovery, FrameKind, IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber,
     OrderedControlQueue, PollWaiter,
 };
 
@@ -301,15 +301,15 @@ impl IpcClientRuntime {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        // Reject slots from calls in flight when their endpoint was removed
-        // (or its pool cleared). Otherwise resolver endpoint churn would
-        // recreate the pool entry and leak the slot/tasks indefinitely.
-        if self.endpoint_generation(endpoint) != generation {
-            return;
-        }
         let now = self.now_ms();
         slot.core.last_used_ms.store(now, Ordering::Release);
+        // Hold the pool lock across the closed/generation validation so
+        // clear_endpoint_pool/close_all cannot race between the check and
+        // re-insertion and revive a cleared map entry.
         let mut pools = lock(&self.slots);
+        if self.closed.load(Ordering::Acquire) || self.endpoint_generation(endpoint) != generation {
+            return;
+        }
         let list = pools.entry(endpoint).or_default();
         let cap = self.config.max_concurrent_channels.max(1);
         if list.len() >= cap {
@@ -540,16 +540,16 @@ impl IpcClientResources {
         state: &Arc<CallState>,
     ) -> Result<CreditPermit<'_>, RpcError> {
         loop {
+            if let Some(code) = self.ctl_state.error() {
+                self.mark_unusable();
+                let err = RpcError::from_reset_code(code);
+                state.finish_err(&err);
+                return Err(err);
+            }
             if self.is_closed() {
                 self.mark_unusable();
                 let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message("client is closed");
-                state.finish_err(&err);
-                return Err(err);
-            }
-            if let Some(code) = self.ctl_state.error() {
-                self.mark_unusable();
-                let err = RpcError::from_reset_code(code);
                 state.finish_err(&err);
                 return Err(err);
             }
@@ -606,7 +606,22 @@ impl IpcClientResources {
     fn close_for_runtime(&self) {
         self.mark_unusable();
         // Best-effort CANCEL so the server drops a running handler promptly.
-        self.send_control_sync(ControlMessage::cancel(reset_code::CANCELLED));
+        // Send it synchronously and bypass the ordered queue/closed flag so a
+        // pre-existing queued control frame cannot delay or drop the CANCEL.
+        let env = encode_control_envelope_stack(
+            self.channel_id,
+            &ControlMessage::cancel(reset_code::CANCELLED),
+        );
+        let core = &self.slot.core;
+        for _ in 0..128 {
+            if let Ok(sample) = core.c2s_pub.loan_slice_uninit(env.len()) {
+                let sample = sample.write_from_slice(&env);
+                if matches!(sample.send(), Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            std::thread::yield_now();
+        }
         self.ctl_state.set_peer_gone();
         self.slot.core.closed.store(true, Ordering::Release);
         self.slot.core.notify.notify_waiters();
@@ -668,6 +683,12 @@ async fn create_slot(
     ns_ip: Option<IpAddr>,
     call_id: u64,
 ) -> Result<Arc<IpcClientSlot>, RpcError> {
+    fn closed_error() -> RpcError {
+        RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+    }
+    if runtime.closed.load(Ordering::Acquire) {
+        return Err(closed_error());
+    }
     let port = endpoint.1;
     let slot_id = runtime.next_slot_id();
     let names = channel_names(&runtime.config, ns_ip, port, runtime.client_id, slot_id);
@@ -693,9 +714,12 @@ async fn create_slot(
         call_id,
         slot_id,
     };
-    send_sample_bytes(&inbox_pub, &discovery.encode())
-        .await
-        .map_err(|e| e.to_rpc())?;
+    {
+        let cancel = || runtime.closed.load(Ordering::Acquire);
+        send_sample_bytes_with_cancel(&inbox_pub, &discovery.encode(), &cancel)
+            .await
+            .map_err(|e| e.to_rpc())?;
+    }
 
     let deadline = tokio::time::Instant::now()
         .checked_add(cfg.connect_timeout)
@@ -703,9 +727,15 @@ async fn create_slot(
             RpcError::local_message(StatusCode::InvalidArgument, "connect_timeout overflow")
         })?;
     let resp_factory = loop {
+        if runtime.closed.load(Ordering::Acquire) {
+            return Err(closed_error());
+        }
         match open_service(&runtime.node, &names.resp) {
             Ok(f) => break f,
             Err(_) => {
+                if runtime.closed.load(Ordering::Acquire) {
+                    return Err(closed_error());
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC response channel not established"));
@@ -718,9 +748,15 @@ async fn create_slot(
     let resp_max_borrowed = service_borrow_limit(&resp_factory);
     let resp_sub = create_subscriber(&resp_factory, data_buffer).map_err(ipc_unavailable)?;
     let s2c_factory = loop {
+        if runtime.closed.load(Ordering::Acquire) {
+            return Err(closed_error());
+        }
         match open_service(&runtime.node, &names.s2c) {
             Ok(f) => break f,
             Err(_) => {
+                if runtime.closed.load(Ordering::Acquire) {
+                    return Err(closed_error());
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                         .with_message("IPC control channel not established"));
@@ -775,8 +811,14 @@ pub(crate) async fn setup_channel(
     call_id: u64,
     _limits: FrameLimits,
 ) -> Result<Arc<IpcClientResources>, RpcError> {
+    if runtime.closed.load(Ordering::Acquire) {
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
+    }
     let addr = entry.addr();
     let endpoint = (addr.ip().to_canonical(), addr.port());
+    let generation = runtime.endpoint_generation(endpoint);
     let ns_ip = runtime.resolve_ns_ip(endpoint.0, endpoint.1);
     let permit = ChannelSlot::try_acquire(
         Arc::clone(&runtime.active_channels),
@@ -814,9 +856,13 @@ pub(crate) async fn setup_channel(
             .store(false, Ordering::Release);
         break candidate;
     };
+    if runtime.closed.load(Ordering::Acquire) {
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
+    }
     let channel_id = channel_id_for(runtime.client_id, call_id);
     let queue_capacity = slot.core.queue_capacity;
-    let generation = runtime.endpoint_generation(endpoint);
     let resources = Arc::new(IpcClientResources {
         runtime: Arc::clone(runtime),
         endpoint,
@@ -830,14 +876,28 @@ pub(crate) async fn setup_channel(
         resp_seen_publisher: AtomicBool::new(false),
         reusable: AtomicBool::new(true),
     });
-    *lock(&resources.slot.core.current) = Some(Arc::downgrade(&resources));
-    {
+    // Register with the runtime under the active lock, rejecting the call if
+    // close_all raced with setup. This prevents a resource created just before
+    // close from escaping cancellation.
+    let registered = {
         let mut active = lock(&runtime.active);
-        if active.len() > 64 {
-            active.retain(|weak| weak.strong_count() > 0);
+        if runtime.closed.load(Ordering::Acquire) {
+            false
+        } else {
+            if active.len() > 64 {
+                active.retain(|weak| weak.strong_count() > 0);
+            }
+            active.push(Arc::downgrade(&resources));
+            true
         }
-        active.push(Arc::downgrade(&resources));
+    };
+    if !registered {
+        resources.mark_unusable();
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
     }
+    *lock(&resources.slot.core.current) = Some(Arc::downgrade(&resources));
     resources.slot.core.notify.notify_waiters();
     Ok(resources)
 }
@@ -1010,7 +1070,13 @@ impl IpcRequestWriter {
         self.state.check_interrupt()?;
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
-        let send = send_stream_frame_bytes(pub_, self.resources.channel_id, frame_bytes);
+        let cancel = || self.resources.is_closed();
+        let send = send_stream_frame_bytes_with_cancel(
+            pub_,
+            self.resources.channel_id,
+            frame_bytes,
+            &cancel,
+        );
         tokio::pin!(send);
         let res = tokio::select! {
             biased;
@@ -1060,12 +1126,14 @@ impl IpcRequestWriter {
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
         let traced_len = payload.len();
-        let send = send_stream_frame_parts(
+        let cancel = || self.resources.is_closed();
+        let send = send_stream_frame_parts_with_cancel(
             pub_,
             self.resources.channel_id,
             FrameType::Message.as_u8(),
             0,
             &payload,
+            &cancel,
         );
         tokio::pin!(send);
         let res = tokio::select! {
@@ -1130,7 +1198,18 @@ impl IpcRequestWriter {
             self.state.finish_err(&err);
             return Err(err);
         }
-        self.send_frame_bytes(frame_bytes).await?;
+        match self.send_frame_bytes(frame_bytes).await {
+            Ok(()) => {}
+            Err(e)
+                if self.resources.ctl_state().is_remote_fin()
+                    && e.code() == StatusCode::Cancelled =>
+            {
+                // Early rejection: stop accepting request batches and let the
+                // queued terminal STATUS surface on finish()/response read.
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
         self.state.messages_sent.fetch_add(1, Ordering::Relaxed);
         trace::emit_request_encoded(&self.state.span, self.state.event_level, payload_len);
         Ok(())
@@ -1155,8 +1234,12 @@ impl IpcRequestWriter {
             }
             Err(e) => {
                 let code = crate::proto::reset_code_for_error(&e);
+                let local_interrupt = matches!(
+                    e.code(),
+                    StatusCode::Cancelled | StatusCode::DeadlineExceeded
+                ) && e.origin() == Origin::Transport;
                 self.resources.fail_and_cancel(code);
-                if e.origin() == Origin::Transport {
+                if e.origin() == Origin::Transport && !local_interrupt {
                     self.resources.invalidate_endpoint();
                 }
                 self.state.finish_err(&e);
@@ -1197,17 +1280,17 @@ impl IpcResponseReader {
                 self.terminal = true;
                 return Err(e);
             }
-            if self.resources.is_closed() {
-                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                    .with_message("client is closed");
-                self.resources.mark_unusable();
+            if let Some(code) = self.resources.ctl_state().error() {
+                let err = RpcError::from_reset_code(code);
+                self.resources.fail_and_cancel(reset_code::CANCELLED);
                 self.terminal = true;
                 self.state.finish_err(&err);
                 return Err(err);
             }
-            if let Some(code) = self.resources.ctl_state().error() {
-                let err = RpcError::from_reset_code(code);
-                self.resources.fail_and_cancel(reset_code::CANCELLED);
+            if self.resources.is_closed() {
+                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("client is closed");
+                self.resources.mark_unusable();
                 self.terminal = true;
                 self.state.finish_err(&err);
                 return Err(err);
@@ -1387,7 +1470,10 @@ impl IpcResponseReader {
                     self.state.finish_err(&err);
                     return Err(err);
                 }
-                if pre.call_mode() != Some(expected_mode) || pre.call_id != expected_call_id {
+                if pre.method_name.is_some()
+                    || pre.call_mode() != Some(expected_mode)
+                    || pre.call_id != expected_call_id
+                {
                     let err = RpcError::local_message(
                         StatusCode::Internal,
                         "invalid IPC response preamble",

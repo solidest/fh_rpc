@@ -369,8 +369,42 @@ pub struct OutlierEjection {
     state: Mutex<HashMap<SocketAddr, EjectState>>,
     /// Endpoints removed by the resolver; late results for them must not
     /// recreate state until a fresh pick selects the address again.
-    removed: Mutex<std::collections::HashSet<SocketAddr>>,
+    removed: Mutex<RemovedEndpoints>,
     next_token: AtomicU64,
+}
+
+const MAX_REMOVED_TOMBSTONES: usize = 4096;
+
+#[derive(Default)]
+struct RemovedEndpoints {
+    set: std::collections::HashSet<SocketAddr>,
+    order: std::collections::VecDeque<SocketAddr>,
+}
+
+impl RemovedEndpoints {
+    fn insert(&mut self, addr: SocketAddr) {
+        if !self.set.insert(addr) {
+            return;
+        }
+        self.order.push_back(addr);
+        while self.set.len() > MAX_REMOVED_TOMBSTONES {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+
+    fn remove(&mut self, addr: &SocketAddr) {
+        if self.set.remove(addr) {
+            if let Some(pos) = self.order.iter().position(|a| a == addr) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn contains(&self, addr: &SocketAddr) -> bool {
+        self.set.contains(addr)
+    }
 }
 
 impl OutlierEjection {
@@ -379,7 +413,7 @@ impl OutlierEjection {
             config,
             inner,
             state: Mutex::new(HashMap::new()),
-            removed: Mutex::new(std::collections::HashSet::new()),
+            removed: Mutex::new(RemovedEndpoints::default()),
             next_token: AtomicU64::new(1),
         }
     }
@@ -622,7 +656,7 @@ impl LoadBalancer for OutlierEjection {
 
     fn on_result_with_token(&self, endpoint: &EndpointEntry, result: &CallOutcome, token: u64) {
         self.on_result_token_at(endpoint, result, token, Instant::now());
-        self.inner.on_result_with_token(endpoint, result, 0);
+        self.inner.on_result_with_token(endpoint, result, token);
     }
 
     fn on_endpoint_removed(&self, addr: SocketAddr) {
@@ -643,7 +677,7 @@ impl LoadBalancer for OutlierEjection {
                 state.probe = None;
             }
         }
-        self.inner.on_local_error(endpoint, 0);
+        self.inner.on_local_error(endpoint, token);
     }
 }
 
@@ -883,6 +917,49 @@ mod tests {
             "late result recreated removed endpoint state"
         );
         assert!(!lb.is_ejected_at(eps[0].addr(), t0));
+    }
+
+    #[test]
+    fn outlier_ejection_forwards_pick_token_and_bounds_tombstones() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Default)]
+        struct RecordingLb {
+            seen: StdMutex<Vec<u64>>,
+        }
+        impl LoadBalancer for RecordingLb {
+            fn pick(&self, endpoints: &[Arc<EndpointEntry>]) -> Option<Arc<EndpointEntry>> {
+                endpoints.first().cloned()
+            }
+            fn on_result_with_token(
+                &self,
+                _endpoint: &EndpointEntry,
+                _result: &CallOutcome,
+                token: u64,
+            ) {
+                self.seen.lock().unwrap().push(token);
+            }
+            fn on_local_error(&self, _endpoint: &EndpointEntry, token: u64) {
+                self.seen.lock().unwrap().push(token);
+            }
+        }
+        let recording = Arc::new(RecordingLb::default());
+        let lb = OutlierEjection::new(recording.clone(), OutlierEjectionConfig::default());
+        let eps = entries(1);
+        let (picked, token) = lb.pick_keyed_with_token(&eps, None).unwrap();
+        assert_ne!(token, 0);
+        lb.on_result_with_token(&picked, &CallOutcome::success(), token);
+        lb.on_local_error(&picked, token);
+        assert_eq!(recording.seen.lock().unwrap().as_slice(), &[token, token]);
+
+        let mut removed = RemovedEndpoints::default();
+        for i in 0..(MAX_REMOVED_TOMBSTONES + 64) {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 20000 + i).parse().unwrap();
+            removed.insert(addr);
+        }
+        assert_eq!(removed.set.len(), MAX_REMOVED_TOMBSTONES);
+        let first: SocketAddr = "127.0.0.1:20000".parse().unwrap();
+        assert!(!removed.contains(&first));
     }
 
     #[test]

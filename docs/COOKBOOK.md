@@ -58,11 +58,11 @@ cargo run -p fh_rpc --example metrics --all-features
 
 可选独立 crate：[`fh_rpc_ext`](../fh_rpc_ext)（独立 `[workspace]`，不修改核心依赖与 API）。组件：
 
-- `CircuitBreaker`：`CircuitBreakerConfig { failure_rate_threshold, minimum_calls, consecutive_failure_threshold, open_duration, window, half_open_max_probes, half_open_success_threshold }`（`minimum_calls <= 4096`，与有界观察窗口一致）；Closed 观察滑动窗口失败率与连续失败，任一阈值触发 Open；`open_duration` 后进入 HalfOpen 允许受限探测，**所有已启动探测均结束且成功数达到阈值后**才关闭（中性/取消释放探测槽但不计成功），任一探测失败立即重新 Open。通过 RAII `BreakerPermit` 记录结果：准入等待期间丢弃按中性处理，已激活调用未记录即 drop 按失败处理。
+- `CircuitBreaker`：`CircuitBreakerConfig { failure_rate_threshold, minimum_calls, consecutive_failure_threshold, open_duration, window, half_open_max_probes, half_open_success_threshold }`（`minimum_calls <= 4096`，与有界观察窗口一致）；Closed 观察滑动窗口失败率与连续失败，任一阈值触发 Open；`open_duration` 后进入 HalfOpen 允许受限探测，**所有已启动探测均结束且成功数达到阈值后**才关闭（中性/取消释放探测槽但不计成功），任一探测失败立即重新 Open。通过 RAII `BreakerPermit` 记录结果：未记录即 drop（包括准入等待期间，以及在途调用 future 被外部取消/丢弃/超时）一律按中性处理并释放半开探测槽；只有显式 `failure()` 才计为失败。
 - `ConcurrencyLimiter`：信号量限流；`acquire().await` 等待许可，`try_acquire()` 立即返回 `ResourceExhausted`；许可 drop 自动释放。
 - `RateLimiter`：令牌桶；`try_acquire_at(now)` 可确定性测试，`acquire().await` 异步等待。
 - `RetryBudget`：全局重试令牌桶，每次重试消耗 1 token，成功调用按 `refill_per_success` 补充，防止重试风暴。
-- `ResilientClient`：包装 `ClientHandle` 的一元调用入口，按 `断路器 → 速率限制 → 并发许可` 顺序准入，并在内部执行重试循环：策略重试只在 `opts.idempotent == true` 且有 `RetryPolicy` 时生效（`#[fh_rpc(idempotent)]` 仅设置核心生成 stub 的默认 `CallOptions`；`ResilientClient` 调用需由调用方显式传入 `CallOptions::default().with_idempotent(true)`）；`wait_for_ready` 仅重试**发送前**（pre-send）的传输层 `Unavailable`（幂等调用或发送前错误均可），远端已返回的 `Unavailable` 不重放；流式调用不重试。调用内部 handle 时清除幂等/重试/`wait_for_ready` 标记避免双重重试；重试前检查 `RetryBudget`，遵守 `RetryPolicy.total_budget`、调用截止时间、取消令牌和指数退避，重试预算令牌在真正发起下一次尝试前才扣除，退避后因关闭/截止/取消退出不会泄漏令牌；断路器的成功/失败按整次调用结果记录（含重试），应用错误、本地/准入错误与取消/超时按中性处理。
+- `ResilientClient`：包装 `ClientHandle` 的一元调用入口，按 `断路器 → 速率限制 → 并发许可` 顺序准入，并在内部执行重试循环：策略重试只在 `opts.idempotent == true` 且有 `RetryPolicy` 时生效（`#[fh_rpc(idempotent)]` 仅设置核心生成 stub 的默认 `CallOptions`；`ResilientClient` 调用需由调用方显式传入 `CallOptions::default().with_idempotent(true)`）；`wait_for_ready` 仅重试传输层 `Unavailable`：一元幂等调用或发送前（pre-send）错误可重试；流式调用仅可在请求流 OPEN/PREAMBLE 尚未送出时重试启动，绝不重放已发送部分请求的流；远端已返回的 `Unavailable` 不重放。`RetryPolicy` 仅对一元幂等调用生效。调用内部 handle 时清除幂等/重试/`wait_for_ready` 标记避免双重重试；重试前检查 `RetryBudget`，遵守 `RetryPolicy.total_budget`、调用截止时间、取消令牌和指数退避，重试预算令牌在真正发起下一次尝试前才扣除，退避后因关闭/截止/取消退出不会泄漏令牌；断路器的成功/失败按整次调用结果记录（含重试）：成功记成功；传输层 `Unavailable`/`Internal`/`ResourceExhausted`/`DataLoss`/`Unknown` 及远端 `Unavailable`/`Internal`/`DataLoss` 记失败；其余应用错误（如 `NotFound`、`InvalidArgument`）、本地/准入错误与取消/超时按中性处理。
 
 ```bash
 cargo test --manifest-path fh_rpc_ext/Cargo.toml
@@ -91,7 +91,7 @@ cargo run -p fh_rpc --example inspect --all-features
 
 核心不提供拦截器 API；横切逻辑通过普通 Rust 包装组合：
 
-- **包装生成的客户端 stub**：`AuthedGreeter` 在调用前做鉴权断言与默认参数注入（截止时间/幂等标记），调用后记录日志并透传错误；取消令牌通过 `CallOptions::with_cancel_token` 传入。与重试的交互：只有一元幂等方法（显式 `with_idempotent(true)` 或 `#[fh_rpc(idempotent)]`）才会使用 `RetryPolicy`，流式方法不重试；包装层不能重放已发送部分流的调用。取消会在任意 `.await` 点传播并由框架发送 `STREAM_RESET`/`STOP_SENDING`。
+- **包装生成的客户端 stub**：`AuthedGreeter` 在调用前做鉴权断言与默认参数注入（截止时间/幂等标记），调用后记录日志并透传错误；取消令牌通过 `CallOptions::with_cancel_token` 传入。与重试的交互：只有一元幂等方法（显式 `with_idempotent(true)` 或 `#[fh_rpc(idempotent)]`）才会使用 `RetryPolicy`，策略重试对一元幂等方法生效，流式方法不进行策略/幂等重试（`wait_for_ready` 仅可在请求流尚未送出时重试启动）；包装层不能重放已发送部分流的调用。取消会在任意 `.await` 点传播并由框架发送 `STREAM_RESET`/`STOP_SENDING`。
 - **包装服务端实现**：`MappedGreeter` 包装业务 trait 实现，把内部错误统一映射为对外 `RpcError`（保留 `InvalidArgument`/`NotFound`/`PermissionDenied`/`Unauthenticated` 等应用错误，其余收敛为 `Internal`）；panic 仍由框架每调用独立任务兜底映射 `Internal`。
 
 ```bash

@@ -18,4 +18,4 @@ cargo +nightly llvm-cov --workspace --all-features --doctests --summary-only
 
 | 版本 | 日期 | 命令 | Lines | Functions | Regions | 备注 |
 |---|---|---|---|---|---|---|
-| 1.0.0-rc.1+第七轮整改 | 2026-12-17 | `cargo +nightly llvm-cov --workspace --all-features --doctests --summary-only`（cargo-llvm-cov 0.9.4，nightly 1.102，macOS arm64） | 76.74%（16645/21690 行） | 77.05%（1528/1983） | 77.44%（15855/20475） | 第七轮整改后重测；CI `coverage` 作业使用 nightly 工具链复测并上传 lcov 与摘要 |
+| 1.0.0-rc.1+第七轮整改（第八轮修正列口径） | 2026-12-17 | `cargo +nightly llvm-cov --workspace --all-features --doctests --summary-only`（cargo-llvm-cov 0.9.4，nightly 1.102，macOS arm64） | 77.44%（15855/20475 行） | 77.05%（1528/1983） | 76.74%（16645/21690 区域） | 修正 Lines/Regions 列颠倒；CI `coverage` 作业使用 nightly 工具链复测并上传 lcov 与摘要 |

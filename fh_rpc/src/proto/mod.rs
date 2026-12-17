@@ -134,6 +134,29 @@ impl ProtoError {
     }
 }
 
+/// Map a status code to a stream reset code.
+///
+/// Deprecated compatibility helper retained for the 1.0 API surface; prefer
+/// [`reset_code_for_error`] which classifies the actual failure reason.
+#[deprecated(
+    since = "1.0.0-rc.1",
+    note = "use reset_code_for_error(&RpcError) to classify the actual failure"
+)]
+pub fn reset_code_for_status(code: crate::error::StatusCode) -> u32 {
+    // Preserve the historical status-code mapping for compatibility; new
+    // callers should classify the actual RpcError with reset_code_for_error.
+    match code {
+        crate::error::StatusCode::Cancelled => reset_code::CANCELLED,
+        crate::error::StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
+        crate::error::StatusCode::ResourceExhausted => reset_code::REFUSED,
+        crate::error::StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
+        crate::error::StatusCode::Internal | crate::error::StatusCode::Unavailable => {
+            reset_code::INTERNAL
+        }
+        _ => reset_code::PROTOCOL_ERROR,
+    }
+}
+
 /// Convert an [`crate::error::RpcError`] into the transport reset error code used to cancel
 /// or abort a stream.
 pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
@@ -147,5 +170,92 @@ pub fn reset_code_for_error(err: &crate::error::RpcError) -> u32 {
         // Unknown/application statuses are not stream-framing errors; when
         // used as an abort reason treat them as an internal failure.
         _ => reset_code::INTERNAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Origin, RpcError, StatusCode};
+
+    #[test]
+    fn proto_error_reset_codes_are_distinct_and_stable() {
+        assert_eq!(
+            ProtoError::TooLarge { len: 2, max: 1 }.reset_code(),
+            reset_code::MESSAGE_TOO_LARGE
+        );
+        assert_eq!(
+            ProtoError::PreambleTooLarge { len: 2, max: 1 }.reset_code(),
+            reset_code::PROTOCOL_ERROR,
+            "oversized PREAMBLE is a protocol error, not an oversized message"
+        );
+        assert_eq!(
+            ProtoError::UnsupportedVersion(9).reset_code(),
+            reset_code::UNIMPLEMENTED
+        );
+        assert_eq!(
+            ProtoError::UnknownMode(200).reset_code(),
+            reset_code::UNIMPLEMENTED
+        );
+        assert_eq!(
+            ProtoError::Truncated.reset_code(),
+            reset_code::PROTOCOL_ERROR
+        );
+        assert_eq!(
+            ProtoError::InvalidFlags(0x80).reset_code(),
+            reset_code::PROTOCOL_ERROR
+        );
+    }
+
+    #[test]
+    fn reset_code_maps_errors_and_deprecated_status_helper_remains_compatible() {
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::Cancelled, Origin::Local)),
+            reset_code::CANCELLED
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::DeadlineExceeded, Origin::Local)),
+            reset_code::DEADLINE_EXCEEDED
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(
+                StatusCode::ResourceExhausted,
+                Origin::Remote
+            )),
+            reset_code::REFUSED,
+            "ResourceExhausted maps to REFUSED, not MESSAGE_TOO_LARGE"
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::Unimplemented, Origin::Remote)),
+            reset_code::UNIMPLEMENTED
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::Internal, Origin::Remote)),
+            reset_code::INTERNAL
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::Unavailable, Origin::Transport)),
+            reset_code::INTERNAL
+        );
+        assert_eq!(
+            reset_code_for_error(&RpcError::new(StatusCode::NotFound, Origin::Remote)),
+            reset_code::INTERNAL
+        );
+        #[allow(deprecated)]
+        {
+            assert_eq!(
+                reset_code_for_status(StatusCode::ResourceExhausted),
+                reset_code::REFUSED
+            );
+            assert_eq!(
+                reset_code_for_status(StatusCode::Cancelled),
+                reset_code::CANCELLED
+            );
+            assert_eq!(
+                reset_code_for_status(StatusCode::NotFound),
+                reset_code::PROTOCOL_ERROR,
+                "deprecated helper retains historical status mapping"
+            );
+        }
     }
 }

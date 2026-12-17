@@ -1,0 +1,5 @@
+error: generic service methods are not supported; use concrete request/response types
+ --> tests/ui/invalid_generic_method.rs:6:16
+  |
+6 |     async fn m<T>(&self, req: String) -> Result<String, RpcError>;
+  |                ^

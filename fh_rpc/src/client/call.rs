@@ -578,12 +578,30 @@ pub(crate) async fn get_tcp_client(
         let peer = client_handshake(&mut stream, cfg, addr).await?;
         Ok::<(TcpStream, ConnectionPreface), RpcError>((stream, peer))
     };
-    let connect_res = match tokio::time::Instant::now().checked_add(connect_timeout) {
-        Some(deadline) => match tokio::time::timeout_at(deadline, connect_fut).await {
-            Ok(r) => r,
-            Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                .with_message("connect timeout")),
-        },
+    let close_wait = inner.closed_notify.notified();
+    tokio::pin!(close_wait);
+    close_wait.as_mut().enable();
+    if inner.closed.load(Ordering::Acquire) {
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
+        );
+    }
+    let connect_deadline = tokio::time::Instant::now().checked_add(connect_timeout);
+    let connect_res = match connect_deadline {
+        Some(deadline) => {
+            tokio::select! {
+                biased;
+                _ = &mut close_wait => Err(
+                    RpcError::new(StatusCode::Unavailable, Origin::Local)
+                        .with_message("client is closed")
+                ),
+                r = tokio::time::timeout_at(deadline, connect_fut) => match r {
+                    Ok(r) => r,
+                    Err(_) => Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("connect timeout")),
+                },
+            }
+        }
         None => Err(RpcError::local_message(
             StatusCode::InvalidArgument,
             "connect_timeout overflow",
@@ -592,12 +610,21 @@ pub(crate) async fn get_tcp_client(
     let (stream, peer) = match connect_res {
         Ok(v) => v,
         Err(e) => {
+            if inner.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                    .with_message("client is closed"));
+            }
             let attempt = prior_attempt.saturating_add(1).max(1);
             let until = schedule_backoff(inner, attempt);
             *guard = EndpointConnState::Backoff { attempt, until };
             return Err(e.mark_pre_send());
         }
     };
+    if entry.is_retired() {
+        return Err(
+            RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("endpoint retired")
+        );
+    }
     let (tx, rx) = incoming_stream_channel(timeout);
     let conn = MuxConnection::start(
         stream,
@@ -686,24 +713,27 @@ async fn tcp_incoming_loop(
                                     return;
                                 }
                                 Err(e) => {
-                                    if e.code() == StatusCode::Cancelled {
-                                        if stream.peer_reset_code().is_some() {
-                                            // The server reset its response
-                                            // stream before PREAMBLE; wake any
-                                            // pending waiter rather than hang.
-                                            let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                            fail_unidentified_pending(
-                                                &pending,
-                                                &stream_conn,
-                                                "response stream reset before preamble",
-                                            );
-                                        } else {
-                                            // A response stream abandoned by a
-                                            // cancelled/timed-out call is reset
-                                            // locally; do not poison unrelated
-                                            // pending calls on this connection.
-                                            let _ = stream.release().await;
+                                    if stream.peer_reset_code().is_some()
+                                        || e.code() == StatusCode::Cancelled
+                                    {
+                                        // A single response stream reset before
+                                        // its PREAMBLE (usually a cancelled or
+                                        // timed-out call) must not poison other
+                                        // concurrent calls or close the shared
+                                        // connection. If the reset arrived
+                                        // after a complete PREAMBLE was already
+                                        // buffered, wake only that caller with
+                                        // the reset-mapped error.
+                                        if let Some(call_id) =
+                                            stream.reset_preamble_call_id()
+                                        {
+                                            if let Some(item) =
+                                                take_or_note_cancelled(&pending, call_id)
+                                            {
+                                                let _ = item.tx.send(Err(e.clone()));
+                                            }
                                         }
+                                        let _ = stream.release().await;
                                         return;
                                     }
                                     if e.code() == StatusCode::ResourceExhausted {
@@ -745,6 +775,24 @@ async fn tcp_incoming_loop(
                                     return;
                                 }
                             };
+                            if pre.method_name.is_some() {
+                                let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
+                                let sender = take_or_note_cancelled(&pending, pre.call_id);
+                                if let Some(item) = sender {
+                                    let _ = item.tx.send(Err(RpcError::new(
+                                        StatusCode::Internal,
+                                        Origin::Remote,
+                                    )
+                                    .with_message("response preamble must not carry method name")));
+                                } else {
+                                    fail_unidentified_pending(
+                                        &pending,
+                                        &stream_conn,
+                                        "invalid response preamble",
+                                    );
+                                }
+                                return;
+                            }
                             if stream.kind() != StreamKind::Uni {
                                 let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                 let sender = take_or_note_cancelled(&pending, pre.call_id);

@@ -427,7 +427,7 @@ pub(crate) fn parse_raw_sample(
 
 pub(crate) fn validate_ipc_frame_header(header: &FrameHeader) -> Result<(), ProtoError> {
     if header.ty == crate::proto::FrameType::Preamble.as_u8() {
-        if header.flags & !0x03 != 0 {
+        if header.flags != 0 {
             return Err(ProtoError::InvalidFlags(header.flags));
         }
     } else if header.flags != 0 {
@@ -521,11 +521,10 @@ pub(crate) fn encode_control_envelope_stack(
     out
 }
 
-/// Loan one shared-memory sample and fill it from a sequence of parts without
-/// an intermediate envelope buffer allocation.
-pub(crate) async fn send_sample_parts(
+pub(crate) async fn send_sample_parts_with_cancel(
     publisher: &IpcPublisher,
     parts: &[&[u8]],
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), IpcSendError> {
     let total = parts
         .iter()
@@ -560,6 +559,9 @@ pub(crate) async fn send_sample_parts(
     };
     let mut attempts = 0u32;
     loop {
+        if cancel() {
+            return Err(IpcSendError::Cancelled);
+        }
         match publisher.loan_slice_uninit(total) {
             Ok(sample) => {
                 let sample = sample.write_from_slice(contiguous);
@@ -572,6 +574,9 @@ pub(crate) async fn send_sample_parts(
                             ));
                         }
                         tokio::time::sleep(Duration::from_micros(100)).await;
+                        if cancel() {
+                            return Err(IpcSendError::Cancelled);
+                        }
                     }
                     Ok(_) => return Ok(()),
                     Err(e) => return Err(IpcSendError::SendFailed(format!("{e:?}"))),
@@ -583,6 +588,9 @@ pub(crate) async fn send_sample_parts(
                     return Err(IpcSendError::LoanFailed);
                 }
                 tokio::time::sleep(Duration::from_micros(100)).await;
+                if cancel() {
+                    return Err(IpcSendError::Cancelled);
+                }
             }
         }
     }
@@ -609,11 +617,21 @@ pub(crate) async fn send_stream_frame_bytes(
     channel_id: u64,
     frame_bytes: &[u8],
 ) -> Result<(), IpcSendError> {
+    let never = || false;
+    send_stream_frame_bytes_with_cancel(publisher, channel_id, frame_bytes, &never).await
+}
+
+pub(crate) async fn send_stream_frame_bytes_with_cancel(
+    publisher: &IpcPublisher,
+    channel_id: u64,
+    frame_bytes: &[u8],
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<(), IpcSendError> {
     if u32::try_from(frame_bytes.len()).is_err() {
         return Err(IpcSendError::LoanFailed);
     }
     let header = envelope_header(channel_id, FrameKind::StreamFrame, frame_bytes.len());
-    send_sample_parts(publisher, &[&header, frame_bytes]).await
+    send_sample_parts_with_cancel(publisher, &[&header, frame_bytes], cancel).await
 }
 
 /// Send one MESSAGE/STATUS stream frame by writing envelope and stream-frame
@@ -624,6 +642,18 @@ pub(crate) async fn send_stream_frame_parts(
     ty: u8,
     flags: u8,
     payload: &[u8],
+) -> Result<(), IpcSendError> {
+    let never = || false;
+    send_stream_frame_parts_with_cancel(publisher, channel_id, ty, flags, payload, &never).await
+}
+
+pub(crate) async fn send_stream_frame_parts_with_cancel(
+    publisher: &IpcPublisher,
+    channel_id: u64,
+    ty: u8,
+    flags: u8,
+    payload: &[u8],
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), IpcSendError> {
     let payload_len = u32::try_from(payload.len()).map_err(|_| IpcSendError::LoanFailed)?;
     let frame_payload_len = 6usize
@@ -639,7 +669,7 @@ pub(crate) async fn send_stream_frame_parts(
         len: payload_len,
     }
     .encode();
-    send_sample_parts(publisher, &[&header, &stream_header, payload]).await
+    send_sample_parts_with_cancel(publisher, &[&header, &stream_header, payload], cancel).await
 }
 
 /// Error sending an IPC sample.
@@ -647,6 +677,7 @@ pub(crate) async fn send_stream_frame_parts(
 pub(crate) enum IpcSendError {
     LoanFailed,
     SendFailed(String),
+    Cancelled,
 }
 
 impl IpcSendError {
@@ -660,6 +691,8 @@ impl IpcSendError {
                 RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message(format!("IPC send failed: {msg}"))
             }
+            IpcSendError::Cancelled => RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                .with_message("IPC send cancelled"),
         }
     }
 }
@@ -670,8 +703,20 @@ pub(crate) async fn send_sample_bytes(
     publisher: &IpcPublisher,
     bytes: &[u8],
 ) -> Result<(), IpcSendError> {
+    let never = || false;
+    send_sample_bytes_with_cancel(publisher, bytes, &never).await
+}
+
+pub(crate) async fn send_sample_bytes_with_cancel(
+    publisher: &IpcPublisher,
+    bytes: &[u8],
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<(), IpcSendError> {
     let mut attempts = 0u32;
     loop {
+        if cancel() {
+            return Err(IpcSendError::Cancelled);
+        }
         match publisher.loan_slice_uninit(bytes.len()) {
             Ok(sample) => {
                 let sample = sample.write_from_slice(bytes);
@@ -687,6 +732,9 @@ pub(crate) async fn send_sample_bytes(
                             ));
                         }
                         tokio::time::sleep(Duration::from_micros(100)).await;
+                        if cancel() {
+                            return Err(IpcSendError::Cancelled);
+                        }
                     }
                     Ok(_) => return Ok(()),
                     Err(e) => return Err(IpcSendError::SendFailed(format!("{e:?}"))),
@@ -698,6 +746,9 @@ pub(crate) async fn send_sample_bytes(
                     return Err(IpcSendError::LoanFailed);
                 }
                 tokio::time::sleep(Duration::from_micros(100)).await;
+                if cancel() {
+                    return Err(IpcSendError::Cancelled);
+                }
             }
         }
     }
@@ -1235,7 +1286,16 @@ mod tests {
             flags: 0x03,
             len: 10,
         };
-        assert!(validate_ipc_frame_header(&preamble).is_ok());
+        assert!(matches!(
+            validate_ipc_frame_header(&preamble),
+            Err(crate::proto::ProtoError::InvalidFlags(_))
+        ));
+        let plain_preamble = crate::proto::FrameHeader {
+            ty: crate::proto::FrameType::Preamble.as_u8(),
+            flags: 0,
+            len: 10,
+        };
+        assert!(validate_ipc_frame_header(&plain_preamble).is_ok());
         let plain_message = crate::proto::FrameHeader {
             ty: crate::proto::FrameType::Message.as_u8(),
             flags: 0,

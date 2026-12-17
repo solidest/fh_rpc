@@ -208,14 +208,9 @@ pub struct BreakerPermit<'a> {
     half_open: bool,
     epoch: u64,
     finished: bool,
-    armed: bool,
 }
 
 impl<'a> BreakerPermit<'a> {
-    pub(crate) fn activate(&mut self) {
-        self.armed = true;
-    }
-
     /// Record a successful call outcome.
     pub fn success(mut self) {
         self.finished = true;
@@ -269,13 +264,15 @@ impl<'a> BreakerPermit<'a> {
 impl Drop for BreakerPermit<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            let outcome = if self.armed {
-                BreakerOutcome::Failure
-            } else {
-                BreakerOutcome::Neutral
-            };
-            self.breaker
-                .record_permit_at(self.epoch, self.half_open, outcome, Instant::now());
+            // Dropping an active future (external timeout/select/cancel) is
+            // an inconclusive outcome: release any half-open slot without
+            // counting a backend failure. Explicit failures use `failure()`.
+            self.breaker.record_permit_at(
+                self.epoch,
+                self.half_open,
+                BreakerOutcome::Neutral,
+                Instant::now(),
+            );
         }
     }
 }
@@ -313,18 +310,14 @@ impl CircuitBreaker {
 
     /// Acquire an admission permit at an explicit timestamp (deterministic tests).
     pub fn try_acquire_at(&self, now: Instant) -> Result<BreakerPermit<'_>, BreakerError> {
-        self.try_acquire_at_armed(now, true)
+        self.try_acquire_at_inner(now)
     }
 
     fn try_acquire_at_deferred(&self, now: Instant) -> Result<BreakerPermit<'_>, BreakerError> {
-        self.try_acquire_at_armed(now, false)
+        self.try_acquire_at_inner(now)
     }
 
-    fn try_acquire_at_armed(
-        &self,
-        now: Instant,
-        armed: bool,
-    ) -> Result<BreakerPermit<'_>, BreakerError> {
+    fn try_acquire_at_inner(&self, now: Instant) -> Result<BreakerPermit<'_>, BreakerError> {
         let mut inner = self.lock();
         match inner.state {
             BreakerState::Closed => Ok(BreakerPermit {
@@ -332,7 +325,6 @@ impl CircuitBreaker {
                 half_open: false,
                 epoch: inner.epoch,
                 finished: false,
-                armed,
             }),
             BreakerState::Open => {
                 let elapsed = now.saturating_duration_since(inner.opened_at);
@@ -346,7 +338,6 @@ impl CircuitBreaker {
                         half_open: true,
                         epoch: inner.epoch,
                         finished: false,
-                        armed,
                     })
                 } else {
                     Err(BreakerError::Open {
@@ -366,7 +357,6 @@ impl CircuitBreaker {
                         half_open: true,
                         epoch: inner.epoch,
                         finished: false,
-                        armed,
                     })
                 }
             }
@@ -415,28 +405,26 @@ impl CircuitBreaker {
     }
 
     fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
-        inner.window.push_back((now, ok));
-        if !ok {
-            inner.window_failures = inner.window_failures.saturating_add(1);
-        }
-        while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
-            if let Some((_, was_fail)) = inner.window.pop_front() {
-                if was_fail {
-                    inner.window_failures = inner.window_failures.saturating_sub(1);
-                }
-            }
-        }
+        inner.window.push_back((now, !ok));
+        // Instants may arrive out of order (explicit timestamps or concurrent
+        // completions). Prune every expired sample, not just a sorted prefix.
         let cutoff = now.checked_sub(self.config.window);
-        while let Some(&(ts, was_fail)) = inner.window.front() {
-            if cutoff.is_some_and(|c| ts < c) {
-                inner.window.pop_front();
-                if was_fail {
-                    inner.window_failures = inner.window_failures.saturating_sub(1);
-                }
-            } else {
+        inner
+            .window
+            .retain(|(ts, _)| cutoff.is_none_or(|c| *ts >= c));
+        while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
+            let Some(oldest) = inner
+                .window
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(idx, _)| idx)
+            else {
                 break;
-            }
+            };
+            inner.window.remove(oldest);
         }
+        inner.window_failures = inner.window.iter().filter(|(_, failed)| *failed).count() as u32;
         if ok {
             inner.consecutive_failures = 0;
         } else {
@@ -590,17 +578,17 @@ pub struct ConcurrencyPermit {
 // Token-bucket rate limiter
 // ---------------------------------------------------------------------------
 
-struct TokenBucket {
-    tokens: f64,
-    last: Instant,
-}
-
 /// Client-side token-bucket rate limiter. `try_acquire_at` allows deterministic
 /// unit tests without real sleeps.
 pub struct RateLimiter {
     rate_per_second: f64,
     burst: f64,
     bucket: Mutex<TokenBucket>,
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last: Option<tokio::time::Instant>,
 }
 
 impl fmt::Debug for RateLimiter {
@@ -625,24 +613,27 @@ impl RateLimiter {
             burst: f64::from(burst),
             bucket: Mutex::new(TokenBucket {
                 tokens: f64::from(burst),
-                last: Instant::now(),
+                last: None,
             }),
         })
     }
 
-    fn refill(&self, bucket: &mut TokenBucket, now: Instant) {
-        if now <= bucket.last {
+    fn refill(&self, bucket: &mut TokenBucket, now: tokio::time::Instant) {
+        let Some(last) = bucket.last else {
+            bucket.last = Some(now);
+            return;
+        };
+        if now <= last {
             // Never move `last` backwards; a backwards timestamp would
-            // otherwise grant extra tokens on the following real-time call.
+            // otherwise grant extra tokens on the following call.
             return;
         }
-        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        let elapsed = now.duration_since(last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.rate_per_second).min(self.burst);
-        bucket.last = now;
+        bucket.last = Some(now);
     }
 
-    /// Try to consume one token at an explicit timestamp.
-    pub fn try_acquire_at(&self, now: Instant) -> Result<(), Duration> {
+    fn try_acquire_tokio(&self, now: tokio::time::Instant) -> Result<(), Duration> {
         let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
         self.refill(&mut bucket, now);
         if bucket.tokens >= 1.0 {
@@ -650,13 +641,25 @@ impl RateLimiter {
             Ok(())
         } else {
             let missing = 1.0 - bucket.tokens;
-            Err(Duration::from_secs_f64(missing / self.rate_per_second))
+            let secs = (missing / self.rate_per_second).max(0.0);
+            let wait = Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX);
+            // Avoid a zero-duration tight loop when rate is extremely high.
+            if wait.is_zero() {
+                Err(Duration::from_micros(1))
+            } else {
+                Err(wait)
+            }
         }
+    }
+
+    /// Try to consume one token at an explicit timestamp.
+    pub fn try_acquire_at(&self, now: Instant) -> Result<(), Duration> {
+        self.try_acquire_tokio(tokio::time::Instant::from_std(now))
     }
 
     /// Try to consume one token immediately.
     pub fn try_acquire(&self) -> Result<(), Duration> {
-        self.try_acquire_at(Instant::now())
+        self.try_acquire_tokio(tokio::time::Instant::now())
     }
 
     /// Wait until one token is available, then consume it.
@@ -667,6 +670,11 @@ impl RateLimiter {
                 Err(wait) => tokio::time::sleep(wait).await,
             }
         }
+    }
+
+    fn refund_one(&self) {
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        bucket.tokens = (bucket.tokens + 1.0).min(self.burst);
     }
 }
 
@@ -948,7 +956,7 @@ impl ResilientClient {
 
         // Admission: breaker → rate limit → concurrency. Admission/cancel
         // outcomes are neutral for the breaker.
-        let mut permit = match self.breaker.try_acquire_at_deferred(now) {
+        let permit = match self.breaker.try_acquire_at_deferred(now) {
             Ok(p) => p,
             Err(e) => {
                 return Err(RpcError::local_message(
@@ -958,20 +966,28 @@ impl ResilientClient {
             }
         };
 
-        if let Some(rate) = &self.rate {
+        let mut rate_guard = if let Some(rate) = &self.rate {
             if let Err(e) =
                 wait_rate(rate, deadline, opts.cancel_token.as_ref(), &self.handle).await
             {
                 permit.neutral();
                 return Err(e);
             }
-        }
+            Some(RateTokenGuard {
+                rate,
+                charged: true,
+            })
+        } else {
+            None
+        };
         let _guard = if let Some(limiter) = &self.concurrency {
             match wait_concurrency(limiter, deadline, opts.cancel_token.as_ref(), &self.handle)
                 .await
             {
                 Ok(g) => Some(g),
                 Err(e) => {
+                    // The request was never sent; refund the rate token.
+                    drop(rate_guard.take());
                     permit.neutral();
                     return Err(e);
                 }
@@ -979,9 +995,6 @@ impl ResilientClient {
         } else {
             None
         };
-        // Admission succeeded; from here on a dropped attempt counts as a
-        // backend failure (unless explicitly neutralized).
-        permit.activate();
 
         let mut attempt: u32 = 1;
         let mut last_err: Option<RpcError> = None;
@@ -1026,6 +1039,11 @@ impl ResilientClient {
                         finish_breaker(permit, &Err(err.clone()));
                         return Err(err);
                     }
+                }
+            }
+            if attempt == 1 {
+                if let Some(guard) = rate_guard.as_mut() {
+                    guard.charged = false;
                 }
             }
             let mut inner_opts = opts.clone();
@@ -1158,6 +1176,19 @@ fn min_deadline(
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         (None, None) => None,
+    }
+}
+
+struct RateTokenGuard<'a> {
+    rate: &'a RateLimiter,
+    charged: bool,
+}
+
+impl Drop for RateTokenGuard<'_> {
+    fn drop(&mut self) {
+        if self.charged {
+            self.rate.refund_one();
+        }
     }
 }
 
@@ -1392,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn breaker_drop_marks_failure() {
+    fn breaker_drop_is_neutral() {
         let cfg = CircuitBreakerConfig {
             consecutive_failure_threshold: 1,
             ..Default::default()
@@ -1400,6 +1431,10 @@ mod tests {
         let b = CircuitBreaker::new(cfg).unwrap();
         let p = b.try_acquire().unwrap();
         drop(p);
+        assert_eq!(b.state(), BreakerState::Closed);
+        // Explicit failure outcomes still open the breaker.
+        let p = b.try_acquire().unwrap();
+        p.failure();
         assert_eq!(b.state(), BreakerState::Open);
     }
 
@@ -1712,6 +1747,107 @@ mod tests {
         let p = b.try_acquire_at(t1).unwrap();
         p.success_at(t1);
         assert_eq!(b.state_at(t1), BreakerState::Closed);
+    }
+
+    #[test]
+    fn breaker_window_prunes_expired_out_of_order_samples() {
+        let cfg = CircuitBreakerConfig {
+            failure_rate_threshold: 0.5,
+            minimum_calls: 3,
+            consecutive_failure_threshold: 100,
+            window: Duration::from_secs(10),
+            open_duration: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0 + Duration::from_secs(100), false, false);
+        b.record_at(t0, false, false);
+        // At t0+50s the t0 sample is outside the 10s window even though it is
+        // stored behind the timestamp from t0+100s and must be pruned.
+        b.record_at(t0 + Duration::from_secs(50), false, true);
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(50)),
+            BreakerState::Closed,
+            "expired out-of-order sample must not count toward failure rate"
+        );
+        b.record_at(t0 + Duration::from_secs(50), false, false);
+        assert_eq!(b.state_at(t0 + Duration::from_secs(50)), BreakerState::Open);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limiter_acquire_uses_virtual_time_and_extreme_rate_is_bounded() {
+        let limiter = std::sync::Arc::new(RateLimiter::new(1, 1).unwrap());
+        limiter.acquire().await;
+        let l2 = std::sync::Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move { l2.acquire().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "rate limiter must wait for refill");
+        tokio::time::advance(Duration::from_millis(999)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter did not wake after one second")
+            .unwrap();
+
+        // Maximum rate must not produce a zero-duration tight loop.
+        let fast = std::sync::Arc::new(RateLimiter::new(u32::MAX, 1).unwrap());
+        fast.acquire().await;
+        let f2 = std::sync::Arc::clone(&fast);
+        let waiter = tokio::spawn(async move { f2.acquire().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        tokio::time::advance(Duration::from_micros(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("extreme-rate waiter did not wake")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_token_refunded_when_concurrency_admission_fails() {
+        let mut cfg = fh_rpc::ClientConfig {
+            transport_mode: fh_rpc::TransportMode::Tcp,
+            ..Default::default()
+        };
+        cfg.ipc.enabled = false;
+        let client = fh_rpc::Client::new(cfg).await.unwrap();
+        let mut resilient = ResilientClient::new(
+            client.handle(),
+            ResilienceConfig {
+                breaker: CircuitBreakerConfig {
+                    consecutive_failure_threshold: 100,
+                    ..Default::default()
+                },
+                max_concurrent: Some(1),
+                rate_limit: Some((1, 1)),
+                retry: None,
+                retry_budget: None,
+            },
+        )
+        .unwrap();
+        let limiter = ConcurrencyLimiter::new(1).unwrap();
+        let held = limiter.try_acquire().unwrap();
+        resilient.concurrency = Some(limiter);
+        let err = resilient
+            .call_unary(
+                "Svc/m",
+                vec![1, 2, 3],
+                CallOptions::default().with_deadline(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), StatusCode::DeadlineExceeded);
+        let tokens = resilient.rate.as_ref().unwrap().bucket.lock().unwrap().tokens;
+        assert!(
+            (tokens - 1.0).abs() < 1e-9,
+            "rate token was not refunded after failed admission: {tokens}"
+        );
+        assert_eq!(resilient.breaker().state(), BreakerState::Closed);
+        drop(held);
+        client.close().await;
     }
 
     #[test]

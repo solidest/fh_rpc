@@ -181,13 +181,14 @@ fn extract_result_ok(ty: &Type) -> Option<Type> {
     None
 }
 
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 struct MethodAttrs {
     idempotent: bool,
     default_deadline_ms: Option<u64>,
     compression: Option<String>,
 }
 
+#[derive(Debug)]
 struct ParsedMethod {
     original: TraitItemFn,
     mode: Mode,
@@ -249,7 +250,7 @@ fn parse_method_attrs(
     Ok((parsed, docs))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Unary,
     ServerStream,
@@ -273,6 +274,19 @@ fn parse_method(
     service_name: &str,
     trait_lifetimes: &[Ident],
 ) -> Result<ParsedMethod, syn::Error> {
+    // Method-level type/const generics cannot be dispatched without concrete
+    // wire types; reject them explicitly rather than emitting invalid code.
+    for param in &method.sig.generics.params {
+        match param {
+            syn::GenericParam::Type(_) | syn::GenericParam::Const(_) => {
+                return Err(syn::Error::new_spanned(
+                    param,
+                    "generic service methods are not supported; use concrete request/response types",
+                ));
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
     let sig = &method.sig;
     let receiver_ok = matches!(
         sig.inputs.first(),
@@ -1006,24 +1020,24 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_lifetimes_precede_type_and_const_generics() {
+    fn generic_methods_are_rejected_explicitly() {
         let type_method: TraitItemFn = parse_quote! {
             async fn m<T>(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
         };
-        let parsed = parse_method(&type_method, "Svc", &[]).unwrap();
-        let text = parsed.normalized.to_token_stream().to_string();
+        let err = parse_method(&type_method, "Svc", &[]).unwrap_err();
         assert!(
-            text.contains("fn m < '__fh_rpc_a , T >"),
-            "lifetime must precede type generics: {text}"
+            err.to_string()
+                .contains("generic service methods are not supported"),
+            "unexpected type-generic diagnostic: {err}"
         );
         let const_method: TraitItemFn = parse_quote! {
             async fn m<const N: usize>(&self, req: Doc<'_>) -> Result<Doc<'_>, RpcError>;
         };
-        let parsed = parse_method(&const_method, "Svc", &[]).unwrap();
-        let text = parsed.normalized.to_token_stream().to_string();
+        let err = parse_method(&const_method, "Svc", &[]).unwrap_err();
         assert!(
-            text.contains("fn m < '__fh_rpc_a , const N : usize >"),
-            "lifetime must precede const generics: {text}"
+            err.to_string()
+                .contains("generic service methods are not supported"),
+            "unexpected const-generic diagnostic: {err}"
         );
     }
 }

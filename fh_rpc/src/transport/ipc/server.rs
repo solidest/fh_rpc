@@ -260,20 +260,19 @@ async fn accept_loop(
                         });
                     }
                     None => {
-                        let Ok(waiter) = Arc::clone(&reject_waiters).try_acquire_owned() else {
-                            tracing::error!(
-                                target: "fh_rpc",
-                                "IPC reject queue full; dropping discovery"
-                            );
-                            continue;
-                        };
+                        let waiter_sem = Arc::clone(&reject_waiters);
                         let sem = Arc::clone(&reject_limit);
                         let node = Arc::clone(&node);
                         let cfg = config.clone();
                         let shutdown = Arc::clone(&shutdown);
                         let shutdown_notify = Arc::clone(&shutdown_notify);
                         tokio::spawn(async move {
-                            let _waiter = waiter;
+                            // Queue if the bounded waiter semaphore is full
+                            // rather than silently dropping the discovery;
+                            // clients keep waiting for a real rejection.
+                            let Ok(_waiter) = waiter_sem.acquire_owned().await else {
+                                return;
+                            };
                             let notified = shutdown_notify.notified();
                             tokio::pin!(notified);
                             notified.as_mut().enable();
@@ -1168,7 +1167,18 @@ impl IpcServerBackend {
                 return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                     .with_message("IPC client disappeared"));
             }
-            match super::try_receive(&self.core.req_sub) {
+            let received = {
+                let current = lock(&self.core.current);
+                let is_current = current
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &self.call) && c.channel_id == self.channel_id);
+                if !is_current {
+                    return Err(RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                        .with_message("IPC call backend is no longer active"));
+                }
+                super::try_receive(&self.core.req_sub)
+            };
+            match received {
                 Ok(Some(sample)) => {
                     waiter.activity();
                     // Batch request credit returns once half the queue has
@@ -1441,18 +1451,14 @@ impl IpcServerBackend {
             res.map_err(|e| e.to_rpc())
         }
         .await;
-        if send_result.is_err() {
-            // Never leave the peer waiting without any terminal signal.
-            self.send_control_sync(ControlMessage::stop_sending(
-                crate::proto::reset_code::INTERNAL,
-            ));
-            self.send_control_sync(ControlMessage::fin());
-            return send_result;
-        }
+        // On send failure let ServerCall::finish_status abort_response send
+        // the single STOP_SENDING(actual code)+FIN pair; sending INTERNAL here
+        // would mask the real reason in the client's first-error-wins state.
+        send_result?;
         // FIN is best-effort and must not turn an already-sent STATUS into a
         // timeout failure. The ordered control sender preserves STOP/FIN order.
         self.send_control_sync(ControlMessage::fin());
-        send_result
+        Ok(())
     }
 
     /// Send an arbitrary pre-encoded stream frame using one response credit.
@@ -1537,9 +1543,8 @@ fn encode_response_preamble(
         method_name: None,
         trace_context: None,
     };
-    let flags = pre.flags;
     let payload = pre.encode().map_err(proto_rpc_local)?;
-    Frame::preamble(flags, payload)
+    Frame::preamble(0, payload)
         .encode()
         .map_err(proto_rpc_local)
 }

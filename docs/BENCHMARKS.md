@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 |---|---|
-| 报告版本 | 6.18（2026-12-17，第七轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
-| 对应需求 | PRD v1.28 6.1 / AC-09 |
-| 对应设计 | DESIGN v1.27（4.5、6.10、6.11、12.1、12.4、18、19） |
+| 报告版本 | 6.19（2026-12-18，第八轮评审整改复测；主基准沿用阶段 C 实测，内存/分配/CPU 为当前 alloc_probe 实测） |
+| 对应需求 | PRD v1.29 6.1 / AC-09 |
+| 对应设计 | DESIGN v1.28（4.5、6.10、6.11、12.1、12.4、18、19） |
 | 基准脚本 | `fh_rpc/benches/rpc_bench.rs`（criterion 0.5.1）、`fh_rpc/examples/alloc_probe.rs`、`scripts/bench_gate.py` |
 
 ## 1. 环境快照
@@ -56,7 +56,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 ## 3. 实测结果与判定（当前口径：阶段 C 复测，3 次中位数；历史轮次记录见 §3.2–§3.5）
 
-| 指标 | PRD 6.1 达标线 | 实测（6.18 当前口径，p50/3 次中位数） | 判定 |
+| 指标 | PRD 6.1 达标线 | 实测（6.19 当前口径，p50/3 次中位数） | 判定 |
 |---|---|---|---|
 | 一元热路径延迟（回环 TCP，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~31.7 µs | 达标 |
 | 一元热路径延迟（同主机 IPC，<1 KB，顺序 RTT） | ≤ 0.5 ms | ~14.7 µs | 达标 |
@@ -154,7 +154,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 ### 4.2 IPC 热路径、活跃 slot 内存与控制环
 
 - 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 32）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.150 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
-- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，使 IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（当前复测为 **~16.09**（第七轮整改后复测），含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
+- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，当前 `alloc_probe` 复测 IPC 每调用总堆分配为 **~16.09**（第八轮整改后复测，历史优化轮次 ~10.0 不再作为当前口径；含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
 - 流式与延迟：IPC 小帧分段在栈上组装后单次 `write_from_slice`（第 4–6 轮）与复用控制对象后，IPC 服务端流 32×1 KiB 逐消息 ~1.30 GB/s（~1.21 GiB/s）、`send_batch` ~1.29 GB/s（~1.20 GiB/s）、预编码 ~1.53 GB/s（~1.42 GiB/s），8×16 KiB ~4.94 GB/s（~4.60 GiB/s）；客户端流 8×4 KiB ~1.35–2.08 GB/s（~1.26–1.94 GiB/s）、8×64 KiB ~7.81 GB/s（~7.27 GiB/s）。IPC 一元 ~14.7 µs（~68k 次/秒）满足 50k/s 与 0.5 ms 目标（与 §3 主表口径一致）。
 - 空闲 CPU：IPC 接受/控制循环与槽位接受/控制任务采用 1 ms 短活跃轮询窗口后指数退避空闲睡眠，空闲 1.5 s 采样窗口内约 0.00–0.66%（`ps` 10 ms 粒度与运行波动），低于 2% 门禁（与 §3 主表口径一致）。
 

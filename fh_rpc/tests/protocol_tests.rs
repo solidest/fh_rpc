@@ -22,6 +22,7 @@ use fh_rpc::mux::frame::MAX_MUX_FRAME_PAYLOAD;
 use fh_rpc::mux::{
     ConnectionPreface, MuxFrame, RejectReason, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
 };
+#[allow(unused_imports)]
 use fh_rpc::proto::{CallMode, FrameHeader, FrameType, FRAME_FLAG_COMPRESSED, PROTOCOL_VERSION};
 use fh_rpc::{Server, ServerConfig, ServiceDescriptor, Status, StatusCode};
 
@@ -459,6 +460,10 @@ async fn keepalive_timeout_closes_unresponsive_peer() {
 }
 }
 
+#[cfg_attr(
+    not(any(feature = "compression-gzip", feature = "compression-zstd")),
+    allow(dead_code)
+)]
 fn dispatch_len(
     _svc: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     call: fh_rpc::server::ServerCall,
