@@ -6,3 +6,5 @@
 .DS_Store
 .bench-cache
 __pycache__
+/fh_rpc_ext/target
+/fh_rpc_typed/target

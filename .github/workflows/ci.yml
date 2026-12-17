@@ -40,6 +40,12 @@ jobs:
         run: cargo test --no-default-features --features macros
       - name: Test (IPC without macros)
         run: cargo test --no-default-features --features ipc
+      - name: Test optional extension crates (fh_rpc_ext, fh_rpc_typed)
+        run: |
+          cargo test --manifest-path fh_rpc_ext/Cargo.toml
+          cargo test --manifest-path fh_rpc_typed/Cargo.toml
+          cargo fmt --manifest-path fh_rpc_ext/Cargo.toml -- --check
+          cargo fmt --manifest-path fh_rpc_typed/Cargo.toml -- --check
       - name: Compile benchmarks
         run: cargo bench --no-run
       - name: Rustdoc warnings denied

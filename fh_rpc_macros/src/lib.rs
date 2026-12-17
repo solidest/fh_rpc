@@ -117,12 +117,72 @@ fn extract_result_ok(ty: &Type) -> Option<Type> {
     None
 }
 
+#[derive(Default, Clone)]
+struct MethodAttrs {
+    idempotent: bool,
+    default_deadline_ms: Option<u64>,
+    compression: Option<String>,
+}
+
 struct ParsedMethod {
     original: TraitItemFn,
     mode: Mode,
     req_ty: Type,
     resp_ty: Type,
     normalized: TraitItemFn,
+    docs: Vec<Attribute>,
+    method_attrs: MethodAttrs,
+}
+
+fn parse_method_attrs(
+    attrs: &[Attribute],
+    mode: Mode,
+) -> Result<(MethodAttrs, Vec<Attribute>), syn::Error> {
+    let mut parsed = MethodAttrs::default();
+    let mut docs = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("fh_rpc") {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("idempotent") {
+                    if mode != Mode::Unary {
+                        return Err(meta.error(
+                            "fh_rpc(idempotent) is only valid on unary methods",
+                        ));
+                    }
+                    parsed.idempotent = true;
+                    Ok(())
+                } else if meta.path.is_ident("default_deadline_ms") {
+                    let value: syn::LitInt = meta.value()?.parse()?;
+                    let ms: u64 = value.base10_parse()?;
+                    if ms == 0 {
+                        return Err(meta.error("default_deadline_ms must be >= 1"));
+                    }
+                    parsed.default_deadline_ms = Some(ms);
+                    Ok(())
+                } else if meta.path.is_ident("compression") {
+                    let value: LitStr = meta.value()?.parse()?;
+                    let alg = value.value();
+                    match alg.as_str() {
+                        "gzip" | "zstd" | "none" => {}
+                        other => {
+                            return Err(meta.error(format!(
+                                "unsupported compression policy '{other}'; expected gzip, zstd or none"
+                            )))
+                        }
+                    }
+                    parsed.compression = Some(alg);
+                    Ok(())
+                } else {
+                    Err(meta.error(
+                        "unsupported fh_rpc method attribute; expected idempotent, default_deadline_ms or compression",
+                    ))
+                }
+            })?;
+        } else {
+            docs.push(attr.clone());
+        }
+    }
+    Ok((parsed, docs))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,6 +303,7 @@ fn parse_method(
         }
     };
     let _ = service_name;
+    let (method_attrs, docs) = parse_method_attrs(&method.attrs, mode)?;
 
     // Build normalized trait method. Choose a fresh lifetime name that cannot
     // collide with any lifetime already in scope on the method or trait.
@@ -254,6 +315,7 @@ fn parse_method(
         .collect();
     let mut norm = method.clone();
     norm.default = None;
+    norm.attrs = docs.clone();
     norm.semi_token = Some(Default::default());
     norm.sig.asyncness = None;
     let orig_ret = match norm.sig.output.clone() {
@@ -295,6 +357,8 @@ fn parse_method(
         req_ty,
         resp_ty,
         normalized: norm,
+        docs,
+        method_attrs,
     })
 }
 
@@ -515,7 +579,32 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
         let resp_owned = owned_type(&m.resp_ty);
         let req_owned = owned_type(&m.req_ty);
         let mode = m.mode;
-        let method_docs = &m.original.attrs;
+        let method_docs = &m.docs;
+        let mut attr_stmts = Vec::new();
+        if let Some(ms) = m.method_attrs.default_deadline_ms {
+            attr_stmts.push(quote! {
+                if __opts.deadline.is_none() {
+                    __opts = __opts.with_deadline(::core::time::Duration::from_millis(#ms));
+                }
+            });
+        }
+        if m.method_attrs.idempotent {
+            attr_stmts.push(quote! {
+                __opts = __opts.with_idempotent(true);
+            });
+        }
+        if let Some(alg) = &m.method_attrs.compression {
+            if alg != "none" {
+                let alg_ident = if alg == "gzip" {
+                    quote!(::fh_rpc::CompressionAlgorithm::Gzip)
+                } else {
+                    quote!(::fh_rpc::CompressionAlgorithm::Zstd)
+                };
+                attr_stmts.push(quote! {
+                    __opts = __opts.with_compression_preference(#alg_ident);
+                });
+            }
+        }
         match mode {
             Mode::Unary => {
                 client_methods.push(quote! {
@@ -532,10 +621,12 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                         opts: ::fh_rpc::CallOptions,
                         req: impl ::fh_rpc::Encode + ::core::marker::Send,
                     ) -> ::core::result::Result<#resp_owned, ::fh_rpc::RpcError> {
+                        let mut __opts = opts;
+                        #(#attr_stmts)*
                         let __bytes = self.inner.encode_request(&req)?;
                         drop(req);
                         self.inner
-                            .call_unary_decoded::<#resp_owned>(#route_lit, __bytes, opts)
+                            .call_unary_decoded::<#resp_owned>(#route_lit, __bytes, __opts)
                             .await
                     }
                 });
@@ -561,10 +652,12 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                         ::fh_rpc::ResponseStream<#resp_owned>,
                         ::fh_rpc::RpcError,
                     > {
+                        let mut __opts = opts;
+                        #(#attr_stmts)*
                         let __bytes = self.inner.encode_request(&req)?;
                         drop(req);
                         self.inner
-                            .start_server_stream::<#resp_owned>(#route_lit, __bytes, opts)
+                            .start_server_stream::<#resp_owned>(#route_lit, __bytes, __opts)
                             .await
                     }
                 });
@@ -588,8 +681,10 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                         ::fh_rpc::ClientStreamCall<#resp_owned>,
                         ::fh_rpc::RpcError,
                     > {
+                        let mut __opts = opts;
+                        #(#attr_stmts)*
                         self.inner
-                            .start_client_stream::<#resp_owned>(#route_lit, opts)
+                            .start_client_stream::<#resp_owned>(#route_lit, __opts)
                             .await
                     }
                 });
@@ -613,8 +708,10 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                         ::fh_rpc::BidiCall<#req_owned, #resp_owned>,
                         ::fh_rpc::RpcError,
                     > {
+                        let mut __opts = opts;
+                        #(#attr_stmts)*
                         self.inner
-                            .start_bidi::<#req_owned, #resp_owned>(#route_lit, opts)
+                            .start_bidi::<#req_owned, #resp_owned>(#route_lit, __opts)
                             .await
                     }
                 });

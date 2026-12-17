@@ -46,6 +46,23 @@
 //!     async fn up(&self, req: fh_rpc::RequestStream) -> Result<i64, fh_rpc::RpcError>;
 //! }
 //! ```
+//!
+//! Method-level attributes (idempotent marker, default deadline, compression
+//! policy) compile on generated service traits:
+//!
+//! ```
+//! # #[cfg(feature = "macros")]
+//! # mod attr_demo {
+//! #[fh_rpc::service]
+//! pub trait AttrExample {
+//!     #[fh_rpc(idempotent, default_deadline_ms = 500)]
+//!     async fn ping(&self, req: i64) -> Result<i64, fh_rpc::RpcError>;
+//!
+//!     #[fh_rpc(compression = "gzip")]
+//!     async fn compressed(&self, req: String) -> Result<String, fh_rpc::RpcError>;
+//! }
+//! # }
+//! ```
 
 #[cfg(target_endian = "big")]
 compile_error!("fh_rpc only supports little-endian targets");
@@ -54,6 +71,7 @@ pub mod cancel;
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod introspect;
 pub mod message;
 pub mod mux;
 pub mod proto;
@@ -75,6 +93,7 @@ pub use config::{
     TransportMode,
 };
 pub use error::{Origin, RpcError, StatusCode};
+pub use introspect::{EndpointDiagnostics, MethodInfo, ServerDiagnostics, ServiceInfo};
 #[cfg(feature = "serde-adapter")]
 pub use message::Serde;
 pub use message::{

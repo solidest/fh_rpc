@@ -426,6 +426,59 @@ impl Server {
         self.shared.serving_status(service)
     }
 
+    /// Read-only snapshot of registered services/methods and server activity.
+    pub fn diagnostics(&self) -> crate::introspect::ServerDiagnostics {
+        let mut by_service: std::collections::BTreeMap<String, Vec<crate::introspect::MethodInfo>> =
+            std::collections::BTreeMap::new();
+        {
+            let guard = match self.shared.registry.read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            for (route, entry) in guard.iter() {
+                let (service, name) = match route.split_once('/') {
+                    Some((s, n)) => (s.to_owned(), n.to_owned()),
+                    None => (route.clone(), String::new()),
+                };
+                by_service.entry(service.clone()).or_default().push(
+                    crate::introspect::MethodInfo {
+                        service,
+                        name,
+                        route: route.clone(),
+                        mode: entry.mode,
+                    },
+                );
+            }
+        }
+        let services = by_service
+            .into_iter()
+            .map(|(name, mut methods)| {
+                methods.sort_by(|a, b| a.route.cmp(&b.route));
+                let status = self.shared.serving_status(&name);
+                crate::introspect::ServiceInfo {
+                    name,
+                    status,
+                    methods,
+                }
+            })
+            .collect();
+        let active_connections = match self.shared.connections.lock() {
+            Ok(g) => g.len(),
+            Err(p) => p.into_inner().len(),
+        };
+        crate::introspect::ServerDiagnostics {
+            services,
+            active_connections,
+            active_calls: self.shared.active_calls.load(Ordering::Acquire),
+            shutdown: self.shared.is_shutdown(),
+        }
+    }
+
+    /// Read-only list of registered services and methods.
+    pub fn services(&self) -> Vec<crate::introspect::ServiceInfo> {
+        self.diagnostics().services
+    }
+
     /// Register a service set (macro-generated or manual).
     pub fn register<S: ServiceSet>(&mut self, svc: S) -> Result<(), RegisterError> {
         svc.register_into(self)

@@ -1,0 +1,19 @@
+[package]
+name = "fh_rpc_typed"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Optional strongly-typed serde/fh_data message helper layer for fh_rpc"
+publish = false
+
+[workspace]
+
+[dependencies]
+fh_rpc = { path = "../fh_rpc", default-features = false, features = ["serde-adapter"] }
+serde = { version = "1", features = ["derive"] }
+bytes = "1"
+
+[dev-dependencies]
+fh_rpc = { path = "../fh_rpc", default-features = false, features = ["serde-adapter", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }

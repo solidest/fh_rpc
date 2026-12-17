@@ -51,3 +51,18 @@ required-features = ["macros"]
 name = "tracing_lb"
 path = "examples/tracing_lb.rs"
 required-features = ["macros"]
+
+[[example]]
+name = "metrics"
+path = "examples/metrics.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "inspect"
+path = "examples/inspect.rs"
+required-features = ["macros"]
+
+[[example]]
+name = "cookbook_wrappers"
+path = "examples/cookbook_wrappers.rs"
+required-features = ["macros"]

@@ -131,6 +131,19 @@ impl EndpointEntry {
     }
 
     /// Last observed serving status for one service on this endpoint.
+    /// Snapshot of all known per-service serving statuses (sorted by service).
+    pub fn service_statuses(&self) -> Vec<(String, ServingStatus)> {
+        let mut out: Vec<(String, ServingStatus)> = self
+            .service_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     pub fn service_status(&self, service: &str) -> Option<ServingStatus> {
         let guard = self
             .service_status

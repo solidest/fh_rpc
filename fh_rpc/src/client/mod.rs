@@ -79,6 +79,9 @@ pub struct CallOptions {
     pub wait_for_ready: bool,
     /// Optional per-call retry policy overriding `ClientConfig::retry`.
     pub retry: Option<RetryPolicy>,
+    /// Optional compression policy preference (from method attributes); the
+    /// connection must have negotiated the same enabled algorithm.
+    pub compression: Option<crate::config::CompressionAlgorithm>,
     /// Internal 1-based attempt number recorded on the call Span.
     #[doc(hidden)]
     pub attempt: u32,
@@ -133,6 +136,15 @@ impl CallOptions {
         self
     }
 
+    /// Set a compression policy preference for this call.
+    pub fn with_compression_preference(
+        mut self,
+        algorithm: crate::config::CompressionAlgorithm,
+    ) -> Self {
+        self.compression = Some(algorithm);
+        self
+    }
+
     /// Create options with a cancellation token.
     pub fn cancel_token(token: crate::cancel::CancelToken) -> Self {
         CallOptions {
@@ -151,6 +163,7 @@ impl Default for CallOptions {
             idempotent: false,
             wait_for_ready: false,
             retry: None,
+            compression: None,
             attempt: 1,
         }
     }
@@ -380,6 +393,19 @@ impl ClientInner {
         }
     }
 
+    pub(crate) fn check_compression_preference(&self, opts: &CallOptions) -> Result<(), RpcError> {
+        if let Some(alg) = opts.compression {
+            let cfg = &self.config.mux.compression;
+            if !cfg.enabled || cfg.algorithm != alg || !alg.feature_enabled() {
+                return Err(RpcError::local_message(
+                    StatusCode::Unimplemented,
+                    "method compression policy requires matching enabled connection compression",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn all_entries(&self) -> Vec<Arc<EndpointEntry>> {
         let cache = lock(&self.cache);
         let mut out = Vec::new();
@@ -493,6 +519,24 @@ impl Client {
     /// Construct a generated stub from this client's handle.
     pub fn stub<C: From<ClientHandle>>(&self) -> C {
         C::from(self.handle())
+    }
+
+    /// Read-only snapshot of currently known endpoints and their health.
+    pub fn diagnostics(&self) -> Vec<crate::introspect::EndpointDiagnostics> {
+        self.inner
+            .all_entries()
+            .into_iter()
+            .map(|entry| crate::introspect::EndpointDiagnostics {
+                address: entry.addr(),
+                transport: entry.transport(),
+                scope: crate::transport::selector::endpoint_scope(
+                    entry.addr(),
+                    self.inner.config.local_ips.as_deref(),
+                ),
+                healthy: entry.is_healthy(),
+                service_status: entry.service_statuses(),
+            })
+            .collect()
     }
 
     /// Pre-resolve a service name and establish/prepare endpoints.
@@ -742,6 +786,7 @@ impl ClientHandle {
                 "route must have the form Service/method",
             ));
         }
+        self.inner.check_compression_preference(&opts)?;
         let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         state.finish_ok();
         Ok(msg)
@@ -766,6 +811,7 @@ impl ClientHandle {
                 "route must have the form Service/method",
             ));
         }
+        self.inner.check_compression_preference(&opts)?;
         let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         match crate::message::decode_owned_message::<T>(msg.into_payload()) {
             Ok(value) => {
@@ -789,6 +835,7 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
+        self.inner.check_compression_preference(&opts)?;
         let entry = self
             .inner
             .pick_endpoint_keyed(service_for_route(route), route)
@@ -832,6 +879,7 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
+        self.inner.check_compression_preference(&opts)?;
         let entry = self
             .inner
             .pick_endpoint_keyed(service_for_route(route), route)
@@ -875,6 +923,7 @@ impl ClientHandle {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::unavailable().with_message("client is closed"));
         }
+        self.inner.check_compression_preference(&opts)?;
         let entry = self
             .inner
             .pick_endpoint_keyed(service_for_route(route), route)

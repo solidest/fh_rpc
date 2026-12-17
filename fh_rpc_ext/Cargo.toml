@@ -1,0 +1,17 @@
+[package]
+name = "fh_rpc_ext"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Optional composable client resilience layer (circuit breaker, concurrency/rate limits, retry budget) for fh_rpc"
+publish = false
+
+[workspace]
+
+[dependencies]
+fh_rpc = { path = "../fh_rpc", default-features = false, features = ["macros"] }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "macros", "rt-multi-thread", "time", "net", "sync"] }

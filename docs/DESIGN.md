@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.23 |
-| 文档版本 | v1.22 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.24 |
+| 文档版本 | v1.23 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-17 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -36,6 +36,7 @@
 | v1.20 | 2026-12-17 | 第四轮评审实现同步：服务端 `MuxStream::release` 仅对入站 `StreamKind::Uni` 且未收到远端 FIN 的流发送 `STOP_SENDING`；客户端 `finish`/`await_pending_response` 容忍请求流 `STOP_SENDING` 并继续读取响应流；`wait_reset` 对 `STREAM_RESET`/STOP_SENDING/本地 reset 完成并返回首个错误码，重复 `STREAM_RESET` 保留首个；TCP 响应解码在 `DecodeOwned` 成功后结束调用状态/Span；响应前导缺失/失败唤醒挂起等待者并关闭协议违规连接；客户端校验响应 PREAMBLE 的版本/模式/期望模式；GOAWAY 使用最后一次已接受入站流 ID、同锁快照且单调不增，关闭前有界等待写出；DATA-after-FIN 在归还缓冲信用前校验连接窗口；并发 `finish` 增加提交标记与通知；`open_stream_with_frames` 仅在入队 OPEN 期间持有 open 锁；小 STREAM_DATA 复制到每连接紧凑 slab（≤1 KiB 分块）限制读缓冲共享放大；控制帧溢出改有界 FIFO + 单冲刷任务；reader/writer/keepalive 任务增加 panic 兜底 close；reader 入站 channel 用 try_send；握手/连接/IPC 超时配置范围 >0 且 ≤24h 并对 `checked_add` 溢出显式报错；IPC 按对端服务静态上限 clamp 订阅并协商 `min(local, peer)` 队列容量，控制发送使用有界有序队列与可取消重试，未知控制版本最终发送 `Unimplemented` STATUS，终态 STATUS 超时仅覆盖 STATUS 发送；拒绝等待使用 `acquire_owned` + 关闭通知；服务端终态后拒绝继续发送响应消息，保留编码 `ResourceExhausted`；宏 `ServerMessage::Owned` 对自定义生命周期类型省略生命周期；门禁要求基线与当前指标键集合一致且字段完整合法；测试使用通知/条件等待替代固定 sleep 与轮询。对应 PRD v1.21。 |
 | v1.21 | 2026-12-17 | 阶段 B 实现同步：`StatusCode` 补齐 gRPC 1–16 全部标准码；新增 `RetryPolicy`/`CallOptions::{idempotent,wait_for_ready}` 与一元幂等调用重试（总预算、指数退避+抖动、Span `rpc.attempts`），流式不重试，对冲仅设计评估不默认启用；新增 `PickFirst`、`ConsistentHash`（rendezvous HRW）、`LocalityAware`、`OutlierEjection`，`dns-resolver` feature 提供 `DnsResolver`；健康检查 `__fh_rpc/health/<service>` 返回 `ServingStatus::{Serving,NotServing,Unknown}`（保留 `__fh_rpc/health`），优雅关闭先置 NotServing 再排空并允许 drain 期间健康查询、LB 过滤非 Serving；可选 TCP 压缩 feature `compression-gzip`/`compression-zstd`（默认关闭，连接前导 capacity flags 协商，流内帧 COMPRESSED 标记仅用于 MESSAGE/STATUS，阈值、解压上限与畸形输入受检，IPC 默认不压缩）。对应 PRD v1.22。 |
 | v1.22 | 2026-12-17 | 阶段 C 实现同步：`interruptible`/`run_dispatch`/TCP 终态发送改为就绪 future 优先的惰性 deadline timer；IPC 空闲轮询分层退避上限提升（控制 256 ms、槽位接受 128 ms、接受 32/100 ms），空闲 CPU 0.00%；`max_inbox_publishers` 默认 32（空闲 IPC ~170.9 KB，<200 KB 阶段目标）；`scripts/bench_gate.py` 支持平台标签基线解析与 `--soft` PR 相对告警，CI 按 runner 平台缓存种子基线（`benchmarks/baselines/darwin-arm64.json`、`linux-x86_64.json`）；新增 `benchmarks/tonic_compare` 独立 harness 与 `BENCHMARKS.md §4.7` 对照结论；PRD 6.1 流式验收口径经评审采用批量 API（逐消息偏差保留）。对应 PRD v1.23。 |
+| v1.23 | 2026-12-17 | 阶段 D 实现同步：新增只读内省模块 `introspect`（`MethodInfo`/`ServiceInfo`/`ServerDiagnostics`/`EndpointDiagnostics` 与 `Server::{services,diagnostics}`、`Client::diagnostics`），不暴露连接内部/Preamble/TraceContext；方法级宏属性 `#[fh_rpc(idempotent | default_deadline_ms = N | compression = "gzip"\|"zstd"\|"none")]` 展开为生成客户端默认选项（`CallOptions.compression` 偏好校验连接协商 MuxConfig）；可选独立 crate `fh_rpc_ext`（断路器/并发/速率/重试预算/ResilientClient）与 `fh_rpc_typed`（`Typed<T>` 基于 serde-adapter 与 FhBin v2，支持 `DocBuf` 互转）；新增 `metrics`/`inspect`/`cookbook_wrappers` 示例与 `docs/COOKBOOK.md`。核心依赖、协议帧与公共边界不变。对应 PRD v1.24。 |
 
 ---
 
@@ -1554,3 +1555,12 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 > 实现状态（v1.4）：M1～M6 已按上表交付代码、测试、模糊测试目标、基准与示例；基准实测与偏差见 [`BENCHMARKS.md`](BENCHMARKS.md)。
 
 > 本文档与 PRD 同为需求基线的一部分：实现中发现设计偏差时，应先修订本文档与 PRD 并记录于 CHANGELOG，再修改代码。
+
+---
+
+## 18. 阶段 D 生态扩展（可选，不改变核心边界）
+
+- **只读内省**：`fh_rpc::introspect` 导出 `MethodInfo { service, name, route, mode }`、`ServiceInfo { name, status, methods }`、`ServerDiagnostics { services, active_connections, active_calls, shutdown }`、`EndpointDiagnostics { address, transport, scope, healthy, service_status }`；分别由 `Server::services`/`Server::diagnostics` 与 `Client::diagnostics` 生成快照。仅读取注册表与端点健康摘要，不包含连接/缓冲区/Preamble/TraceContext 字段，不提供元数据通道或网络 reflection RPC。
+- **方法级宏属性**：`#[fh_rpc(idempotent)]`（仅一元方法）、`#[fh_rpc(default_deadline_ms = N)]`（N≥1）、`#[fh_rpc(compression = "gzip"|"zstd"|"none")]`。宏解析并剥离这些属性，在生成客户端 `_with` 方法中：未设置 deadline 时填入默认截止时间；设置 `CallOptions::with_idempotent(true)`；压缩策略设置 `CallOptions.compression` 偏好，`ClientInner::check_compression_preference` 要求连接配置 `MuxConfig::compression` 已启用、算法一致且对应 feature 已编译，否则返回 `Unimplemented`。非法属性/取值/流式幂等为编译错误；trybuild 正反例与 doctest 覆盖。
+- **可选扩展 crate**：`fh_rpc_ext`（独立 workspace）实现断路器（失败率窗口/连续失败阈值、Open→HalfOpen 受限探测、RAII 结果记录）、`ConcurrencyLimiter`、`RateLimiter`、`RetryBudget` 与 `ResilientClient`（清除内部重试标记后统一执行重试循环，要求幂等标记与 `RetryPolicy`，联动预算/截止时间/取消）；`fh_rpc_typed`（独立 workspace）提供 `Typed<T>`（与 `Serde<T>` 编码逐字节一致，`to_docbuf`/`from_docbuf` 透明互转），核心不增加依赖。
+- **可观测性范例**：`examples/metrics.rs` 通过 tracing Layer 统计 `call.end`/`call.error`/`transport.selected` 与 Span `rpc.transport` 并输出 Prometheus 文本；OTel 通过应用侧 `tracing-opentelemetry` 桥接（不进入核心依赖）；不新增核心指标 API。

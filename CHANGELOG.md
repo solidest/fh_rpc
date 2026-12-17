@@ -10,6 +10,16 @@
 
 ## [未发布]
 
+### 阶段 D：生态与体验（PRD v1.24、DESIGN v1.23，2026-12-17）
+
+- **D1 可观测性导出**：新增 `examples/metrics.rs`（tracing Layer 统计 `call.end`/`call.error`/`transport.selected` 与 Span `rpc.transport`，渲染 Prometheus 文本）；`docs/COOKBOOK.md` 给出 OTel `tracing-opentelemetry` 应用侧桥接方式与指标口径；核心不新增指标公共 API。
+- **D2 客户端韧性扩展**：新增独立可选 crate `fh_rpc_ext`（独立 workspace）：`CircuitBreaker`（失败率/连续失败阈值、Open→HalfOpen 探测恢复、RAII 结果记录）、`ConcurrencyLimiter`、`RateLimiter`、`RetryBudget`、`ResilientClient`（准入顺序、幂等+`RetryPolicy` 重试、预算/截止时间/取消联动）；含状态机单测、故障隔离/恢复与重试预算集成测试、`resilient` 示例。
+- **D3 只读内省**：新增 `fh_rpc::introspect` 快照类型与 `Server::services`/`Server::diagnostics`、`Client::diagnostics`；仅暴露服务/方法/模式/状态与端点诊断摘要，不暴露私有字段/Preamble/TraceContext、无元数据通道；新增 `examples/inspect.rs` 与只读/不泄漏断言测试。
+- **D4 横切逻辑范例**：新增 `examples/cookbook_wrappers.rs`（包装生成客户端 stub 鉴权断言/默认注入/调用后记录；包装服务端统一错误映射；说明重试与取消交互）与 cookbook 文档；不新增拦截器 API。
+- **D5 类型化消息层**：新增独立可选 crate `fh_rpc_typed`（独立 workspace）：`Typed<T>` 包装 serde 派生类型，编码与 `Serde<T>` 逐字节一致，支持 `DocBuf` 透明互转；覆盖嵌套结构、枚举、`Option` 往返/确定性/错误测试与 `typed_echo` 示例/RPC 集成测试；核心依赖与无类型 API 不变。
+- **D6 宏增强与诊断**：`#[fh_rpc::service]` 新增方法级 `idempotent`（仅一元）、`default_deadline_ms`、`compression`（gzip/zstd/none）属性并在生成客户端应用默认选项；完善非法属性/取值/流式幂等编译错误；补齐 trybuild 正例（`ui_pass`）与负例、doctest 编译校验，`cargo doc -D warnings` 无警告；新增 `tests/stage_d.rs` 集成测试。
+- **文档/CI**：PRD 升至 v1.24、DESIGN 升至 v1.23（新增 §18）、BENCHMARKS 升至 6.14；新增 `docs/COOKBOOK.md`；README/CLAUDE/CHANGELOG 版本引用同步。
+
 ### 阶段 C：性能对标与优化（PRD v1.23、DESIGN v1.22，2026-12-17）
 
 - **C1 tonic 对照基准**：新增独立 `benchmarks/tonic_compare`（tonic 0.12 + prost 0.13，独立 `[workspace]`，不进入核心依赖/CI），同机回环空载荷一元对照：tonic 顺序 ~65.5 µs（~15.3k 次/秒）、32 并发 ~83.0k 次/秒；fh_rpc 同轮 TCP 顺序 ~31.7 µs（~31.5k）/32 并发 ~104.1k，IPC 顺序 ~14.7 µs（~68k）/32 并发 ~171k，结论记录于 `BENCHMARKS.md §4.7`。

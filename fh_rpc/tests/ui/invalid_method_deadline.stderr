@@ -1,0 +1,5 @@
+error: default_deadline_ms must be >= 1
+ --> tests/ui/invalid_method_deadline.rs:6:14
+  |
+6 |     #[fh_rpc(default_deadline_ms = 0)]
+  |              ^^^^^^^^^^^^^^^^^^^^^^^
