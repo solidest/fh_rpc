@@ -358,6 +358,23 @@ struct ServerCallControl {
     req_credit_threshold: u32,
 }
 
+impl ServerCallControl {
+    fn new(channel_id: u64, queue_capacity: usize, threshold: u32) -> Self {
+        ServerCallControl {
+            channel_id,
+            ctl_state: IpcControlState::new(),
+            resp_credits: CreditLimiter::new(queue_capacity),
+            // The PREAMBLE sample was consumed by wait_next_first_frame.
+            pending_req_credit: AtomicU32::new(1),
+            req_credit_threshold: threshold,
+        }
+    }
+
+    fn reset(&mut self, channel_id: u64, queue_capacity: usize, threshold: u32) {
+        *self = ServerCallControl::new(channel_id, queue_capacity, threshold);
+    }
+}
+
 struct ServerSlotCore {
     client_id: u64,
     req_sub: IpcSubscriber,
@@ -370,6 +387,7 @@ struct ServerSlotCore {
     max_message_size: usize,
     sample_payload_limit: usize,
     current: Mutex<Option<Arc<ServerCallControl>>>,
+    control_pool: Mutex<Vec<Arc<ServerCallControl>>>,
     closed: AtomicBool,
     notify: tokio::sync::Notify,
 }
@@ -461,6 +479,7 @@ async fn accept_channel(
         max_message_size: shared.config.max_message_size,
         sample_payload_limit,
         current: Mutex::new(None),
+        control_pool: Mutex::new(Vec::new()),
         closed: AtomicBool::new(false),
         notify: tokio::sync::Notify::new(),
     });
@@ -492,19 +511,30 @@ async fn accept_channel(
         };
         let key = next_key.fetch_add(1, Ordering::Relaxed);
         let threshold = ((queue_capacity / 2).max(1)) as u32;
-        let call = Arc::new(ServerCallControl {
-            channel_id,
-            ctl_state: IpcControlState::new(),
-            resp_credits: CreditLimiter::new(queue_capacity),
-            // The PREAMBLE sample was consumed by wait_next_first_frame.
-            pending_req_credit: AtomicU32::new(1),
-            req_credit_threshold: threshold,
-        });
+        let call = match lock(&core.control_pool).pop() {
+            Some(mut ctrl) => {
+                if let Some(inner) = Arc::get_mut(&mut ctrl) {
+                    inner.reset(channel_id, queue_capacity, threshold);
+                } else {
+                    ctrl = Arc::new(ServerCallControl::new(
+                        channel_id,
+                        queue_capacity,
+                        threshold,
+                    ));
+                }
+                ctrl
+            }
+            None => Arc::new(ServerCallControl::new(
+                channel_id,
+                queue_capacity,
+                threshold,
+            )),
+        };
         {
             let mut map = lock(&channel_cancels);
             map.insert(key, Arc::clone(&call));
         }
-        let _cancel_guard = ChannelCancelGuard {
+        let cancel_guard = ChannelCancelGuard {
             map: Arc::clone(&channel_cancels),
             key,
         };
@@ -531,6 +561,13 @@ async fn accept_channel(
                 if Arc::ptr_eq(existing, &call) {
                     *cur = None;
                 }
+            }
+        }
+        drop(cancel_guard);
+        if Arc::strong_count(&call) == 1 {
+            let mut pool = lock(&core.control_pool);
+            if pool.len() < 8 {
+                pool.push(call);
             }
         }
     }
@@ -667,19 +704,24 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
         if core.closed.load(Ordering::Acquire) {
             return;
         }
-        let current = lock(&core.current).clone();
-        if let Some(call) = &current {
-            if last_current != Some(call.channel_id) {
-                last_current = Some(call.channel_id);
+        let current_id = lock(&core.current).as_ref().map(|c| c.channel_id);
+        if let Some(cid) = current_id {
+            if last_current != Some(cid) {
+                last_current = Some(cid);
                 if recent.len() >= 64 {
                     recent.pop_front();
                 }
-                recent.push_back(call.channel_id);
-                let stashed = pending.remove(&call.channel_id);
+                recent.push_back(cid);
+                let stashed = pending.remove(&cid);
                 pending.clear();
                 if let Some(msgs) = stashed {
-                    for m in msgs {
-                        apply_server_control(call, &m);
+                    let guard = lock(&core.current);
+                    if let Some(call) = guard.as_ref() {
+                        if call.channel_id == cid {
+                            for m in msgs {
+                                apply_server_control(call, &m);
+                            }
+                        }
                     }
                 }
             }
@@ -708,17 +750,23 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                         continue;
                     }
                 };
-                let fresh = lock(&core.current).clone();
-                match fresh {
-                    Some(c) if c.channel_id == channel_id => apply_server_control(&c, &msg),
-                    _ => {
-                        if recent.contains(&channel_id) {
-                            continue;
+                let applied = {
+                    let guard = lock(&core.current);
+                    match guard.as_ref() {
+                        Some(c) if c.channel_id == channel_id => {
+                            apply_server_control(c, &msg);
+                            true
                         }
-                        let entry = pending.entry(channel_id).or_default();
-                        if entry.len() < 32 {
-                            entry.push(msg);
-                        }
+                        _ => false,
+                    }
+                };
+                if !applied {
+                    if recent.contains(&channel_id) {
+                        continue;
+                    }
+                    let entry = pending.entry(channel_id).or_default();
+                    if entry.len() < 32 {
+                        entry.push(msg);
                     }
                 }
             }
@@ -727,7 +775,8 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 if pubs > 0 {
                     seen_publisher = true;
                 } else if seen_publisher {
-                    if let Some(call) = lock(&core.current).clone() {
+                    let guard = lock(&core.current);
+                    if let Some(call) = guard.as_ref() {
                         call.ctl_state.set_peer_gone();
                     }
                 }
@@ -757,7 +806,8 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 }
             }
             Err(_) => {
-                if let Some(call) = lock(&core.current).clone() {
+                let guard = lock(&core.current);
+                if let Some(call) = guard.as_ref() {
                     call.ctl_state.set_peer_gone();
                 }
                 return;

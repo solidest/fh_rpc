@@ -10,6 +10,13 @@
 
 ## [未发布]
 
+### 性能优化第 7–9 轮（PRD v1.10、DESIGN v1.9，2026-12-17）
+
+- **TCP 按流定向唤醒**：`StreamState` 增加接收 `Waker`；连接读任务在批次末尾仅唤醒实际收到数据/`FIN`/`RESET`/`STOP_SENDING` 的目标流，替代连接级 `notify_waiters` 惊群广播（保留连接关闭与发送信用等待全局通知）。TCP 32 并发一元吞吐由 ~98k 提升到 **~105k 次/秒**，顺序延迟保持 ~32 µs。
+- **IPC 控制对象复用与槽位复用竞态修复**：服务端 `ServerCallControl` 的 `Arc` 在无其他引用时回收到 slot 内池并重置，控制循环改为不跨等待持有 `Arc` 克隆；取消/超时/丢弃的 IPC 调用在发送取消前将 slot 标记为不可复用，避免旧服务端管线消费新调用前言，下一调用新建 slot 保持隔离。IPC 每调用总堆分配由 ~11.0 降至 **~10.0**（10.04），提升 IPC 流式稳定性（服务端流 `send_batch` ~943 MiB/s、预编码 ~1.15 GiB/s）。
+- **门禁稳定性**：`scripts/bench_gate.py` 默认重复 3 次运行基准并取各项中位数（`--runs` 可调）；基线中位数 <100 µs 的微基准采用 25% 噪声容差，其余保持 15%，硬预算仍严格执行；修复此前 IPC 预编码微基准 30% 波动导致的假回归。
+- **测试与文档**：新增未知客户端流方法/丢弃取消后的 IPC 槽位复用清理双传输回归测试（`client_stream_unknown_method_and_drop_cleanup`）；PRD 升至 v1.10、DESIGN 升至 v1.9、BENCHMARKS 升至 6.0，同步 README/CLAUDE 的 3 次中位数门禁、按流唤醒、控制池与实测数据。
+
 ### 性能优化第 4–6 轮（PRD v1.9、DESIGN v1.8，2026-12-17）
 
 - **TCP 零拷贝分段写与分散写**：新增 `MuxStream::send_bytes_parts`，对大于 2 KiB 的流内帧把 6 字节流帧头与载荷作为独立 `STREAM_DATA` 分段零拷贝写入同一写事务（接收端 `FrameAssembler` 跨段直接产出载荷 `Bytes` 视图），小载荷保留合并帧栈编码快路径；`fast_write_frame_refs` 将 `try_write_vectored` 分散写扩展到最多 16 帧的 Batch/大 `STREAM_OPEN` 批次，部分写或竞争仍回退 writer 任务并保序。TCP 服务端流 32×1 KiB `send_batch` 由 ~431 提升到 ~484 MiB/s（~508 MB/s，达到 500 MB/s 目标），客户端流 8×4 KiB `send_batch` ~574 MiB/s，8×16 KiB ~1.30 GiB/s，8×64 KiB ~2.51 GiB/s；预编码批量保持达标。

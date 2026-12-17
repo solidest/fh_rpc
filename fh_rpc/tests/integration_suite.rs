@@ -1466,6 +1466,40 @@ async fn large_streaming_frames_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_stream_unknown_method_and_drop_cleanup() {
+    for tr in Tr::modes() {
+        let env = Env::start(tr, |_, _| {}).await;
+        let handle = env.client.handle();
+        let opts = CallOptions::deadline(Duration::from_secs(3));
+        match handle
+            .start_client_stream::<String>("TestService/does_not_exist", opts)
+            .await
+        {
+            Ok(call) => {
+                let err = tokio::time::timeout(Duration::from_secs(2), call.finish())
+                    .await
+                    .expect("unknown client stream finish hung")
+                    .unwrap_err();
+                assert_eq!(err.code(), StatusCode::Unimplemented);
+            }
+            Err(err) => assert_eq!(err.code(), StatusCode::Unimplemented),
+        }
+
+        let mut call = env.stub.upload().await.unwrap();
+        call.send("partial".to_string()).await.unwrap();
+        drop(call);
+        let mut call = env.stub.upload().await.unwrap();
+        call.send("ok".to_string()).await.unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), call.finish())
+            .await
+            .expect("upload finish hung after cancelled stream")
+            .unwrap();
+        assert_eq!(out, "ok");
+        env.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_method_returns_unimplemented() {
     for tr in Tr::modes() {
         let env = Env::start(tr, |_, _| {}).await;

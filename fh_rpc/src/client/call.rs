@@ -98,6 +98,10 @@ impl CancelAction {
                 if done.swap(true, Ordering::AcqRel) {
                     return;
                 }
+                // A cancelled/timed-out call may still have a server-side
+                // pipeline draining this slot; never return the slot to the
+                // reuse pool in that state (a fresh slot is created instead).
+                resources.mark_unusable();
                 resources.send_control_sync(crate::transport::ipc::ControlMessage::cancel(code));
             }
         }

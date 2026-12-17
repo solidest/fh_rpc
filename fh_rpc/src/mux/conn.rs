@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -202,6 +203,10 @@ impl ChunkQueue {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.front_len() == 0
+    }
+
     fn front_len(&self) -> usize {
         self.first
             .as_ref()
@@ -248,6 +253,7 @@ struct StreamState {
     recv_window: RecvWindow,
     send_credit_stream: u32,
     cancel: Option<CancelHandle>,
+    recv_waker: Option<Waker>,
 }
 
 impl StreamState {
@@ -279,13 +285,19 @@ fn take_conn_credit_locked(st: &mut SharedState, force: bool) -> u32 {
 /// Mark a stream reset, discard any buffered receive data and return the
 /// dropped bytes to the connection receive window. Also triggers the stream's
 /// attached cancel handle.
-fn abort_stream_locked(st: &mut SharedState, id: u64, code: u32, stop: bool) -> (u32, bool) {
+fn abort_stream_locked(
+    st: &mut SharedState,
+    id: u64,
+    code: u32,
+    stop: bool,
+) -> (u32, bool, Option<Waker>) {
     let mut buffered = 0u32;
     let mut newly = false;
     let cancel;
+    let waker;
     {
         let Some(stream) = st.streams.get_mut(&id) else {
-            return (0, false);
+            return (0, false, None);
         };
         if stop && stream.stop_sending.is_none() {
             stream.stop_sending = Some(code);
@@ -297,8 +309,10 @@ fn abort_stream_locked(st: &mut SharedState, id: u64, code: u32, stop: bool) -> 
             stream.recv_window.discard();
             stream.recv_buf.clear();
             cancel = stream.cancel.take();
+            waker = stream.recv_waker.take();
         } else {
             cancel = None;
+            waker = None;
         }
     }
     if newly {
@@ -310,9 +324,9 @@ fn abort_stream_locked(st: &mut SharedState, id: u64, code: u32, stop: bool) -> 
         if let Some(h) = cancel {
             h.cancel();
         }
-        return (buffered.saturating_add(pending), newly);
+        return (buffered.saturating_add(pending), newly, waker);
     }
-    (0, false)
+    (0, false, waker)
 }
 
 struct SharedState {
@@ -360,6 +374,7 @@ impl MuxConn {
 
     fn close_with(&self, err: RpcError) {
         let handles: Vec<CancelHandle>;
+        let wakers: Vec<Waker>;
         {
             let mut st = lock(&self.state);
             if st.closed.is_some() {
@@ -371,9 +386,17 @@ impl MuxConn {
                 .values_mut()
                 .filter_map(|s| s.cancel.take())
                 .collect();
+            wakers = st
+                .streams
+                .values_mut()
+                .filter_map(|s| s.recv_waker.take())
+                .collect();
         }
         for h in handles {
             h.cancel();
+        }
+        for w in wakers {
+            w.wake();
         }
         self.notify.notify_waiters();
         self.close_notify.notify_waiters();
@@ -951,6 +974,7 @@ fn allocate_stream(conn: &MuxConn, kind: StreamKind) -> Result<u64, RpcError> {
             recv_window: RecvWindow::new(stream_recv_window),
             send_credit_stream: stream_window,
             cancel: None,
+            recv_waker: None,
         },
     );
     Ok(chosen)
@@ -2122,10 +2146,13 @@ impl MuxStream {
     /// Send `STREAM_RESET(code)` and discard local receive state, returning
     /// connection credit for any dropped buffered bytes.
     pub async fn reset(&self, code: u32) {
-        let buffered = {
+        let (buffered, _, waker) = {
             let mut st = lock(&self.conn.inner.state);
-            abort_stream_locked(&mut st, self.id, code, false).0
+            abort_stream_locked(&mut st, self.id, code, false)
         };
+        if let Some(w) = waker {
+            w.wake();
+        }
         self.conn.inner.notify.notify_waiters();
         let _ = self
             .conn
@@ -2149,10 +2176,13 @@ impl MuxStream {
 
     /// Send `STOP_SENDING(code)` and stop receiving on this stream.
     pub async fn stop_sending(&self, code: u32) {
-        let buffered = {
+        let (buffered, _, waker) = {
             let mut st = lock(&self.conn.inner.state);
-            abort_stream_locked(&mut st, self.id, code, true).0
+            abort_stream_locked(&mut st, self.id, code, true)
         };
+        if let Some(w) = waker {
+            w.wake();
+        }
         self.conn.inner.notify.notify_waiters();
         let _ = self
             .conn
@@ -2221,11 +2251,24 @@ impl MuxStream {
         }
     }
 
+    fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut st = lock(&self.conn.inner.state);
+        if st.closed.is_some() {
+            return Poll::Ready(());
+        }
+        if let Some(stream) = st.streams.get_mut(&self.id) {
+            if stream.reset.is_some() || stream.remote_fin || !stream.recv_buf.is_empty() {
+                return Poll::Ready(());
+            }
+            stream.recv_waker = Some(cx.waker().clone());
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
     async fn recv_raw_chunk(&self) -> Result<Option<Bytes>, RpcError> {
         loop {
-            let notified = self.conn.inner.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             enum Popped {
                 None,
                 Finished,
@@ -2315,7 +2358,7 @@ impl MuxStream {
                 }
                 return Ok(Some(chunk));
             }
-            notified.await;
+            std::future::poll_fn(|cx| self.poll_recv_ready(cx)).await;
         }
     }
 
@@ -2325,12 +2368,14 @@ impl MuxStream {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        let buffered = {
+        let (buffered, waker) = {
             let mut st = lock(&self.conn.inner.state);
             let mut buffered = 0u32;
+            let mut waker = None;
             if let Some(stream) = st.streams.remove(&self.id) {
                 buffered = stream.recv_window.buffered();
                 let mut stream = stream;
+                waker = stream.recv_waker.take();
                 stream.recv_window.discard();
                 stream.recv_buf.clear();
                 st.conn_recv_available = st
@@ -2340,8 +2385,11 @@ impl MuxStream {
             }
             buffered = buffered.saturating_add(take_conn_credit_locked(&mut st, true));
             MuxConn::record_completed(&mut st, self.id);
-            buffered
+            (buffered, waker)
         };
+        if let Some(w) = waker {
+            w.wake();
+        }
         self.conn.inner.notify.notify_waiters();
         if buffered > 0 {
             let _ = self
@@ -2371,10 +2419,13 @@ impl MuxStream {
     /// STOP_SENDING. Marks the stream reset locally and returns buffered
     /// connection credit.
     pub fn cancel_direction_sync(&self, code: u32, send_reset: bool) {
-        let buffered = {
+        let (buffered, _, waker) = {
             let mut st = lock(&self.conn.inner.state);
-            abort_stream_locked(&mut st, self.id, code, !send_reset).0
+            abort_stream_locked(&mut st, self.id, code, !send_reset)
         };
+        if let Some(w) = waker {
+            w.wake();
+        }
         self.conn.inner.notify.notify_waiters();
         if send_reset {
             self.conn.inner.enqueue_control_sync(MuxFrame::StreamReset {
@@ -2415,20 +2466,27 @@ impl Drop for MuxStream {
         let released = self.released.swap(true, Ordering::AcqRel);
         let mut send_reset = false;
         let mut buffered = 0u32;
+        let mut waker = None;
         {
             let mut st = lock(&self.conn.inner.state);
             if st.closed.is_some() {
                 if let Some(stream) = st.streams.remove(&self.id) {
                     let mut stream = stream;
+                    waker = stream.recv_waker.take();
                     stream.recv_window.discard();
                     stream.recv_buf.clear();
                 }
                 MuxConn::record_completed(&mut st, self.id);
+                drop(st);
+                if let Some(w) = waker {
+                    w.wake();
+                }
                 return;
             }
             if let Some(stream) = st.streams.remove(&self.id) {
                 buffered = stream.recv_window.buffered();
                 let mut stream = stream;
+                waker = stream.recv_waker.take();
                 send_reset = !released && !stream.terminal();
                 if send_reset {
                     stream.reset = Some(proto::reset_code::CANCELLED);
@@ -2445,6 +2503,9 @@ impl Drop for MuxStream {
             }
             buffered = buffered.saturating_add(take_conn_credit_locked(&mut st, true));
             MuxConn::record_completed(&mut st, self.id);
+        }
+        if let Some(w) = waker {
+            w.wake();
         }
         self.conn.inner.notify.notify_waiters();
         if send_reset {
@@ -2559,6 +2620,7 @@ async fn ensure_read_bytes(
 
 async fn reader_task(mut read: OwnedReadHalf, conn: Arc<MuxConn>, incoming: IncomingSink) {
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
+    let mut wakers: Vec<Waker> = Vec::new();
     loop {
         if conn.is_closed() {
             break;
@@ -2573,6 +2635,7 @@ async fn reader_task(mut read: OwnedReadHalf, conn: Arc<MuxConn>, incoming: Inco
         }
         let mut notify_after = false;
         let mut header_error = false;
+        wakers.clear();
         loop {
             if read_buf.len() < MUX_FRAME_HEADER_LEN {
                 break;
@@ -2617,7 +2680,10 @@ async fn reader_task(mut read: OwnedReadHalf, conn: Arc<MuxConn>, incoming: Inco
                     return;
                 }
             };
-            if let Err(err) = handle_inbound_frame(&conn, frame, &incoming).await {
+            if let Err(err) = handle_inbound_frame(&conn, frame, &incoming, &mut wakers).await {
+                for w in wakers.drain(..) {
+                    w.wake();
+                }
                 conn.close_with(err);
                 let _ = conn
                     .enqueue_control(MuxFrame::GoAway {
@@ -2627,6 +2693,9 @@ async fn reader_task(mut read: OwnedReadHalf, conn: Arc<MuxConn>, incoming: Inco
                 return;
             }
             notify_after = true;
+        }
+        for w in wakers.drain(..) {
+            w.wake();
         }
         if notify_after {
             conn.notify.notify_waiters();
@@ -2670,6 +2739,7 @@ async fn handle_inbound_frame(
     conn: &Arc<MuxConn>,
     frame: MuxFrame,
     incoming: &IncomingSink,
+    wakers: &mut Vec<Waker>,
 ) -> Result<(), RpcError> {
     match frame {
         MuxFrame::StreamOpen { stream_id, kind } => {
@@ -2723,6 +2793,7 @@ async fn handle_inbound_frame(
                             recv_window: RecvWindow::new(stream_recv_window),
                             send_credit_stream: send_window,
                             cancel: None,
+                            recv_waker: None,
                         },
                     );
                     insert = true;
@@ -2759,7 +2830,6 @@ async fn handle_inbound_frame(
         MuxFrame::StreamData { stream_id, data } => {
             let n = data.len();
             let mut frames: Vec<MuxFrame> = Vec::new();
-            let mut notify = false;
             {
                 let mut st = lock(&conn.state);
                 if st.closed.is_some() {
@@ -2804,6 +2874,9 @@ async fn handle_inbound_frame(
                             stream.recv_window.discard();
                             stream.recv_buf.clear();
                             stream.reset = Some(proto::reset_code::PROTOCOL_ERROR);
+                            if let Some(w) = stream.recv_waker.take() {
+                                wakers.push(w);
+                            }
                             (buffered, stream.cancel.take())
                         };
                         st.conn_recv_available = st
@@ -2832,7 +2905,6 @@ async fn handle_inbound_frame(
                                 increment: n as u32,
                             });
                         }
-                        notify = true;
                     } else {
                         if n as u32 > st.conn_recv_available {
                             return Err(protocol_error("connection receive window exceeded"));
@@ -2848,9 +2920,11 @@ async fn handle_inbound_frame(
                                 return Err(protocol_error("stream receive window exceeded"));
                             }
                             stream.recv_buf.push_back(data);
+                            if let Some(w) = stream.recv_waker.take() {
+                                wakers.push(w);
+                            }
                             st.conn_recv_available -= n as u32;
                         }
-                        notify = true;
                     }
                 } else if st.completed.contains_key(&stream_id) {
                     if n as u32 > st.conn_recv_available {
@@ -2871,7 +2945,6 @@ async fn handle_inbound_frame(
             for f in frames {
                 conn.enqueue_control(f).await?;
             }
-            let _ = notify;
         }
         MuxFrame::StreamFin { stream_id } => {
             let mut frames: Vec<MuxFrame> = Vec::new();
@@ -2896,6 +2969,9 @@ async fn handle_inbound_frame(
                     } else {
                         stream.remote_fin = true;
                     }
+                    if let Some(w) = stream.recv_waker.take() {
+                        wakers.push(w);
+                    }
                 }
                 if !found {
                     if st.completed.contains_key(&stream_id) {
@@ -2906,13 +2982,15 @@ async fn handle_inbound_frame(
                     )));
                 }
                 if protocol_stream_error {
-                    let buffered = abort_stream_locked(
+                    let (buffered, _, w) = abort_stream_locked(
                         &mut st,
                         stream_id,
                         proto::reset_code::PROTOCOL_ERROR,
                         false,
-                    )
-                    .0;
+                    );
+                    if let Some(w) = w {
+                        wakers.push(w);
+                    }
                     frames.push(MuxFrame::StreamReset {
                         stream_id,
                         error_code: proto::reset_code::PROTOCOL_ERROR,
@@ -2933,14 +3011,16 @@ async fn handle_inbound_frame(
             stream_id,
             error_code,
         } => {
-            let buffered;
+            let (buffered, waker);
             {
                 let mut st = lock(&conn.state);
                 if st.closed.is_some() {
                     return Ok(());
                 }
                 if st.streams.contains_key(&stream_id) {
-                    buffered = abort_stream_locked(&mut st, stream_id, error_code, false).0;
+                    let (b, _, w) = abort_stream_locked(&mut st, stream_id, error_code, false);
+                    buffered = b;
+                    waker = w;
                 } else if st.completed.contains_key(&stream_id) {
                     return Ok(());
                 } else {
@@ -2948,6 +3028,9 @@ async fn handle_inbound_frame(
                         "STREAM_RESET on unopened stream {stream_id}"
                     )));
                 }
+            }
+            if let Some(w) = waker {
+                wakers.push(w);
             }
             if buffered > 0 {
                 conn.enqueue_control(MuxFrame::WindowUpdate {
@@ -2961,14 +3044,16 @@ async fn handle_inbound_frame(
             stream_id,
             error_code,
         } => {
-            let buffered;
+            let (buffered, waker);
             {
                 let mut st = lock(&conn.state);
                 if st.closed.is_some() {
                     return Ok(());
                 }
                 if st.streams.contains_key(&stream_id) {
-                    buffered = abort_stream_locked(&mut st, stream_id, error_code, true).0;
+                    let (b, _, w) = abort_stream_locked(&mut st, stream_id, error_code, true);
+                    buffered = b;
+                    waker = w;
                 } else if st.completed.contains_key(&stream_id) {
                     return Ok(());
                 } else {
@@ -2976,6 +3061,9 @@ async fn handle_inbound_frame(
                         "STOP_SENDING on unopened stream {stream_id}"
                     )));
                 }
+            }
+            if let Some(w) = waker {
+                wakers.push(w);
             }
             conn.enqueue_control(MuxFrame::StreamReset {
                 stream_id,

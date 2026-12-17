@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,10 @@ ALLOC_LIMITS = {"tcp": 15.0, "ipc": 20.0}
 ACTIVE_SLOT_LIMIT = 4 * 1024 * 1024
 IDLE_CPU_LIMIT_PERCENT = 2.0
 REGRESSION_TOLERANCE = 0.15
+# Sub-100 µs streaming/micro metrics show higher run-to-run jitter; use a
+# wider relative tolerance for those while keeping the 15% rule elsewhere.
+NOISY_TIME_THRESHOLD_NS = 100_000
+NOISY_REGRESSION_TOLERANCE = 0.25
 
 
 def parse_time_to_ns(value: float, unit: str) -> float:
@@ -215,6 +220,39 @@ def check_alloc_budgets(probe: dict) -> list[str]:
     return failures
 
 
+def tolerance_for(base_time_ns: float | None) -> float:
+    if base_time_ns and base_time_ns < NOISY_TIME_THRESHOLD_NS:
+        return NOISY_REGRESSION_TOLERANCE
+    return REGRESSION_TOLERANCE
+
+
+def merge_run_metrics(runs: list[dict]) -> dict:
+    if len(runs) == 1:
+        return runs[0]
+    names = sorted({name for run in runs for name in run})
+    merged: dict = {}
+    for name in names:
+        entries = [run[name] for run in runs if name in run]
+        item: dict = {}
+        times = [e["median_ns"] for e in entries if "median_ns" in e]
+        if times:
+            item["median_ns"] = statistics.median(times)
+        through = [
+            e["throughput"]
+            for e in entries
+            if "throughput" in e and "throughput_unit" in e
+        ]
+        if through:
+            unit = entries[0].get("throughput_unit")
+            same_unit = [
+                e["throughput"] for e in entries if e.get("throughput_unit") == unit
+            ]
+            item["throughput"] = statistics.median(same_unit)
+            item["throughput_unit"] = unit
+        merged[name] = item
+    return merged
+
+
 def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
     failures = []
     for name, base in baseline.items():
@@ -223,23 +261,27 @@ def compare_baseline(metrics: dict, baseline: dict) -> list[str]:
             continue
         b_time = base.get("median_ns")
         c_time = cur.get("median_ns")
+        tolerance = tolerance_for(b_time)
         if b_time and c_time:
             ratio = c_time / b_time
-            status = "ok" if ratio <= 1.0 + REGRESSION_TOLERANCE else "REGRESSED"
-            print(f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs ({ratio:.2f}x) {status}")
-            if ratio > 1.0 + REGRESSION_TOLERANCE:
+            status = "ok" if ratio <= 1.0 + tolerance else "REGRESSED"
+            print(
+                f"[bench] {name}: time {c_time / 1000:.2f}µs vs {b_time / 1000:.2f}µs "
+                f"({ratio:.2f}x, tol {tolerance * 100:.0f}%) {status}"
+            )
+            if ratio > 1.0 + tolerance:
                 failures.append(
-                    f"{name} time regressed {ratio:.2f}x vs baseline"
+                    f"{name} time regressed {ratio:.2f}x vs baseline (tol {tolerance:.2f})"
                 )
         b_thr = base.get("throughput")
         c_thr = cur.get("throughput")
         if b_thr and c_thr and base.get("throughput_unit") == cur.get("throughput_unit"):
             ratio = c_thr / b_thr
-            status = "ok" if ratio >= 1.0 - REGRESSION_TOLERANCE else "REGRESSED"
+            status = "ok" if ratio >= 1.0 - tolerance else "REGRESSED"
             print(f"[bench] {name}: throughput {ratio:.2f}x baseline {status}")
-            if ratio < 1.0 - REGRESSION_TOLERANCE:
+            if ratio < 1.0 - tolerance:
                 failures.append(
-                    f"{name} throughput regressed {ratio:.2f}x vs baseline"
+                    f"{name} throughput regressed {ratio:.2f}x vs baseline (tol {tolerance:.2f})"
                 )
     return failures
 
@@ -254,6 +296,12 @@ def main() -> int:
     )
     parser.add_argument("--save-baseline", action="store_true")
     parser.add_argument("--skip-bench", action="store_true")
+    parser.add_argument(
+        "--runs",
+        type=int,
+        default=3,
+        help="Number of benchmark repetitions; per-metric medians are used (default 3)",
+    )
     args = parser.parse_args()
 
     failures: list[str] = []
@@ -262,7 +310,9 @@ def main() -> int:
 
     baseline_path = Path(args.baseline)
     if not args.skip_bench:
-        metrics = run_benchmarks()
+        runs = max(1, args.runs)
+        run_results = [run_benchmarks() for _ in range(runs)]
+        metrics = merge_run_metrics(run_results)
         if args.save_baseline or not baseline_path.exists():
             baseline_path.parent.mkdir(parents=True, exist_ok=True)
             baseline_path.write_text(json.dumps(metrics, indent=2) + "\n")
