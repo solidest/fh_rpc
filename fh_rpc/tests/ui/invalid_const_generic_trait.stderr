@@ -1,0 +1,7 @@
+error: service traits with type or const generic parameters are not supported; use concrete types
+ --> tests/ui/invalid_const_generic_trait.rs:4:1
+  |
+4 | #[fh_rpc::service]
+  | ^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `fh_rpc::service` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1054,6 +1054,20 @@ impl IpcControlState {
         }
     }
 
+    /// Wait until a control-channel error/cancellation code is recorded,
+    /// ignoring FIN/CREDIT state changes.
+    pub(crate) async fn wait_error(&self) {
+        loop {
+            let notified = ipc_control_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.error().is_some() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Wait for cancellation/close or the peer's request-direction FIN.
     /// Used by request writers blocked on credit: an early response/rejection
     /// sends FIN without returning further request credit.

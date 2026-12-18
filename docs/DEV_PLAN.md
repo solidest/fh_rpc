@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.30）、`docs/DESIGN.md`（v1.29）、`docs/BENCHMARKS.md`（6.20）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.31）、`docs/DESIGN.md`（v1.30）、`docs/BENCHMARKS.md`（6.21）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |
@@ -30,7 +30,7 @@
 | G2（已解决：阶段 A `decode_alloc` 测试） | AC-03 缺少 decode 热路径分配计数的直接断言（仅端到端 `alloc_probe`） | WP-A2 |
 | G3（已解决：阶段 A trybuild 反例，阶段 D/E 扩充） | AC-01 缺少宏非法签名的编译期反例测试（现有 6 个 `compile_fail` doctest 只覆盖 API 边界） | WP-A2 |
 | G4（已解决：阶段 A 补齐 LICENSE 文件） | `Cargo.toml` 声明 `MIT OR Apache-2.0` 但仓库缺少 LICENSE 文件 | WP-A3 |
-| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.20 当前口径同步） | WP-A3 |
+| G5（已解决：阶段 A–E 报告版本与表格同步） | `docs/BENCHMARKS.md` §3 标题/对比表轮次标识与报告版本不一致（已按 6.21 当前口径同步） | WP-A3 |
 
 ### 1.3 对标 gRPC 的能力差距（规划时点；阶段 B–E 已完成全部对应工作包并同步 PRD/DESIGN）
 

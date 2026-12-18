@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.30 |
-| 文档版本 | v1.29 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.31 |
+| 文档版本 | v1.30 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-18 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -43,6 +43,7 @@
 | v1.27 | 2026-12-17 | 第七轮全量评审 22 项整改同步：IPC FIN 唤醒 `acquire_req_credit`、server-stream 发送失败继续读取排队 STATUS、拒绝等待队列与排空修正、客户端 close 取消在途调用、IPC slot 代际校验防止端点移除后回池；一元 future drop 释放 LB 探针；响应前导 RESET/未知 call_id 唤醒与取消历史隔离；解压预算合并线上字节/工作区/输入/输出容量；zstd 结构化错误码分类；reset 映射与 backoff 时长校验；扩展韧性层半开 neutral/准入 drop/record_at/窗口上限/预算令牌/就绪等待优先级；LocalityAware 令牌转发与 OutlierEjection 移除结果隔离；STOP_SENDING 生命周期语义与文档修正；宏输入生命周期计数与泛型参数顺序；API 快照纳入隐藏项、测试去竞态/墙钟断言与 CI clippy。对应 PRD v1.28。 |
 | v1.28 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压计划/预算区分 workspace 与声明输出并纳入 zstd `DCtx`+流式块窗口，读任务按连接内存预算门控防止解压输出与线上窗口叠加；zstd 严格单帧遍历与结构化错误分类、gzip 严格单 member/尾随检查、16 KiB 分块几何扩容；响应流 PREAMBLE 前 RESET 仅隔离该流；IPC 关闭/代际/slot 复用与陈旧后端隔离、未知控制版本错误优先级、拒绝等待队列不丢弃、预编码批量容忍 early FIN、本地取消不清空端点池、一元响应最多一条 MESSAGE；Mux 大帧批量流式分批不预分配无界帧向量、非幂等 fast-write pre-send 标记、OutlierEjection 令牌转发与有界墓碑；流式 `wait_for_ready` 仅重试 pre-send、宏显式拒绝方法级泛型；恢复弃用 `reset_code_for_status` 兼容 API；`fh_rpc_ext` 非单调窗口清理、tokio 虚拟时钟限流、在途 future drop 中性、准入失败退还速率令牌；PREAMBLE 流内帧头 flags 归零与错误码统一；文档/覆盖率/测试去竞态与确定性改造；对应 PRD v1.29。 |
 | v1.29 | 2026-12-18 | 第九轮全量评审 19 项整改同步：读预算门控按实际占用字节与单帧 Mux 头余量计算并限制单次读取，消除 64 KiB 最小窗口满窗口帧死锁与容量 head-of-line 阻塞；入站内存校验改为真实流缓冲/读缓冲/在途 inflight，不再把 pending credit 重复计为 live wire；gzip 采用零分配头解析（跳过 FEXTRA/FNAME/FCOMMENT，校验 FHCRC/CRC32/ISIZE）与 48 KiB decoder workspace，zstd 运行时 workspace 计入 DCtx sizeof + 流缓冲，64 KiB 最小窗口对 zstd 明确返回 ResourceExhausted；解压 session 动态读取当前线上占用，wire_floor 不再冻结；响应流 PREAMBLE 跨 assembler/recv_buf 分段提取 call_id、无 PREAMBLE RESET 隔离唤醒等待者、迟到/已取消 method_name 前导不再关闭共享连接；非幂等/流式 fallback 与 send 路径按未发送数据标记 pre-send；OutlierEjection 映射内外层 token 支持嵌套组合；多批次发送按批提交 CreditGuard 并回退未发送余额；初始流打开批量超阈值走 fallback/有界批次不物化巨量帧向量；IPC未知控制版本错误优先、有界拒绝队列固定 worker+去重+关闭响应、终态 STATUS 发布前退休请求读取、控制队列满唤醒信用等待者、服务端读取循环检查槽位关闭；非法 stream_id 1/低于 peer_base 拒绝；Deadline 分支去除重复 abort；ext 时钟域/精度/上界/chronological consecutive/Cancelled 零分配/pre-send 速率令牌退还；宏拒绝 impl Trait 与 trait 类型泛型；测试代理同步决策与事件等待、API 快照纳入 deprecation/attrs、文档与变更记录同步。对应 PRD v1.30。 |
+| v1.30 | 2026-12-18 | 第十轮全量评审 19 项整改同步：压缩读门控为控制帧载荷预留 8 字节（总 22 字节余量）、解压预算按状态锁内 inflight+wire 原子预留且已交付解压消息不占预算；压缩配置校验要求 `conn_recv_window >= 2×stream_recv_window+workspace`；响应流前导前 reset 仅隔离最旧挂起调用并记录取消历史、请求流随关联失败 reset；pre-send 持久 sent 标志/缺失流保守判定、IPC credit/send 失败标记；压缩批量不预分配未压缩容量、大帧打开释放全局 open_lock 后再等信用/写完成；迟到/错误响应前导单次 reset、STATUS 失败按真实错误映射 reset 且跳过已 reset 流、Deadline abort 去重；IPC 客户端 early_error/early 控制暂存、控制错误优先于中断、finish_send 终态检查、服务端 early 控制错误应用且拒绝池快速探测双订阅者/接受循环非阻塞；resolver 等待可被关闭中断且关闭后不写缓存；流式传输选择失败纳入健康/LB 记账；ext 统一暂停虚拟时钟、在途 drop 不退速率令牌、pre-send 退款判定、断路器独立连续失败样本与事件时间冷却、RetryBudget epsilon 一致；宏拒绝生命周期泛型 trait；恢复 ProtoError 兼容变体；API 快照去除 span；测试去真实等待与墙钟断言。对应 PRD v1.31。
 
 ---
 
@@ -930,7 +931,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 - **帧格式**：流内帧头 `flags` 的 `0x01` 位表示 MESSAGE/STATUS 载荷已压缩；PREAMBLE、PONG、多路复用控制帧不受影响；每帧仍按压缩后线上长度计入流/连接窗口信用与 64 KiB MuxFrame 分片。
 - **阈值与选择**：仅当 MESSAGE/STATUS 载荷长度 ≥ `compression.threshold`（默认 1024 字节）且压缩后严格变小时才置位压缩标记，否则发送原样载荷。
 - **协议版本**：压缩能力位要求 `PROTOCOL_VERSION=2`；v1 对端收到版本 2 时按 `version_unsupported` 显式拒绝，不会把能力位误判为协议错误或静默降级。IPC 无压缩协商，收到 `FRAME_FLAG_COMPRESSED` 的 MESSAGE/STATUS 按协议错误处理。
-- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流）。解压计划先根据帧头计算解码器 workspace 与实际/声明的输出规模，向连接级接收内存预算 `conn_recv_window` 预留压缩输入、workspace 与几何增长的输出容量（16 KiB 精确块按几何扩容避免 O(N²) 反复重分配），解压结束仅保留实际输出容量，共享所有权 `Bytes` 释放即归还；预留按当前真实线上占用（流接收缓冲 + 读缓冲实际占用）动态校验并计入全部在途解压预留，入站 `STREAM_DATA` 按真实流接收缓冲 payload 与 inflight 判定，不把未到达半窗口阈值的已消费 pending credit 当作 live wire（未解析读缓冲由读门控按实际占用计入）。连接读任务按实际占用字节与单帧 Mux 头（14 字节）余量门控并按预算限制单次读取字节数，不把读缓冲容量计入窗口门槛，因此在最小合法 `conn_recv_window=64 KiB`、`max_mux_frame_payload=64 KiB` 下可读入满窗口帧且不会因容量余量造成 head-of-line 阻塞。输出同时受流接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`。zstd 严格校验单个完整帧（拒绝尾随字节/串联帧/保留头位/保留块类型，声明内容大小时一次性解码并校验长度，未知内容大小时流式解码；workspace 计入运行时 `DCtx`（`ZSTD_sizeof_DCtx`，含内嵌 lit/熵表缓冲，>64 KiB）及流式 inBuff/outBuff 的 `window + 3×min(window,128 KiB)` 块缓冲），解码设置 `WindowLogMax`，窗口超限仅按结构化 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge` → `ResourceExhausted`（其他参数错误不误归类）；编码窗口绑定输入规模（10..=27，最大 128 MiB）。因此当 `conn_recv_window` 小于 zstd workspace（例如最小 64 KiB）时 zstd 帧返回 `ResourceExhausted`，需要扩大连接窗口或使用 gzip。gzip 自行解析 header（零堆分配跳过 FEXTRA/FNAME/FCOMMENT、校验保留位与 FHCRC）、校验 CRC32/ISIZE 并拒绝截断/多 member/尾随垃圾，workspace 保守计 48 KiB（覆盖 flate2 rust backend >42,368 字节解码状态）。所有路径零 panic、受检长度。
+- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流）。解压计划先根据帧头计算解码器 workspace 与实际/声明的输出规模，向连接级接收内存预算 `conn_recv_window` 预留压缩输入、workspace 与几何增长的输出容量（16 KiB 精确块按几何扩容避免 O(N²) 反复重分配），解压会话结束时释放解压预留，已交付解压消息与未压缩消息一样由调用方持有，不再占用连接解压预算（避免持有首条消息阻塞后续 STATUS/帧）；活跃解压仍按在途预留原子计入；预留按当前真实线上占用（流接收缓冲 + 读缓冲实际占用）动态校验并计入全部在途解压预留，入站 `STREAM_DATA` 按真实流接收缓冲 payload 与 inflight 判定，不把未到达半窗口阈值的已消费 pending credit 当作 live wire（未解析读缓冲由读门控按实际占用计入）。连接读任务按实际占用字节、单帧 Mux 头（14 字节）与最大控制帧载荷（8 字节）余量原子预留并按预算限制单次读取字节数，不把读缓冲容量计入窗口门槛，因此满窗口数据帧与带载荷控制帧（如 WINDOW_UPDATE/GOAWAY）均可读入，不会因容量余量造成死锁或 head-of-line 阻塞。输出同时受流接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`。zstd 严格校验单个完整帧（拒绝尾随字节/串联帧/保留头位/保留块类型，声明内容大小时一次性解码并校验长度，未知内容大小时流式解码；workspace 计入运行时 `DCtx`（`ZSTD_sizeof_DCtx`，含内嵌 lit/熵表缓冲，>64 KiB）及流式 inBuff/outBuff 的 `window + 3×min(window,128 KiB)` 块缓冲），解码设置 `WindowLogMax`，窗口超限仅按结构化 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge` → `ResourceExhausted`（其他参数错误不误归类）；编码窗口绑定输入规模（10..=27，最大 128 MiB）。压缩启用时配置校验要求 `conn_recv_window >= 2 × stream_recv_window + decoder workspace`（gzip 48 KiB、zstd 保守 128 KiB），确保满流窗口输入、解压输出与 workspace 可同时容纳，拒绝无法解码正常满窗口帧的窗口组合；未知内容大小流式帧或同连接其他流占用预算时仍可能返回 `ResourceExhausted`。gzip 自行解析 header（零堆分配跳过 FEXTRA/FNAME/FCOMMENT、校验保留位与 FHCRC）、校验 CRC32/ISIZE 并拒绝截断/多 member/尾随垃圾，workspace 保守计 48 KiB（覆盖 flate2 rust backend >42,368 字节解码状态）。所有路径零 panic、受检长度。
 - **基准结论**：`examples/compression_probe.rs` 记录可压缩载荷的压缩比、编解码 CPU 代价与跨主机收益评估（见 `BENCHMARKS.md §4.6`）；默认关闭避免回环/同主机 CPU 放大。
 
 ## 7. 端点、连接与调用运行时
@@ -1350,7 +1351,7 @@ struct EndpointEntry {
 
 ### 10.6 可选压缩配置
 
-`MuxConfig::compression: CompressionConfig { enabled, algorithm(Gzip|Zstd), threshold }`，默认 `{ enabled:false, Gzip, 1024 }`；启用算法必须对应编译 feature，否则配置校验报错。压缩仅用于 TCP 连接（IPC 默认不启用），协商、阈值、错误与上限见 6.11。
+`MuxConfig::compression: CompressionConfig { enabled, algorithm(Gzip|Zstd), threshold }`，默认 `{ enabled:false, Gzip, 1024 }`；启用算法必须对应编译 feature，且 `conn_recv_window >= 2 × stream_recv_window + workspace`（gzip 48 KiB、zstd 保守 128 KiB），否则配置校验报错。压缩仅用于 TCP 连接（IPC 默认不启用），协商、阈值、错误与上限见 6.11。
 
 ## 11. 可观测性设计
 
@@ -1563,7 +1564,7 @@ PRD 10.2 节七个开放问题（含 PRD v1.2/v1.4 新增项）的设计结论�
 | NFR 安全鲁棒性 6.2 | 13.1、13.2、13.3 |
 | NFR 兼容性 6.3 | 6.1、6.3、8.1、8.6、14.3 |
 | NFR 工程要求 6.4 | 2.4、14.1、14.3、17 |
-| BR-01～BR-14 | 全文；关键落点：BR-02→6.7，BR-03→6.1/6.9/12.3，BR-04/05→5.1/5.2，BR-06→3.2/6.5，BR-07/08→9.1/9.2/6.6，BR-09→6.7/8.2/10.4，BR-10→10.2/10.3，BR-11/12→11.3，BR-13→8.3，BR-14→6.2/6.3，BR-15→8.5/11.1 |
+| BR-01～BR-15 | 全文；关键落点：BR-02→6.7，BR-03→6.1/6.9/12.3，BR-04/05→5.1/5.2，BR-06→3.2/6.5，BR-07/08→9.1/9.2/6.6，BR-09→6.7/8.2/10.4，BR-10→10.2/10.3，BR-11/12→11.3，BR-13→8.3，BR-14→6.2/6.3，BR-15→8.5/11.1 |
 
 ---
 

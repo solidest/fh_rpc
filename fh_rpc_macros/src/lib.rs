@@ -623,15 +623,15 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
     if register_override.is_none() {
         register_override = inner_register;
     }
-    for param in &trait_item.generics.params {
-        match param {
-            syn::GenericParam::Type(_) | syn::GenericParam::Const(_) => {
-                return compile_error(
-                    "service traits with type or const generic parameters are not supported; use concrete types",
-                );
-            }
-            syn::GenericParam::Lifetime(_) => {}
-        }
+    if let Some(param) = trait_item.generics.params.first() {
+        return match param {
+            syn::GenericParam::Lifetime(_) => compile_error(
+                "service traits with lifetime generic parameters are not supported; use concrete types",
+            ),
+            syn::GenericParam::Type(_) | syn::GenericParam::Const(_) => compile_error(
+                "service traits with type or const generic parameters are not supported; use concrete types",
+            ),
+        };
     }
     let trait_ident = trait_item.ident.clone();
     let vis = trait_item.vis.clone();

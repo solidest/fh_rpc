@@ -131,6 +131,7 @@ pub(crate) struct CallShared {
     pub backend: CallBackend,
     pub status_done: AtomicBool,
     pub terminal_sent: AtomicBool,
+    pub abort_sent: AtomicBool,
     pub messages_sent: AtomicU64,
     pub messages_received: AtomicU64,
     pub started: Instant,
@@ -275,6 +276,7 @@ impl ServerCall {
             }),
             status_done: AtomicBool::new(false),
             terminal_sent: AtomicBool::new(false),
+            abort_sent: AtomicBool::new(false),
             messages_sent: AtomicU64::new(0),
             messages_received: AtomicU64::new(0),
             started: Instant::now(),
@@ -313,6 +315,7 @@ impl ServerCall {
             backend: CallBackend::Ipc(backend),
             status_done: AtomicBool::new(false),
             terminal_sent: AtomicBool::new(false),
+            abort_sent: AtomicBool::new(false),
             messages_sent: AtomicU64::new(0),
             messages_received: AtomicU64::new(0),
             started: Instant::now(),
@@ -922,11 +925,14 @@ impl ServerCall {
     }
 
     pub(crate) async fn abort_response(&self, code: u32) {
+        if self.inner.terminal_sent.load(Ordering::Acquire)
+            || self.inner.abort_sent.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
-                if !self.inner.terminal_sent.load(Ordering::Acquire) {
-                    b.response.reset(code).await;
-                }
+                b.response.reset(code).await;
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => b.abort_response(code).await,

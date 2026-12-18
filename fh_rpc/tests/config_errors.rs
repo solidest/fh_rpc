@@ -186,6 +186,55 @@ async fn retry_and_compression_configs_are_validated() {
         assert!(Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
             .await
             .is_err());
+    } else {
+        // Compression requires room for decoder workspace + a full frame;
+        // the 64 KiB wire minimum is rejected cleanly at config validation.
+        for alg in [
+            fh_rpc::CompressionAlgorithm::Gzip,
+            fh_rpc::CompressionAlgorithm::Zstd,
+        ] {
+            if !alg.feature_enabled() {
+                continue;
+            }
+            let mut scfg = ServerConfig::default();
+            scfg.mux.conn_recv_window = 64 * 1024;
+            scfg.mux.compression.enabled = true;
+            scfg.mux.compression.algorithm = alg;
+            assert!(
+                Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+                    .await
+                    .is_err(),
+                "64 KiB conn window with compression must be rejected"
+            );
+            let mut ccfg = ClientConfig::default();
+            ccfg.mux.conn_recv_window = 64 * 1024;
+            ccfg.mux.compression.enabled = true;
+            ccfg.mux.compression.algorithm = alg;
+            assert!(Client::new(ccfg).await.is_err());
+
+            // Dynamic boundary: conn_recv_window must hold both a full
+            // stream-window compressed input + decompressed output and the
+            // decoder workspace (48 KiB gzip / 128 KiB conservative zstd).
+            let workspace: u32 = match alg {
+                fh_rpc::CompressionAlgorithm::Gzip => 48 * 1024,
+                fh_rpc::CompressionAlgorithm::Zstd => 128 * 1024,
+            };
+            let stream = 64 * 1024;
+            let required = stream * 2 + workspace;
+            let mut bad = ClientConfig::default();
+            bad.mux.stream_recv_window = stream;
+            bad.mux.conn_recv_window = required - 1;
+            bad.mux.compression.enabled = true;
+            bad.mux.compression.algorithm = alg;
+            assert!(Client::new(bad).await.is_err());
+            let mut good = ClientConfig::default();
+            good.mux.stream_recv_window = stream;
+            good.mux.conn_recv_window = required;
+            good.mux.compression.enabled = true;
+            good.mux.compression.algorithm = alg;
+            let client = Client::new(good).await.expect("minimum valid compression window");
+            client.close().await;
+        }
     }
 }
 }

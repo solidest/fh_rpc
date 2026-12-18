@@ -13,11 +13,14 @@ use fh_rpc_ext::{CircuitBreakerConfig, ResilienceConfig, ResilientClient, RetryB
 #[fh_rpc::service]
 pub trait Flaky {
     async fn ping(&self, req: String) -> Result<String, RpcError>;
+    async fn hang(&self, req: String) -> Result<String, RpcError>;
 }
 
 struct FlakyImpl {
     healthy: AtomicBool,
     attempts: AtomicU32,
+    hang_entered: AtomicBool,
+    hang_notify: tokio::sync::Notify,
 }
 
 impl Flaky for FlakyImpl {
@@ -31,6 +34,13 @@ impl Flaky for FlakyImpl {
         }
         Ok(format!("pong:{req}"))
     }
+
+    async fn hang(&self, _req: String) -> Result<String, RpcError> {
+        self.hang_entered.store(true, Ordering::SeqCst);
+        self.hang_notify.notify_waiters();
+        std::future::pending::<()>().await;
+        Ok(String::new())
+    }
 }
 
 async fn setup() -> (Server, Client, Arc<FlakyImpl>) {
@@ -41,6 +51,8 @@ async fn setup() -> (Server, Client, Arc<FlakyImpl>) {
     let svc = Arc::new(FlakyImpl {
         healthy: AtomicBool::new(false),
         attempts: AtomicU32::new(0),
+        hang_entered: AtomicBool::new(false),
+        hang_notify: tokio::sync::Notify::new(),
     });
     register_flaky(&mut server, ArcImpl(Arc::clone(&svc))).unwrap();
     let resolver = Arc::new(fh_rpc::StaticResolver::new());
@@ -56,6 +68,10 @@ struct ArcImpl(Arc<FlakyImpl>);
 impl Flaky for ArcImpl {
     async fn ping(&self, req: String) -> Result<String, RpcError> {
         self.0.ping(req).await
+    }
+
+    async fn hang(&self, req: String) -> Result<String, RpcError> {
+        self.0.hang(req).await
     }
 }
 
@@ -287,6 +303,79 @@ async fn wait_for_ready_respects_retry_budget_and_remote_origin() {
         assert_eq!(err.code(), StatusCode::Unavailable);
         assert_eq!(resilient2.retry_budget().unwrap().tokens(), 0.0);
         client2.close().await;
+        client.close().await;
+        server.shutdown().await;
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn dropped_inflight_call_does_not_refund_rate_token() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (server, client, svc) = setup().await;
+        svc.healthy.store(true, Ordering::SeqCst);
+        let resilient = Arc::new(
+            ResilientClient::new(
+                client.handle(),
+                ResilienceConfig {
+                    breaker: CircuitBreakerConfig {
+                        consecutive_failure_threshold: 100,
+                        ..Default::default()
+                    },
+                    max_concurrent: Some(1),
+                    rate_limit: Some((1, 1)),
+                    retry: None,
+                    retry_budget: None,
+                },
+            )
+            .unwrap(),
+        );
+        let req = encode(&client, "hang");
+        let call = {
+            let resilient = Arc::clone(&resilient);
+            tokio::spawn(async move {
+                resilient
+                    .call_unary(
+                        "Flaky/hang",
+                        req,
+                        CallOptions::default().with_deadline(Duration::from_secs(5)),
+                    )
+                    .await
+            })
+        };
+        // Wait until the server handler is actually running (request sent).
+        let wait = async {
+            loop {
+                let notified = svc.hang_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if svc.hang_entered.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("server never entered handler");
+        // Dropping the caller future after the request reached the server must
+        // not refund the rate token.
+        call.abort();
+        let _ = call.await;
+        let err = resilient
+            .call_unary(
+                "Flaky/ping",
+                encode(&client, "after-drop"),
+                CallOptions::default().with_deadline(Duration::from_millis(100)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            StatusCode::DeadlineExceeded,
+            "rate token was refunded for an in-flight dropped call: {err:?}"
+        );
         client.close().await;
         server.shutdown().await;
     })

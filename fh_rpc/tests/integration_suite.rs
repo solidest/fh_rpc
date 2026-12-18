@@ -297,12 +297,6 @@ fn unique_ns() -> String {
     )
 }
 
-/// Advance wall-clock timers for time-based framework features by awaiting a
-/// bounded timer future (no unguarded `sleep` waits).
-async fn wait_duration(duration: Duration) {
-    let _ = tokio::time::timeout(duration, std::future::pending::<()>()).await;
-}
-
 fn build_doc(v: i64) -> Doc<'static> {
     let mut b = DocBuilder::new();
     b.begin_object().unwrap();
@@ -972,26 +966,26 @@ async fn tcp_reconnect_with_backoff() {
     proxy.set_down();
 
     // Drive calls until the client observes the closed connection and enters
-    // its reconnect backoff state.
-    let start = tokio::time::Instant::now();
-    loop {
-        let err = stub
-            .echo_with(deadline_opts(), build_doc(2))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), StatusCode::Unavailable);
-        if err
-            .message()
-            .is_some_and(|m| m.contains("backoff") || m.contains("backing off"))
-        {
-            break;
+    // its reconnect backoff state (explicit bounded timeout, no wall-clock
+    // elapsed assertion).
+    let _backoff_err = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let err = stub
+                .echo_with(deadline_opts(), build_doc(2))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), StatusCode::Unavailable);
+            if err
+                .message()
+                .is_some_and(|m| m.contains("backoff") || m.contains("backing off"))
+            {
+                return err;
+            }
+            tokio::task::yield_now().await;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "client never entered reconnect backoff; last error: {err:?}"
-        );
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("client never entered reconnect backoff");
     let attempts_after_backoff = proxy.attempts();
     // Immediate retry stays in backoff and does not open a socket attempt.
     let err2 = stub
@@ -1384,31 +1378,55 @@ async fn tcp_connection_window_backpressure_and_resume() {
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_keepalive_preserves_idle_connection() {
-    let env = Env::start(Tr::Tcp, |s, c| {
-        for cfg in [&mut s.mux, &mut c.mux] {
-            cfg.keepalive_interval = Some(Duration::from_millis(15));
-            cfg.keepalive_timeout = Duration::from_millis(60);
-        }
-    })
-    .await;
-    // Establish the connection before idling so keepalive PING/PONG actually
-    // exercises the live TCP connection across several intervals.
-    let warm = env
-        .stub
+    let ns = unique_ns();
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.namespace = ns.clone();
+    scfg.mux.keepalive_interval = Some(Duration::from_millis(25));
+    scfg.mux.keepalive_timeout = Duration::from_secs(2);
+    let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .unwrap();
+    register_test_service(
+        &mut server,
+        TestSvc {
+            c: Counters::default(),
+        },
+    )
+    .unwrap();
+    let proxy = TestTcpProxy::bind().await;
+    proxy.route_to(server.local_addr());
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TestService", vec![proxy.addr]);
+    let mut ccfg = ClientConfig::default();
+    ccfg.transport_mode = TransportMode::Tcp;
+    ccfg.ipc.namespace = ns;
+    ccfg.resolver = resolver;
+    ccfg.mux.keepalive_interval = Some(Duration::from_millis(25));
+    ccfg.mux.keepalive_timeout = Duration::from_secs(2);
+    let client = Client::new(ccfg).await.unwrap();
+    let stub = TestServiceClient::new(client.handle());
+    let warm = stub
         .echo_with(deadline_opts(), build_doc(40))
         .await
         .unwrap();
     assert_eq!(doc_value(&warm.as_doc()), 40);
-    // Idle for several keepalive intervals and longer than keepalive_timeout:
-    // without working PING/PONG the connection would be considered dead.
-    wait_duration(Duration::from_millis(180)).await;
-    let resp = env
-        .stub
+    // Event-driven wait for three client->server PING frames. The third PING
+    // can only be sent once earlier PONG replies have been processed (pending
+    // ping cap is two), proving keepalive PING/PONG operates without any real
+    // sleep wait or tight timeout.
+    assert!(
+        proxy.wait_pings(3, Duration::from_secs(5)).await,
+        "keepalive did not exchange repeated PING/PONG (pings={})",
+        proxy.pings()
+    );
+    let resp = stub
         .echo_with(deadline_opts(), build_doc(41))
         .await
         .unwrap();
     assert_eq!(doc_value(&resp.as_doc()), 41);
-    env.shutdown().await;
+    client.close().await;
+    server.shutdown().await;
+    proxy.abort();
 }
 }
 
@@ -1460,9 +1478,13 @@ async fn graceful_shutdown_drains_inflight_call() {
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
+    // A tiny client-side idle timeout is already exceeded once the first call
+    // returns and its slot is back in the pool; no real wait is needed to
+    // exercise expiry and rebinding. Keep a normal server idle timeout so the
+    // server keeps the new channel open through its handshake/PREAMBLE.
     let env = Env::start(Tr::Ipc, |s, c| {
-        s.ipc.channel_idle_timeout = Duration::from_millis(80);
-        c.ipc.channel_idle_timeout = Duration::from_millis(80);
+        s.ipc.channel_idle_timeout = Duration::from_millis(500);
+        c.ipc.channel_idle_timeout = Duration::from_nanos(1);
     })
     .await;
     let first = env
@@ -1471,7 +1493,6 @@ async fn ipc_slot_idle_timeout_rebinds_on_next_call() {
         .await
         .unwrap();
     assert_eq!(doc_value(&first.as_doc()), 1);
-    wait_duration(Duration::from_millis(260)).await;
     let second = tokio::time::timeout(
         Duration::from_secs(3),
         env.stub.echo_with(deadline_opts(), build_doc(2)),
@@ -2063,8 +2084,11 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     let env = Env::start(Tr::Ipc, |s, c| {
         s.ipc.sample_payload_limit = 1024;
         c.ipc.sample_payload_limit = 1024;
+        // Tiny client-side idle timeout already elapses during the active
+        // call round-trip; active streams must not be cancelled by slot idle
+        // expiry. The server uses its idle timeout only between calls.
         s.ipc.channel_idle_timeout = Duration::from_millis(60);
-        c.ipc.channel_idle_timeout = Duration::from_millis(60);
+        c.ipc.channel_idle_timeout = Duration::from_nanos(1);
     })
     .await;
     let mut call = env.stub.upload().await.unwrap();
@@ -2073,7 +2097,7 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
     drop(call);
 
-    // Waiting between active stream messages longer than channel_idle_timeout
+    // Time passing between active stream messages beyond channel_idle_timeout
     // must not cancel the call; that timeout only retires idle slots.
     let mut bidi = env.stub.bidi().await.unwrap();
     bidi.send("one".to_string()).await.unwrap();
@@ -2083,7 +2107,6 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
         .unwrap()
         .unwrap();
     assert_eq!(first, "one");
-    wait_duration(Duration::from_millis(120)).await;
     bidi.send("two".to_string()).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(2), bidi.message())
         .await

@@ -112,11 +112,12 @@ async fn send_status_and_fin(
     let frame = match Frame::status(Bytes::from(payload)).encode() {
         Ok(f) => f,
         Err(e) => {
-            stream.reset(reset_code::INTERNAL).await;
-            return Err(RpcError::local_message(
+            let err = RpcError::local_message(
                 StatusCode::Internal,
                 format!("status frame encode failed: {e}"),
-            ));
+            );
+            reset_status_stream(stream, &err).await;
+            return Err(err);
         }
     };
     let fut = async {
@@ -127,14 +128,22 @@ async fn send_status_and_fin(
     match tokio::time::timeout(std::time::Duration::from_millis(500), fut).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
-            stream.reset(reset_code::INTERNAL).await;
+            reset_status_stream(stream, &e).await;
             Err(e)
         }
         Err(_) => {
-            stream.reset(reset_code::INTERNAL).await;
-            Err(RpcError::deadline_exceeded())
+            let e = RpcError::deadline_exceeded();
+            reset_status_stream(stream, &e).await;
+            Err(e)
         }
     }
+}
+
+async fn reset_status_stream(stream: &Arc<MuxStream>, err: &RpcError) {
+    if stream.was_reset() || stream.peer_reset_code().is_some() {
+        return;
+    }
+    stream.reset(crate::proto::reset_code_for_error(err)).await;
 }
 
 fn response_preamble_frame(

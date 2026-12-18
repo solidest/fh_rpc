@@ -363,10 +363,10 @@ impl CallState {
         Ok(())
     }
 
-    pub(crate) async fn wait_interrupt(&self) -> RpcError {
+    pub(crate) async fn wait_interrupt_raw(&self) -> RpcError {
         let token = self.user_cancel.clone();
         let deadline = self.deadline;
-        let err = tokio::select! {
+        tokio::select! {
             _ = async move {
                 match token {
                     Some(t) => t.cancelled().await,
@@ -379,14 +379,22 @@ impl CallState {
                     None => std::future::pending::<()>().await,
                 }
             } => RpcError::deadline_exceeded(),
-        };
+        }
+    }
+
+    pub(crate) fn apply_interrupt(&self, err: &RpcError) {
         let code = if err.code() == StatusCode::DeadlineExceeded {
             reset_code::DEADLINE_EXCEEDED
         } else {
             reset_code::CANCELLED
         };
         self.cancel_now(code);
-        self.finish_err(&err);
+        self.finish_err(err);
+    }
+
+    pub(crate) async fn wait_interrupt(&self) -> RpcError {
+        let err = self.wait_interrupt_raw().await;
+        self.apply_interrupt(&err);
         err
     }
 }
@@ -653,17 +661,26 @@ pub(crate) async fn get_tcp_client(
     Ok(conn)
 }
 
-fn fail_pending_isolated(pending: &PendingStreamMap, err: RpcError) {
-    let drained: Vec<_> = {
-        let mut map = lock(pending);
-        map.drain_pending()
-            .into_iter()
-            .map(|item| item.tx)
-            .collect()
-    };
-    for tx in drained {
-        let _ = tx.send(Err(err.clone()));
+async fn fail_pending_item(item: PendingResponse, err: RpcError) {
+    let _ = item.tx.send(Err(err.clone()));
+    if let Some(request) = item.request_stream {
+        reset_request_stream(&request, &err).await;
     }
+}
+
+async fn reset_request_stream(stream: &Arc<MuxStream>, err: &RpcError) {
+    if stream.peer_reset_code().is_some() || stream.was_reset() {
+        stream.release().await;
+        return;
+    }
+    let code = match err.code() {
+        StatusCode::Cancelled => reset_code::CANCELLED,
+        StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
+        StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
+        StatusCode::ResourceExhausted => reset_code::REFUSED,
+        _ => reset_code::CANCELLED,
+    };
+    stream.reset(code).await;
 }
 
 fn fail_unidentified_pending(
@@ -687,6 +704,10 @@ fn fail_unidentified_pending(
 
 fn take_or_note_cancelled(pending: &PendingStreamMap, call_id: u64) -> Option<PendingResponse> {
     lock(pending).take_response(call_id)
+}
+
+fn note_pending_cancelled(pending: &PendingStreamMap, call_id: u64) {
+    lock(pending).cancel(call_id);
 }
 
 fn preamble_unmatched_is_stale(pending: &PendingStreamMap, call_id: u64) -> bool {
@@ -743,16 +764,20 @@ async fn tcp_incoming_loop(
                                             if let Some(item) =
                                                 take_or_note_cancelled(&pending, call_id)
                                             {
-                                                let _ = item.tx.send(Err(e.clone()));
+                                                note_pending_cancelled(&pending, call_id);
+                                                fail_pending_item(item, e.clone()).await;
                                             }
                                         } else {
-                                            // A reset without any buffered
-                                            // PREAMBLE cannot be mapped to a
-                                            // call_id; isolate the stream
-                                            // (keep the shared connection
-                                            // open) but fail pending waiters
-                                            // so they cannot hang forever.
-                                            fail_pending_isolated(&pending, e.clone());
+                                            let oldest = lock(&pending).take_oldest_pending();
+                                            if let Some(item) = oldest {
+                                                // A reset without any buffered
+                                                // PREAMBLE cannot be mapped to a
+                                                // call_id; fail only the oldest
+                                                // pending call (recording its
+                                                // call_id as cancelled) and keep
+                                                // the shared connection open.
+                                                fail_pending_item(item, e.clone()).await;
+                                            }
                                         }
                                         let _ = stream.release().await;
                                         return;
@@ -799,12 +824,16 @@ async fn tcp_incoming_loop(
                             if pre.method_name.is_some() {
                                 let sender = take_or_note_cancelled(&pending, pre.call_id);
                                 if let Some(item) = sender {
+                                    note_pending_cancelled(&pending, pre.call_id);
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                    let _ = item.tx.send(Err(RpcError::new(
-                                        StatusCode::Internal,
-                                        Origin::Remote,
+                                    fail_pending_item(
+                                        item,
+                                        RpcError::new(StatusCode::Internal, Origin::Remote)
+                                            .with_message(
+                                                "response preamble must not carry method name",
+                                            ),
                                     )
-                                    .with_message("response preamble must not carry method name")));
+                                    .await;
                                 } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
                                     // Late/cancelled call: isolate this stream
                                     // instead of closing the shared connection
@@ -821,17 +850,26 @@ async fn tcp_incoming_loop(
                                 return;
                             }
                             if stream.kind() != StreamKind::Uni {
-                                let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
                                 let sender = take_or_note_cancelled(&pending, pre.call_id);
-                                if let Some(item) = sender {
-                                    let _ = item.tx.send(Err(RpcError::new(
-                                        StatusCode::Internal,
-                                        Origin::Remote,
-                                    )
-                                    .with_message("server response stream must be unidirectional")));
-                                } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
-                                    let _ = stream.reset(reset_code::CANCELLED).await;
+                                let stale = sender.is_none()
+                                    && preamble_unmatched_is_stale(&pending, pre.call_id);
+                                let reset = if stale {
+                                    reset_code::CANCELLED
                                 } else {
+                                    reset_code::PROTOCOL_ERROR
+                                };
+                                let _ = stream.reset(reset).await;
+                                if let Some(item) = sender {
+                                    note_pending_cancelled(&pending, pre.call_id);
+                                    fail_pending_item(
+                                        item,
+                                        RpcError::new(StatusCode::Internal, Origin::Remote)
+                                            .with_message(
+                                                "server response stream must be unidirectional",
+                                            ),
+                                    )
+                                    .await;
+                                } else if !stale {
                                     fail_unidentified_pending(
                                         &pending,
                                         &stream_conn,
@@ -843,17 +881,27 @@ async fn tcp_incoming_loop(
                             let expected_mode = match pre.call_mode() {
                                 Some(mode) => mode,
                                 None => {
-                                    let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
                                     let sender = take_or_note_cancelled(&pending, pre.call_id);
-                                    if let Some(item) = sender {
-                                        let _ = item.tx.send(Err(RpcError::new(
-                                            StatusCode::Unimplemented,
-                                            Origin::Remote,
-                                        )
-                                        .with_message("unsupported response preamble mode")));
-                                    } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
-                                        let _ = stream.reset(reset_code::CANCELLED).await;
+                                    let stale = sender.is_none()
+                                        && preamble_unmatched_is_stale(&pending, pre.call_id);
+                                    let reset = if stale {
+                                        reset_code::CANCELLED
                                     } else {
+                                        reset_code::UNIMPLEMENTED
+                                    };
+                                    let _ = stream.reset(reset).await;
+                                    if let Some(item) = sender {
+                                        note_pending_cancelled(&pending, pre.call_id);
+                                        fail_pending_item(
+                                            item,
+                                            RpcError::new(
+                                                StatusCode::Unimplemented,
+                                                Origin::Remote,
+                                            )
+                                            .with_message("unsupported response preamble mode"),
+                                        )
+                                        .await;
+                                    } else if !stale {
                                         fail_unidentified_pending(
                                             &pending,
                                             &stream_conn,
@@ -864,17 +912,26 @@ async fn tcp_incoming_loop(
                                 }
                             };
                             if pre.proto_version != PROTOCOL_VERSION {
-                                let _ = stream.reset(reset_code::UNIMPLEMENTED).await;
                                 let sender = take_or_note_cancelled(&pending, pre.call_id);
-                                if let Some(item) = sender {
-                                    let _ = item.tx.send(Err(RpcError::new(
-                                        StatusCode::Unimplemented,
-                                        Origin::Remote,
-                                    )
-                                    .with_message("unsupported response preamble version")));
-                                } else if preamble_unmatched_is_stale(&pending, pre.call_id) {
-                                    let _ = stream.reset(reset_code::CANCELLED).await;
+                                let stale = sender.is_none()
+                                    && preamble_unmatched_is_stale(&pending, pre.call_id);
+                                let reset = if stale {
+                                    reset_code::CANCELLED
                                 } else {
+                                    reset_code::UNIMPLEMENTED
+                                };
+                                let _ = stream.reset(reset).await;
+                                if let Some(item) = sender {
+                                    note_pending_cancelled(&pending, pre.call_id);
+                                    fail_pending_item(
+                                        item,
+                                        RpcError::new(StatusCode::Unimplemented, Origin::Remote)
+                                            .with_message(
+                                                "unsupported response preamble version",
+                                            ),
+                                    )
+                                    .await;
+                                } else if !stale {
                                     fail_unidentified_pending(
                                         &pending,
                                         &stream_conn,
@@ -890,12 +947,16 @@ async fn tcp_incoming_loop(
                                     let _ = item.tx.send(Ok(stream));
                                 }
                                 Some(item) => {
+                                    note_pending_cancelled(&pending, pre.call_id);
                                     let _ = stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                    let _ = item.tx.send(Err(RpcError::new(
-                                        StatusCode::Internal,
-                                        Origin::Remote,
+                                    fail_pending_item(
+                                        item,
+                                        RpcError::new(StatusCode::Internal, Origin::Remote)
+                                            .with_message(
+                                                "response preamble call mode mismatch",
+                                            ),
                                     )
-                                    .with_message("response preamble call mode mismatch")));
+                                    .await;
                                 }
                                 None => {
                                     let stale = preamble_unmatched_is_stale(&pending, pre.call_id);
@@ -1885,7 +1946,8 @@ pub(crate) async fn unary_tcp(
     state.set_max_message_size(inner.config.max_message_size);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-            .with_message("request message exceeds max_message_size");
+            .with_message("request message exceeds max_message_size")
+            .mark_pre_send();
         state.finish_err(&err);
         return Err(err);
     }
@@ -1894,6 +1956,7 @@ pub(crate) async fn unary_tcp(
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
         Err(e) => {
+            let e = e.mark_pre_send();
             state.finish_err(&e);
             return Err(e);
         }
@@ -1926,6 +1989,11 @@ pub(crate) async fn unary_tcp(
     })() {
         Ok(f) => f,
         Err(e) => {
+            let e = if e.origin() == Origin::Local {
+                e.mark_pre_send()
+            } else {
+                e
+            };
             state.finish_err(&e);
             return Err(e);
         }
@@ -2215,7 +2283,8 @@ pub(crate) async fn start_server_stream_tcp(
     state.set_max_message_size(inner.config.max_message_size);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-            .with_message("request message exceeds max_message_size");
+            .with_message("request message exceeds max_message_size")
+            .mark_pre_send();
         state.finish_err(&err);
         return Err(err);
     }
@@ -2223,6 +2292,7 @@ pub(crate) async fn start_server_stream_tcp(
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
         Err(e) => {
+            let e = e.mark_pre_send();
             state.finish_err(&e);
             return Err(e);
         }
@@ -2236,6 +2306,11 @@ pub(crate) async fn start_server_stream_tcp(
     ) {
         Ok(p) => p,
         Err(e) => {
+            let e = if e.origin() == Origin::Local {
+                e.mark_pre_send()
+            } else {
+                e
+            };
             state.finish_err(&e);
             return Err(e);
         }
@@ -2261,6 +2336,7 @@ pub(crate) async fn start_server_stream_tcp(
             PendingResponse {
                 mode: CallMode::ServerStream,
                 tx,
+                request_stream: Some(Arc::clone(&stream)),
             },
         );
     }
@@ -2305,7 +2381,7 @@ pub(crate) async fn start_server_stream_tcp(
             let peer_stopped = stream.stop_sending_code().is_some();
             if !peer_stopped {
                 state.finish_err(&e);
-                let _ = stream.release().await;
+                reset_request_stream(&stream, &e).await;
                 return Err(e);
             }
         }
@@ -2314,7 +2390,7 @@ pub(crate) async fn start_server_stream_tcp(
         Ok(r) => r,
         Err(e) => {
             state.finish_err(&e);
-            let _ = stream.release().await;
+            reset_request_stream(&stream, &e).await;
             return Err(e);
         }
     };
@@ -2361,6 +2437,7 @@ async fn open_streaming_tcp_request(
     let conn = match interruptible(&state, get_tcp_client(inner, entry)).await {
         Ok(c) => c,
         Err(e) => {
+            let e = e.mark_pre_send();
             state.finish_err(&e);
             return Err(e);
         }
@@ -2368,6 +2445,11 @@ async fn open_streaming_tcp_request(
     let pre = match preamble_frame(mode, call_id, opt.deadline, route, trace_ctx) {
         Ok(p) => p,
         Err(e) => {
+            let e = if e.origin() == Origin::Local {
+                e.mark_pre_send()
+            } else {
+                e
+            };
             state.finish_err(&e);
             return Err(e);
         }
@@ -2376,7 +2458,14 @@ async fn open_streaming_tcp_request(
     let (tx, rx) = oneshot::channel();
     {
         let mut map = lock(&pending_map);
-        map.insert(call_id, PendingResponse { mode, tx });
+        map.insert(
+            call_id,
+            PendingResponse {
+                mode,
+                tx,
+                request_stream: None,
+            },
+        );
     }
     let mut pending_guard = PendingStreamGuard::new(Arc::clone(&pending_map), call_id);
     let opened = interruptible(
@@ -2417,7 +2506,7 @@ async fn open_streaming_tcp_request(
             if let Err(e) = ack_res {
                 state.finish_err(&e);
                 lock(&pending_map).cancel(call_id);
-                let _ = stream.release().await;
+                reset_request_stream(&stream, &e).await;
                 return Err(e);
             }
             stream
@@ -2447,7 +2536,7 @@ async fn open_streaming_tcp_request(
                 if let Err(e) = interruptible(&state, stream.send_bytes(pre)).await {
                     state.finish_err(&e);
                     lock(&pending_map).cancel(call_id);
-                    let _ = stream.release().await;
+                    reset_request_stream(&stream, &e).await;
                     return Err(e);
                 }
             }
@@ -2459,6 +2548,7 @@ async fn open_streaming_tcp_request(
             return Err(e);
         }
     };
+    lock(&pending_map).set_request_stream(call_id, Arc::clone(&stream));
     let limits = FrameLimits::new(
         inner.config.max_message_size,
         inner.config.max_status_detail_size,
@@ -2486,7 +2576,7 @@ async fn start_streaming_tcp(
         Ok(r) => r,
         Err(e) => {
             req.state.finish_err(&e);
-            let _ = req.stream.release().await;
+            reset_request_stream(&req.stream, &e).await;
             return Err(e);
         }
     };

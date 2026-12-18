@@ -193,13 +193,11 @@ async fn accept_loop(
     slot_registry: Arc<Mutex<HashMap<(u64, u64), ()>>>,
 ) {
     let mut idle_backoff = Duration::from_micros(50);
-    let reject_limit = Arc::new(tokio::sync::Semaphore::new(
-        config.max_concurrent_channels.max(1),
-    ));
-    // Bounded rejected-channel queue with a fixed worker pool. Previously a
-    // saturated server spawned an unbounded task per 28-byte discovery while
-    // waiting on a semaphore; now queue capacity is fixed, duplicate pending
-    // discoveries are dropped, and workers observe shutdown.
+    // Bounded rejected-channel queue with a fixed worker pool. Queue capacity
+    // is fixed, duplicate pending discoveries are dropped, workers observe
+    // shutdown, and the accept loop never blocks on a full queue (otherwise a
+    // burst of rejected discoveries would stall inbox processing for accepted
+    // channels too).
     let reject_queue_capacity = config
         .max_concurrent_channels
         .saturating_mul(4)
@@ -208,14 +206,13 @@ async fn accept_loop(
     let reject_rx = Arc::new(tokio::sync::Mutex::new(reject_rx));
     let pending_rejects: Arc<Mutex<std::collections::HashSet<(u64, u64)>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
-    let reject_workers = config.max_concurrent_channels.clamp(1, 4);
+    let reject_workers = config.max_concurrent_channels.clamp(4, 16);
     for _ in 0..reject_workers {
         let rx = Arc::clone(&reject_rx);
         let node = Arc::clone(&node);
         let cfg = config.clone();
         let shutdown = Arc::clone(&shutdown);
         let shutdown_notify = Arc::clone(&shutdown_notify);
-        let sem = Arc::clone(&reject_limit);
         let pending = Arc::clone(&pending_rejects);
         tokio::spawn(async move {
             loop {
@@ -247,9 +244,16 @@ async fn accept_loop(
                         .remove(&key);
                     return;
                 }
-                let acquire = Arc::clone(&sem).acquire_owned();
-                tokio::pin!(acquire);
-                let permit = tokio::select! {
+                let reject = reject_channel(
+                    Arc::clone(&node),
+                    cfg.clone(),
+                    bind_ip,
+                    port,
+                    discovery,
+                    Arc::clone(&shutdown),
+                );
+                tokio::pin!(reject);
+                tokio::select! {
                     biased;
                     _ = &mut notified => {
                         pending
@@ -258,21 +262,8 @@ async fn accept_loop(
                             .remove(&key);
                         return;
                     }
-                    p = &mut acquire => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                };
-                reject_channel(
-                    Arc::clone(&node),
-                    cfg.clone(),
-                    bind_ip,
-                    port,
-                    discovery,
-                    Arc::clone(&shutdown),
-                )
-                .await;
-                drop(permit);
+                    _ = &mut reject => {}
+                }
                 pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -346,34 +337,20 @@ async fn accept_loop(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(key);
-                        let send = reject_tx.send(discovery);
-                        tokio::pin!(send);
-                        let notified = shutdown_notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if shutdown.load(Ordering::Acquire) {
-                            pending_rejects
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&key);
-                            break;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = &mut notified => {
+                        match reject_tx.try_send(discovery) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                 pending_rejects
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&key);
-                                break;
+                                tracing::warn!(target: "fh_rpc", "IPC reject queue full; discovery dropped");
                             }
-                            res = &mut send => {
-                                if res.is_err() {
-                                    pending_rejects
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&key);
-                                }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                pending_rejects
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&key);
                             }
                         }
                     }
@@ -450,24 +427,25 @@ async fn reject_channel(
         Err(_) => return,
     };
 
-    // Wait for the client's first request sample (preamble). This both proves
-    // the client has created its response subscriber and avoids delivering the
-    // rejection before the iceoryx2 connection is ready.
-    let wait_deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(3));
+    // Wait until the client's response subscriber is visible rather than
+    // requiring a PREAMBLE request sample. A silent discovery must not pin a
+    // reject worker for seconds, and the subscriber count proves the client
+    // side is ready to receive STATUS/FIN on the rejection path.
+    use iceoryx2::prelude::PortFactory as _;
+    let wait_deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(750));
     loop {
         if shutdown.load(Ordering::Acquire) {
             return;
         }
-        match req_sub.receive() {
-            Ok(Some(_sample)) => break,
-            Ok(None) => {
-                if wait_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                    return;
-                }
-                poll_idle().await;
-            }
-            Err(_) => return,
+        if resp_factory.dynamic_config().number_of_subscribers() > 0
+            && s2c_factory.dynamic_config().number_of_subscribers() > 0
+        {
+            break;
         }
+        if wait_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            return;
+        }
+        poll_idle().await;
     }
 
     let status =
@@ -488,7 +466,6 @@ async fn reject_channel(
     // client had already queued behind its PREAMBLE so its send does not fail
     // before it observes the ResourceExhausted STATUS above.
     let drain_deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(500));
-    use iceoryx2::prelude::PortFactory as _;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -559,6 +536,10 @@ struct ServerSlotCore {
     grace_on_exit: AtomicBool,
     control_queue: OrderedControlQueue,
     notify: tokio::sync::Notify,
+    /// An unsupported control-envelope version observed before a call was
+    /// installed must still surface as `Unimplemented` when the next call
+    /// starts.
+    early_control_error: AtomicU64,
 }
 
 impl ServerSlotCore {
@@ -652,6 +633,7 @@ async fn accept_channel(
         grace_on_exit: AtomicBool::new(false),
         control_queue: OrderedControlQueue::new(),
         notify: tokio::sync::Notify::new(),
+        early_control_error: AtomicU64::new(u64::MAX),
     });
     let control_task = {
         let core = Arc::clone(&core);
@@ -708,6 +690,10 @@ async fn accept_channel(
             map: Arc::clone(&channel_cancels),
             key,
         };
+        let early = core.early_control_error.swap(u64::MAX, Ordering::AcqRel);
+        if early != u64::MAX {
+            call.ctl_state.set_error((early - 1) as u32);
+        }
         *lock(&core.current) = Some(Arc::clone(&call));
         core.notify.notify_waiters();
         let backend = IpcServerBackend::new(Arc::clone(&core), Arc::clone(&call), channel_id);
@@ -937,13 +923,20 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
                     Err(super::EnvelopeError::UnsupportedVersion(_)) => {
+                        let _ = core.early_control_error.compare_exchange(
+                            u64::MAX,
+                            (crate::proto::reset_code::UNIMPLEMENTED + 1) as u64,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                         if let Some(call) = lock(&core.current).as_ref() {
                             call.ctl_state
                                 .set_error(crate::proto::reset_code::UNIMPLEMENTED);
+                            core.grace_on_exit.store(true, Ordering::Release);
+                            core.closed.store(true, Ordering::Release);
+                            return;
                         }
-                        core.grace_on_exit.store(true, Ordering::Release);
-                        core.closed.store(true, Ordering::Release);
-                        return;
+                        continue;
                     }
                     Err(e) => {
                         tracing::debug!(target: "fh_rpc", error=%e, "invalid/stale IPC control envelope dropped");
@@ -2031,9 +2024,16 @@ async fn run_ipc_pipeline(
         }))
         .map_err(|_| ())
     };
-    let outcome = match created {
-        Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
-        Err(()) => DispatchOutcome::Panicked,
+    let outcome = if call.is_cancelled() {
+        // Peer cancellation/control-envelope protocol error observed before
+        // dispatch (including a version error installed from the early-control
+        // stash before this call became current) must not run the handler.
+        DispatchOutcome::Cancelled
+    } else {
+        match created {
+            Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
+            Err(()) => DispatchOutcome::Panicked,
+        }
     };
     call.retire_request_reader();
 

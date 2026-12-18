@@ -34,18 +34,12 @@ async fn main() {
         .unwrap();
     // warmup
     for _ in 0..20 {
-        client
-            .ping(Payload { data: vec![0u8; 0] })
-            .await
-            .unwrap();
+        client.ping(Payload { data: vec![0u8; 0] }).await.unwrap();
     }
     let n = 1000usize;
     let start = Instant::now();
     for _ in 0..n {
-        client
-            .ping(Payload { data: vec![0u8; 0] })
-            .await
-            .unwrap();
+        client.ping(Payload { data: vec![0u8; 0] }).await.unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -60,10 +54,7 @@ async fn main() {
         let mut client = client.clone();
         handles.push(tokio::spawn(async move {
             for _ in 0..100 {
-                client
-                    .ping(Payload { data: vec![0u8; 0] })
-                    .await
-                    .unwrap();
+                client.ping(Payload { data: vec![0u8; 0] }).await.unwrap();
             }
         }));
     }

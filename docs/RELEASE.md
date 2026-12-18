@@ -45,6 +45,9 @@ cargo deny check
 cargo audit
 cargo bench --no-run
 python3 scripts/bench_gate.py --runs 3
+cargo fmt --manifest-path fh_rpc_ext/Cargo.toml -- --check
+cargo fmt --manifest-path fh_rpc_typed/Cargo.toml -- --check
+cargo fmt --manifest-path benchmarks/tonic_compare/Cargo.toml -- --check
 (cd fh_rpc_ext && cargo test && cargo clippy --all-targets -- -D warnings)
 (cd fh_rpc_typed && cargo test && cargo clippy --all-targets -- -D warnings)
 ```

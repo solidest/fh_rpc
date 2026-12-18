@@ -100,7 +100,7 @@ enum fh_rpc::mux::frame::StreamKind :: {"inner":{"enum":{"generics":{"params":[]
 enum fh_rpc::mux::stream::StreamPhase :: {"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Open","HalfClosedLocal","HalfClosedRemote","Closed","Reset"]}}
 enum fh_rpc::proto::CallMode :: {"inner":{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Unary","ServerStream","ClientStream","Bidi"]}},"item_attrs":{"attrs":[{"repr":{"align":null,"int":"u8","kind":"rust","packed":null}}]}}
 enum fh_rpc::proto::FrameType :: {"inner":{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Preamble","Message","Status"]}},"item_attrs":{"attrs":[{"repr":{"align":null,"int":"u8","kind":"rust","packed":null}}]}}
-enum fh_rpc::proto::ProtoError :: {"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Truncated","UnknownFrameType","InvalidFlags","TooLarge","PreambleTooLarge","InvalidMethod","InvalidStatusMessage","OkWithDetail","TrailingData","EncodeOverflow","Inconsistent"]}}
+enum fh_rpc::proto::ProtoError :: {"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Truncated","UnknownFrameType","InvalidFlags","TooLarge","PreambleTooLarge","UnsupportedVersion","UnknownMode","InvalidMethod","InvalidStatusMessage","OkWithDetail","TrailingData","EncodeOverflow","Inconsistent"]}}
 enum fh_rpc::proto::frame::FrameType :: {"inner":{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Preamble","Message","Status"]}},"item_attrs":{"attrs":[{"repr":{"align":null,"int":"u8","kind":"rust","packed":null}}]}}
 enum fh_rpc::server::BindError :: {"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["Config","Io","Ipc"]}}
 enum fh_rpc::server::RegisterError :: {"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["AlreadyRegistered","ReservedName","EmptyRoute","InvalidService"]}}
@@ -1400,7 +1400,7 @@ struct fh_rpc::ClientStreamCall :: {"struct":{"generics":{"params":[{"kind":{"ty
 struct fh_rpc::CompressionConfig :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["enabled","algorithm","threshold"],"has_stripped_fields":false}}}}
 struct fh_rpc::ConfigError :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"tuple":["0"]}}}
 struct fh_rpc::ConsistentHash :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":"unit"}}
-struct fh_rpc::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\"), span: fh_rpc/src/client/resolver.rs:92:7: 92:31 (#0) }])]"}]}}
+struct fh_rpc::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\")}])]"}]}}
 struct fh_rpc::DocBuf :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::EndpointDiagnostics :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["address","transport","scope","healthy","service_status"],"has_stripped_fields":false}}}}
 struct fh_rpc::EndpointEntry :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
@@ -1444,7 +1444,7 @@ struct fh_rpc::client::CallOutcome :: {"struct":{"generics":{"params":[],"where_
 struct fh_rpc::client::Client :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::client::ClientHandle :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::client::ConsistentHash :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":"unit"}}
-struct fh_rpc::client::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\"), span: fh_rpc/src/client/resolver.rs:92:7: 92:31 (#0) }])]"}]}}
+struct fh_rpc::client::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\")}])]"}]}}
 struct fh_rpc::client::EndpointEntry :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::client::LocalityAware :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::client::OutlierEjection :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
@@ -1462,7 +1462,7 @@ struct fh_rpc::client::lb::OutlierEjectionConfig :: {"struct":{"generics":{"para
 struct fh_rpc::client::lb::PickFirst :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":"unit"}}
 struct fh_rpc::client::lb::Random :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::client::lb::RoundRobin :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
-struct fh_rpc::client::resolver::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\"), span: fh_rpc/src/client/resolver.rs:92:7: 92:31 (#0) }])]"}]}}
+struct fh_rpc::client::resolver::DnsResolver :: {"inner":{"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["default_port"],"has_stripped_fields":false}}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"dns-resolver\")}])]"}]}}
 struct fh_rpc::client::resolver::StaticResolver :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":[],"has_stripped_fields":true}}}}
 struct fh_rpc::config::BackoffConfig :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["base","max","jitter"],"has_stripped_fields":false}}}}
 struct fh_rpc::config::ClientConfig :: {"struct":{"generics":{"params":[],"where_predicates":[]},"kind":{"plain":{"fields":["transport_mode","allow_ipc_fallback_to_tcp","local_ips","tcp","mux","ipc","max_message_size","max_status_detail_size","connect_timeout","default_deadline","backoff","resolver","load_balancer","passive_unhealthy_threshold","health_check","fallback_to_all_endpoints","propagate_trace_context","event_level","retry"],"has_stripped_fields":false}}}}
@@ -1704,7 +1704,7 @@ variant fh_rpc::message::EncodeError::FhBin :: {"variant":{"discriminant":null,"
 variant fh_rpc::message::EncodeError::MessageTooLarge :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
 variant fh_rpc::message::EncodeError::Other :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
 variant fh_rpc::message::OwnedPayload::Bytes :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
-variant fh_rpc::message::OwnedPayload::Ipc :: {"inner":{"variant":{"discriminant":null,"kind":{"tuple":["0"]}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"ipc\"), span: fh_rpc/src/message/mod.rs:81:11: 81:26 (#0) }])]"}]}}
+variant fh_rpc::message::OwnedPayload::Ipc :: {"inner":{"variant":{"discriminant":null,"kind":{"tuple":["0"]}}},"item_attrs":{"attrs":[{"other":"#[attr = CfgTrace([NameValue { name: \"feature\", value: Some(\"ipc\")}])]"}]}}
 variant fh_rpc::mux::FlowError::WindowExceeded :: {"variant":{"discriminant":null,"kind":"plain"}}
 variant fh_rpc::mux::MuxError::BadMagic :: {"variant":{"discriminant":null,"kind":"plain"}}
 variant fh_rpc::mux::MuxError::InvalidFlags :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
@@ -1772,6 +1772,8 @@ variant fh_rpc::proto::ProtoError::TooLarge :: {"variant":{"discriminant":null,"
 variant fh_rpc::proto::ProtoError::TrailingData :: {"variant":{"discriminant":null,"kind":"plain"}}
 variant fh_rpc::proto::ProtoError::Truncated :: {"variant":{"discriminant":null,"kind":"plain"}}
 variant fh_rpc::proto::ProtoError::UnknownFrameType :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
+variant fh_rpc::proto::ProtoError::UnknownMode :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
+variant fh_rpc::proto::ProtoError::UnsupportedVersion :: {"variant":{"discriminant":null,"kind":{"tuple":["0"]}}}
 variant fh_rpc::proto::frame::FrameType::Message :: {"variant":{"discriminant":{"expr":"0x01","value":"1"},"kind":"plain"}}
 variant fh_rpc::proto::frame::FrameType::Preamble :: {"variant":{"discriminant":{"expr":"0x00","value":"0"},"kind":"plain"}}
 variant fh_rpc::proto::frame::FrameType::Status :: {"variant":{"discriminant":{"expr":"0x02","value":"2"},"kind":"plain"}}
@@ -1904,6 +1906,8 @@ variant_field fh_rpc::proto::ProtoError::PreambleTooLarge::max :: {"struct_field
 variant_field fh_rpc::proto::ProtoError::TooLarge::len :: {"struct_field":{"primitive":"usize"}}
 variant_field fh_rpc::proto::ProtoError::TooLarge::max :: {"struct_field":{"primitive":"usize"}}
 variant_field fh_rpc::proto::ProtoError::UnknownFrameType::0 :: {"struct_field":{"primitive":"u8"}}
+variant_field fh_rpc::proto::ProtoError::UnknownMode::0 :: {"struct_field":{"primitive":"u8"}}
+variant_field fh_rpc::proto::ProtoError::UnsupportedVersion::0 :: {"struct_field":{"primitive":"u16"}}
 variant_field fh_rpc::server::BindError::Config::0 :: {"struct_field":{"resolved_path":{"args":null,"path":"crate::config::ConfigError"}}}
 variant_field fh_rpc::server::BindError::Io::0 :: {"struct_field":{"resolved_path":{"args":null,"path":"std::io::Error"}}}
 variant_field fh_rpc::server::BindError::Ipc::0 :: {"struct_field":{"resolved_path":{"args":null,"path":"String"}}}

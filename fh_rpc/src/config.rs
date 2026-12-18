@@ -15,6 +15,9 @@ pub const MIN_STREAM_WINDOW: u32 = 1024;
 pub const MAX_STREAM_WINDOW: u32 = 1024 * 1024 * 1024;
 /// Minimum connection receive window (64 KiB).
 pub const MIN_CONN_WINDOW: u32 = 64 * 1024;
+/// Minimum connection receive window when optional TCP payload compression is
+/// enabled (128 KiB): must accommodate decoder workspace, a full Mux frame and
+/// at least a minimal decompressed output concurrently.
 /// Maximum mux frame payload configuration / receive hard cap (64 KiB).
 pub const MAX_MUX_PAYLOAD: u32 = 64 * 1024;
 /// Upper bound for configured durations that feed Tokio/Instant deadlines, so
@@ -185,7 +188,10 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// Symmetric jitter ratio in [0, 1].
     pub jitter: f64,
-    /// Status codes eligible for retry (non-idempotent calls never retry).
+    /// Status codes eligible for `RetryPolicy` retry. Policy retries only
+    /// apply to idempotent unary calls; non-idempotent calls never use the
+    /// policy, though `wait_for_ready` may still retry a pre-send
+    /// `Unavailable` where the request never left the client.
     pub retryable_codes: Vec<StatusCode>,
     /// Optional total wall-clock budget across all attempts.
     pub total_budget: Option<Duration>,
@@ -525,6 +531,29 @@ fn check_mux(mux: &MuxConfig) -> Result<(), ConfigError> {
             "mux.compression.threshold must fit in u32",
         ));
     }
+    if mux.compression.enabled {
+        // A compressed frame is decoded while its compressed input, decoder
+        // workspace and decompressed output are simultaneously accounted
+        // against `conn_recv_window`. A full stream-window frame can expand
+        // to `stream_recv_window` bytes from an almost-as-large compressed
+        // input, so require room for both plus the decoder workspace (48 KiB
+        // gzip; conservative 128 KiB for zstd's runtime DCtx/state buffers).
+        // Rejecting incompatible windows at configuration time avoids a
+        // config that is accepted but cannot decode useful payloads.
+        let workspace: usize = match mux.compression.algorithm {
+            CompressionAlgorithm::Gzip => 48 * 1024,
+            CompressionAlgorithm::Zstd => 128 * 1024,
+        };
+        let required = (mux.stream_recv_window as usize)
+            .saturating_mul(2)
+            .saturating_add(workspace);
+        if (mux.conn_recv_window as usize) < required {
+            return Err(ConfigError::new(format!(
+                "mux.conn_recv_window {} below {} required when compression is enabled (stream_recv_window={} and decoder workspace={})",
+                mux.conn_recv_window, required, mux.stream_recv_window, workspace
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -719,6 +748,9 @@ mod tests {
         assert!(validate_server_config(&s).is_ok());
         s.mux.stream_recv_window = MIN_STREAM_WINDOW - 1;
         assert!(validate_server_config(&s).is_err());
+        s = ServerConfig::default();
+        s.mux.stream_recv_window = MIN_STREAM_WINDOW;
+        assert!(validate_server_config(&s).is_ok());
         s = ServerConfig::default();
         s.mux.max_mux_frame_payload = MAX_MUX_PAYLOAD + 1;
         assert!(validate_server_config(&s).is_err());

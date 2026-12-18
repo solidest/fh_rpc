@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -52,6 +53,27 @@ def run_rustdoc(crate: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_ATTR_SPAN_RE = re.compile(r",?\s*span:\s*[^,}]+")
+
+
+def sanitize_attr(value):
+    """Strip source spans embedded in attribute Debug strings/objects."""
+    if isinstance(value, str):
+        cleaned = _ATTR_SPAN_RE.sub("", value)
+        # Collapse leftover whitespace before closing braces introduced by
+        # removing a trailing span field, keeping output stable across edits.
+        return cleaned.replace("{ }", "{}")
+    if isinstance(value, dict):
+        return {
+            k: sanitize_attr(v)
+            for k, v in value.items()
+            if k != "span"
+        }
+    if isinstance(value, list):
+        return [sanitize_attr(v) for v in value]
+    return value
+
+
 def canon(value, index=None):
     """Normalize rustdoc JSON, dropping unstable/source-only data.
 
@@ -65,7 +87,11 @@ def canon(value, index=None):
             if k in ("docs", "span", "links", "id", "crate_id"):
                 continue
             if k == "attrs":
-                kept = [a for a in (v or []) if "doc" not in str(a).lower()]
+                kept = [
+                    sanitize_attr(a)
+                    for a in (v or [])
+                    if "doc" not in str(a).lower()
+                ]
                 if kept:
                     out[k] = canon(kept, index)
                 continue

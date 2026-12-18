@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
 /// Stable local TCP listener used by tests that need to simulate backend
@@ -17,6 +18,8 @@ pub struct TestTcpProxy {
     target: Arc<Mutex<Option<SocketAddr>>>,
     attempts: Arc<AtomicUsize>,
     attempts_notify: Arc<Notify>,
+    pings: Arc<AtomicUsize>,
+    pings_notify: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -28,15 +31,19 @@ impl TestTcpProxy {
         let target = Arc::new(Mutex::new(None));
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_notify = Arc::new(Notify::new());
+        let pings = Arc::new(AtomicUsize::new(0));
+        let pings_notify = Arc::new(Notify::new());
         let (ready_task, target_task, attempts_task, notify_task) = (
             Arc::clone(&ready),
             Arc::clone(&target),
             Arc::clone(&attempts),
             Arc::clone(&attempts_notify),
         );
+        let pings_task = Arc::clone(&pings);
+        let pings_notify_task = Arc::clone(&pings_notify);
         let task = tokio::spawn(async move {
             loop {
-                let Ok((mut inbound, _)) = listener.accept().await else {
+                let Ok((inbound, _)) = listener.accept().await else {
                     break;
                 };
                 // Decide synchronously with the accept whether this connection
@@ -54,9 +61,47 @@ impl TestTcpProxy {
                     drop(inbound);
                     continue;
                 };
+                let pings = Arc::clone(&pings_task);
+                let pings_notify = Arc::clone(&pings_notify_task);
                 tokio::spawn(async move {
-                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(dst).await {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    if let Ok(outbound) = tokio::net::TcpStream::connect(dst).await {
+                        let (mut ir, mut iw) = tokio::io::split(inbound);
+                        let (mut or, mut ow) = tokio::io::split(outbound);
+                        let c2s = async {
+                            let mut buf = [0u8; 16 * 1024];
+                            let mut counter = FramePingCounter::default();
+                            loop {
+                                match ir.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let pings_seen = counter.feed(&buf[..n]);
+                                        if pings_seen > 0 {
+                                            pings.fetch_add(pings_seen, Ordering::SeqCst);
+                                            pings_notify.notify_waiters();
+                                        }
+                                        if ow.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = ow.shutdown().await;
+                        };
+                        let s2c = async {
+                            let mut buf = [0u8; 16 * 1024];
+                            loop {
+                                match or.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if iw.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = iw.shutdown().await;
+                        };
+                        tokio::join!(c2s, s2c);
                     }
                 });
             }
@@ -67,7 +112,32 @@ impl TestTcpProxy {
             target,
             attempts,
             attempts_notify,
+            pings,
+            pings_notify,
             task,
+        }
+    }
+
+    pub fn pings(&self) -> usize {
+        self.pings.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the proxy has observed at least `at_least` client->server
+    /// MuxFrame PING frames (bounded event-driven wait).
+    pub async fn wait_pings(&self, at_least: usize, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
+        loop {
+            let notified = self.pings_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pings() >= at_least {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.pings() >= at_least;
+            }
         }
     }
 
@@ -105,5 +175,59 @@ impl TestTcpProxy {
 impl Drop for TestTcpProxy {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Counts client->server PING frames in a plaintext TCP multiplexing stream
+/// after the 22-byte connection preface, without altering forwarded bytes.
+#[derive(Default)]
+struct FramePingCounter {
+    preface_remaining: usize,
+    header: [u8; 14],
+    header_len: usize,
+    payload_remaining: u64,
+    started: bool,
+}
+
+impl FramePingCounter {
+    fn feed(&mut self, mut bytes: &[u8]) -> usize {
+        if !self.started {
+            self.started = true;
+            self.preface_remaining = 22;
+        }
+        let mut pings = 0usize;
+        while !bytes.is_empty() {
+            if self.preface_remaining > 0 {
+                let take = self.preface_remaining.min(bytes.len());
+                self.preface_remaining -= take;
+                bytes = &bytes[take..];
+                continue;
+            }
+            if self.payload_remaining > 0 {
+                let take = (self.payload_remaining as usize).min(bytes.len());
+                self.payload_remaining -= take as u64;
+                bytes = &bytes[take..];
+                continue;
+            }
+            let take = (14 - self.header_len).min(bytes.len());
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+            self.header_len += take;
+            bytes = &bytes[take..];
+            if self.header_len == 14 {
+                let ty = self.header[0];
+                let plen = u32::from_le_bytes([
+                    self.header[10],
+                    self.header[11],
+                    self.header[12],
+                    self.header[13],
+                ]);
+                self.header_len = 0;
+                if ty == 0x06 && plen == 0 {
+                    pings += 1;
+                }
+                self.payload_remaining = u64::from(plen);
+            }
+        }
+        pings
     }
 }

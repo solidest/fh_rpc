@@ -26,6 +26,10 @@ pub(crate) enum EndpointConnState {
 pub(crate) struct PendingResponse {
     pub mode: CallMode,
     pub tx: oneshot::Sender<Result<Arc<MuxStream>, RpcError>>,
+    /// Request-direction stream for this pending call (available after the
+    /// request stream has been opened), used to reset/cancel the server
+    /// handler when the response association fails.
+    pub request_stream: Option<Arc<MuxStream>>,
 }
 
 pub(crate) const MAX_CANCELLED_PENDING_HISTORY: usize = 1024;
@@ -46,14 +50,36 @@ impl PendingStreams {
         self.pending.remove(&call_id)
     }
 
-    pub(crate) fn cancel(&mut self, call_id: u64) {
-        self.pending.remove(&call_id);
+    fn note_cancelled(&mut self, call_id: u64) {
         if !self.cancelled.contains(&call_id) {
             self.cancelled.push_back(call_id);
             while self.cancelled.len() > MAX_CANCELLED_PENDING_HISTORY {
                 self.cancelled.pop_front();
             }
         }
+    }
+
+    pub(crate) fn cancel(&mut self, call_id: u64) {
+        self.pending.remove(&call_id);
+        self.note_cancelled(call_id);
+    }
+
+    /// Attach the opened request stream to a pending response entry.
+    pub(crate) fn set_request_stream(&mut self, call_id: u64, stream: Arc<MuxStream>) {
+        if let Some(item) = self.pending.get_mut(&call_id) {
+            item.request_stream = Some(stream);
+        }
+    }
+
+    /// Remove the oldest pending call (lowest monotonically allocated
+    /// call_id) for an unattributable response-stream failure. The call_id is
+    /// recorded in cancelled history so a delayed PREAMBLE for it is treated
+    /// as stale rather than poisoning the connection.
+    pub(crate) fn take_oldest_pending(&mut self) -> Option<PendingResponse> {
+        let id = *self.pending.keys().min()?;
+        let item = self.pending.remove(&id)?;
+        self.note_cancelled(id);
+        Some(item)
     }
 
     pub(crate) fn remove_silent(&mut self, call_id: u64) {

@@ -72,7 +72,9 @@ pub struct CallOptions {
     pub deadline: Option<Duration>,
     pub cancel_token: Option<crate::cancel::CancelToken>,
     /// Explicitly marks this unary call as idempotent, enabling configured
-    /// retries. Non-idempotent calls are never retried.
+    /// `RetryPolicy` retries. Non-idempotent calls are never retried by the
+    /// policy, but may still be retried by `wait_for_ready` when the failure
+    /// is marked pre-send (the request never left the client).
     pub idempotent: bool,
     /// Wait for transport readiness on `Unavailable` until the deadline/budget
     /// instead of failing fast.
@@ -286,15 +288,28 @@ impl ClientInner {
                 }
             }
         }
-        let addrs = await_resolver(self.config.resolver.resolve(name), deadline, cancel)
-            .await
-            .map_err(|e| {
-                if e.code() == StatusCode::Unavailable && e.origin() == Origin::Transport {
-                    e.mark_pre_send()
-                } else {
-                    e
-                }
-            })?;
+        let addrs = await_resolver(
+            self.config.resolver.resolve(name),
+            deadline,
+            cancel,
+            &self.closed,
+            &self.closed_notify,
+        )
+        .await
+        .map_err(|e| {
+            if e.code() == StatusCode::Unavailable
+                && (e.origin() == Origin::Transport || e.origin() == Origin::Local)
+            {
+                e.mark_pre_send()
+            } else {
+                e
+            }
+        })?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                .with_message("client is closed")
+                .mark_pre_send());
+        }
         if addrs.is_empty() {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
                 .with_message(format!("resolver returned no endpoints for '{name}'"))
@@ -302,6 +317,11 @@ impl ClientInner {
         }
         let (entries, removed) = {
             let mut cache = lock(&self.cache);
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+                    .with_message("client is closed")
+                    .mark_pre_send());
+            }
             let previous = cache
                 .get(name)
                 .map(|c| Arc::clone(&c.entries))
@@ -758,13 +778,33 @@ async fn await_resolver<F>(
     fut: F,
     deadline: Option<tokio::time::Instant>,
     cancel: Option<&crate::cancel::CancelToken>,
+    closed: &AtomicBool,
+    closed_notify: &tokio::sync::Notify,
 ) -> Result<Vec<SocketAddr>, RpcError>
 where
     F: Future<Output = Result<Vec<SocketAddr>, RpcError>>,
 {
     tokio::pin!(fut);
+    let closed_fut = async {
+        loop {
+            if closed.load(Ordering::Acquire) {
+                return;
+            }
+            let notified = closed_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    };
+    tokio::pin!(closed_fut);
     tokio::select! {
         biased;
+        _ = &mut closed_fut => Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
+            .with_message("client is closed")
+            .mark_pre_send()),
         _ = async {
             match cancel {
                 Some(token) => token.cancelled().await,
@@ -954,8 +994,9 @@ impl ClientHandle {
             .clone()
             .or_else(|| self.inner.config.retry.clone());
         if let Some(p) = &opts.retry {
-            validate_retry_policy(p)
-                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+            validate_retry_policy(p).map_err(|e| {
+                RpcError::local_message(StatusCode::InvalidArgument, e.0).mark_pre_send()
+            })?;
         }
         let retry_marked = opts.idempotent && policy.is_some();
         let wait_ready = opts.wait_for_ready;
@@ -1083,19 +1124,24 @@ impl ClientHandle {
     ) -> Result<Message, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
-                .with_message("client is closed"));
+                .with_message("client is closed")
+                .mark_pre_send());
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request message exceeds max_message_size"));
+                .with_message("request message exceeds max_message_size")
+                .mark_pre_send());
         }
         if route.is_empty() || !route.contains('/') {
             return Err(RpcError::local_message(
                 StatusCode::InvalidArgument,
                 "route must have the form Service/method",
-            ));
+            )
+            .mark_pre_send());
         }
-        self.inner.check_compression_preference(&opts)?;
+        self.inner
+            .check_compression_preference(&opts)
+            .map_err(|e| e.mark_pre_send())?;
         let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         state.finish_ok();
         Ok(msg)
@@ -1113,19 +1159,24 @@ impl ClientHandle {
     ) -> Result<T, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
-                .with_message("client is closed"));
+                .with_message("client is closed")
+                .mark_pre_send());
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request message exceeds max_message_size"));
+                .with_message("request message exceeds max_message_size")
+                .mark_pre_send());
         }
         if route.is_empty() || !route.contains('/') {
             return Err(RpcError::local_message(
                 StatusCode::InvalidArgument,
                 "route must have the form Service/method",
-            ));
+            )
+            .mark_pre_send());
         }
-        self.inner.check_compression_preference(&opts)?;
+        self.inner
+            .check_compression_preference(&opts)
+            .map_err(|e| e.mark_pre_send())?;
         let (msg, state) = self.dispatch_unary_with_retry(route, req, opts).await?;
         match crate::message::decode_owned_message::<T>(msg.into_payload()) {
             Ok(value) => {
@@ -1148,16 +1199,21 @@ impl ClientHandle {
     ) -> Result<ResponseStream<T>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
-                .with_message("client is closed"));
+                .with_message("client is closed")
+                .mark_pre_send());
         }
         if req.len() > self.inner.config.max_message_size {
             return Err(RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request message exceeds max_message_size"));
+                .with_message("request message exceeds max_message_size")
+                .mark_pre_send());
         }
-        self.inner.check_compression_preference(&opts)?;
+        self.inner
+            .check_compression_preference(&opts)
+            .map_err(|e| e.mark_pre_send())?;
         if let Some(p) = &opts.retry {
-            validate_retry_policy(p)
-                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+            validate_retry_policy(p).map_err(|e| {
+                RpcError::local_message(StatusCode::InvalidArgument, e.0).mark_pre_send()
+            })?;
         }
         let start = tokio::time::Instant::now();
         let deadline = overall_call_deadline(&self.inner, &opts, start);
@@ -1194,9 +1250,7 @@ impl ClientHandle {
                 Ok(k) => k,
                 Err(err) => {
                     self.inner
-                        .config
-                        .load_balancer
-                        .on_local_error(&entry, token);
+                        .record_outcome_token(&entry, &Err(err.clone()), token);
                     if wait_for_ready_retry_allowed(
                         &self.inner,
                         Some(&entry),
@@ -1282,12 +1336,16 @@ impl ClientHandle {
     ) -> Result<ClientStreamCall<R>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
-                .with_message("client is closed"));
+                .with_message("client is closed")
+                .mark_pre_send());
         }
-        self.inner.check_compression_preference(&opts)?;
+        self.inner
+            .check_compression_preference(&opts)
+            .map_err(|e| e.mark_pre_send())?;
         if let Some(p) = &opts.retry {
-            validate_retry_policy(p)
-                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+            validate_retry_policy(p).map_err(|e| {
+                RpcError::local_message(StatusCode::InvalidArgument, e.0).mark_pre_send()
+            })?;
         }
         let start = tokio::time::Instant::now();
         let deadline = overall_call_deadline(&self.inner, &opts, start);
@@ -1324,9 +1382,7 @@ impl ClientHandle {
                 Ok(k) => k,
                 Err(err) => {
                     self.inner
-                        .config
-                        .load_balancer
-                        .on_local_error(&entry, token);
+                        .record_outcome_token(&entry, &Err(err.clone()), token);
                     if wait_for_ready_retry_allowed(
                         &self.inner,
                         Some(&entry),
@@ -1404,12 +1460,16 @@ impl ClientHandle {
     ) -> Result<BidiCall<Req, Resp>, RpcError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(RpcError::new(StatusCode::Unavailable, Origin::Local)
-                .with_message("client is closed"));
+                .with_message("client is closed")
+                .mark_pre_send());
         }
-        self.inner.check_compression_preference(&opts)?;
+        self.inner
+            .check_compression_preference(&opts)
+            .map_err(|e| e.mark_pre_send())?;
         if let Some(p) = &opts.retry {
-            validate_retry_policy(p)
-                .map_err(|e| RpcError::local_message(StatusCode::InvalidArgument, e.0))?;
+            validate_retry_policy(p).map_err(|e| {
+                RpcError::local_message(StatusCode::InvalidArgument, e.0).mark_pre_send()
+            })?;
         }
         let start = tokio::time::Instant::now();
         let deadline = overall_call_deadline(&self.inner, &opts, start);
@@ -1446,9 +1506,7 @@ impl ClientHandle {
                 Ok(k) => k,
                 Err(err) => {
                     self.inner
-                        .config
-                        .load_balancer
-                        .on_local_error(&entry, token);
+                        .record_outcome_token(&entry, &Err(err.clone()), token);
                     if wait_for_ready_retry_allowed(
                         &self.inner,
                         Some(&entry),
@@ -1621,3 +1679,74 @@ fn _oneshot_ref(_: oneshot::Sender<()>) {}
 fn _future_ref(_: Pin<Box<dyn Future<Output = ()> + Send>>) {}
 
 use std::pin::Pin;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct GateResolver {
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+        returned: Arc<AtomicUsize>,
+    }
+
+    impl crate::client::resolver::Resolver for GateResolver {
+        fn resolve<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, RpcError>> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            let release = Arc::clone(&self.release);
+            let returned = Arc::clone(&self.returned);
+            Box::pin(async move {
+                started.add_permits(1);
+                let permit = release.acquire().await.map_err(|_| RpcError::cancelled())?;
+                permit.forget();
+                returned.fetch_add(1, Ordering::SeqCst);
+                Ok(vec!["127.0.0.1:9".parse().unwrap()])
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn close_interrupts_blocked_resolver_and_keeps_cache_empty() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let returned = Arc::new(AtomicUsize::new(0));
+        let mut cfg = ClientConfig::default();
+        cfg.transport_mode = TransportMode::Tcp;
+        cfg.ipc.enabled = false;
+        cfg.resolver = Arc::new(GateResolver {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            returned: Arc::clone(&returned),
+        });
+        let client = Client::new(cfg).await.unwrap();
+        let inner = Arc::clone(&client.inner);
+        let call = tokio::spawn(async move { inner.resolve_entries("svc").await });
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), started.acquire())
+            .await
+            .expect("resolver did not start")
+            .unwrap();
+        permit.forget();
+        client.close().await;
+        let resolved = tokio::time::timeout(std::time::Duration::from_secs(1), call)
+            .await
+            .expect("close did not interrupt blocked resolver")
+            .unwrap();
+        let err = resolved.expect_err("closed client must reject resolve");
+        assert_eq!(err.code(), StatusCode::Unavailable);
+        assert!(err.is_pre_send());
+        assert!(
+            client.inner.cache.lock().unwrap().is_empty(),
+            "closed client must not repopulate resolver cache"
+        );
+        assert_eq!(returned.load(Ordering::SeqCst), 0);
+        release.add_permits(1);
+    }
+}

@@ -94,6 +94,11 @@ impl CircuitBreakerConfig {
                 "consecutive_failure_threshold must be >= 1".into(),
             ));
         }
+        if self.consecutive_failure_threshold as usize > BREAKER_MAX_WINDOW_SAMPLES {
+            return Err(ConfigError(format!(
+                "consecutive_failure_threshold must be <= {BREAKER_MAX_WINDOW_SAMPLES}"
+            )));
+        }
         if self.open_duration.is_zero() {
             return Err(ConfigError("open_duration must be > 0".into()));
         }
@@ -146,7 +151,14 @@ struct BreakerInner {
     state: BreakerState,
     window: VecDeque<(Instant, bool)>,
     window_failures: u32,
+    /// Chronological success/failure outcomes for consecutive-failure
+    /// detection, independent of the rate-limit time window and bounded by
+    /// BREAKER_MAX_WINDOW_SAMPLES.
+    consecutive: VecDeque<(Instant, bool)>,
     consecutive_failures: u32,
+    /// Latest event timestamp observed while closed/half-open; out-of-order
+    /// late observations must not move pruning or cooldown backwards.
+    latest_event_ts: Option<Instant>,
     opened_at: Instant,
     half_open_in_flight: u32,
     half_open_successes: u32,
@@ -159,7 +171,9 @@ impl BreakerInner {
     fn reset_counts(&mut self) {
         self.window.clear();
         self.window_failures = 0;
+        self.consecutive.clear();
         self.consecutive_failures = 0;
+        self.latest_event_ts = None;
         self.half_open_in_flight = 0;
         self.half_open_successes = 0;
     }
@@ -287,7 +301,9 @@ impl CircuitBreaker {
                 state: BreakerState::Closed,
                 window: VecDeque::new(),
                 window_failures: 0,
+                consecutive: VecDeque::new(),
                 consecutive_failures: 0,
+                latest_event_ts: None,
                 opened_at: Instant::now(),
                 half_open_in_flight: 0,
                 half_open_successes: 0,
@@ -394,7 +410,9 @@ impl CircuitBreaker {
                     }
                     BreakerOutcome::Failure => {
                         let open_duration = self.config.open_duration;
-                        inner.trip_open(now, open_duration);
+                        let effective_now =
+                            inner.latest_event_ts.map_or(now, |latest| latest.max(now));
+                        inner.trip_open(effective_now, open_duration);
                     }
                 }
             }
@@ -406,59 +424,49 @@ impl CircuitBreaker {
     }
 
     fn observe_closed_locked(&self, inner: &mut BreakerInner, ok: bool, now: Instant) {
-        let out_of_order = inner
-            .window
-            .back()
-            .is_some_and(|(last_ts, _)| now < *last_ts);
+        // Event-time pruning/cooldown uses the latest known timestamp so a
+        // late out-of-order observation cannot prune newer samples or start
+        // an already-expired cooldown in the past.
+        let effective_now = inner.latest_event_ts.map_or(now, |latest| latest.max(now));
+        inner.latest_event_ts = Some(effective_now);
         inner.window.push_back((now, !ok));
-        if out_of_order {
+        if inner.window.len() >= 2 && !inner.window.iter().is_sorted_by_key(|(ts, _)| *ts) {
             // Concurrent/explicit timestamps can arrive out of chronological
-            // order. Keep the bounded window ordered so rate and consecutive
-            // failure calculations follow event time, not lock arrival time.
+            // order. Keep the bounded window ordered so rate calculations
+            // follow event time, not lock arrival time.
             inner.window.make_contiguous().sort_by_key(|(ts, _)| *ts);
         }
-        // Prune every expired sample, not just a sorted prefix.
-        let cutoff = now.checked_sub(self.config.window);
+        let cutoff = effective_now.checked_sub(self.config.window);
         inner
             .window
             .retain(|(ts, _)| cutoff.is_none_or(|c| *ts >= c));
-        if !out_of_order
-            && inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES
-            && inner.window.iter().is_sorted_by_key(|(ts, _)| *ts)
-        {
-            while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
-                inner.window.pop_front();
-            }
-        } else {
-            while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
-                let Some(oldest) = inner
-                    .window
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, (ts, _))| *ts)
-                    .map(|(idx, _)| idx)
-                else {
-                    break;
-                };
-                inner.window.remove(oldest);
-            }
+        while inner.window.len() > BREAKER_MAX_WINDOW_SAMPLES {
+            inner.window.pop_front();
         }
         inner.window_failures = inner.window.iter().filter(|(_, failed)| *failed).count() as u32;
-        // Recompute from chronological order; an older delayed failure must
-        // not override a newer success (or vice versa).
-        let ordered = inner.window.iter().is_sorted_by_key(|(ts, _)| *ts);
-        inner.consecutive_failures = if ordered {
+
+        // Consecutive failures are tracked in event-time order across a
+        // bounded history that is NOT pruned by the rate window, so spaced
+        // failures still trip and thresholds up to the sample cap are
+        // reachable.
+        inner.consecutive.push_back((now, !ok));
+        if inner.consecutive.len() >= 2 && !inner.consecutive.iter().is_sorted_by_key(|(ts, _)| *ts)
+        {
             inner
-                .window
-                .iter()
-                .rev()
-                .take_while(|(_, failed)| *failed)
-                .count() as u32
-        } else {
-            let mut sorted: Vec<_> = inner.window.iter().collect();
-            sorted.sort_by_key(|(ts, _)| *ts);
-            sorted.iter().rev().take_while(|entry| entry.1).count() as u32
-        };
+                .consecutive
+                .make_contiguous()
+                .sort_by_key(|(ts, _)| *ts);
+        }
+        while inner.consecutive.len() > BREAKER_MAX_WINDOW_SAMPLES {
+            inner.consecutive.pop_front();
+        }
+        inner.consecutive_failures = inner
+            .consecutive
+            .iter()
+            .rev()
+            .take_while(|(_, failed)| *failed)
+            .count() as u32;
+
         let failures = f64::from(inner.window_failures);
         let total = inner.window.len() as f64;
         let rate_trip = total >= f64::from(self.config.minimum_calls)
@@ -468,7 +476,7 @@ impl CircuitBreaker {
             inner.consecutive_failures >= self.config.consecutive_failure_threshold;
         if (rate_trip || consecutive_trip) && inner.state == BreakerState::Closed {
             let open_duration = self.config.open_duration;
-            inner.trip_open(now, open_duration);
+            inner.trip_open(effective_now, open_duration);
         }
     }
 
@@ -502,7 +510,8 @@ impl CircuitBreaker {
                 }
             } else {
                 let open_duration = self.config.open_duration;
-                inner.trip_open(now, open_duration);
+                let effective_now = inner.latest_event_ts.map_or(now, |latest| latest.max(now));
+                inner.trip_open(effective_now, open_duration);
             }
             return;
         }
@@ -636,7 +645,36 @@ pub trait RateClockInstant {
 
 impl RateClockInstant for std::time::Instant {
     fn into_tokio_instant(self) -> tokio::time::Instant {
-        tokio::time::Instant::from_std(self)
+        // Map the std timestamp relatively onto the current tokio clock so
+        // wall-clock reads and paused/virtual tokio time share one domain:
+        // `std::time::Instant::now()` maps to `tokio::time::Instant::now()`
+        // (no spurious real-time drift while virtual time is paused), while
+        // differences between explicit std timestamps are preserved.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return tokio::time::Instant::from_std(self);
+        }
+        let tokio_now = tokio::time::Instant::now();
+        let std_now = std::time::Instant::now();
+        // Snap timestamps within the tiny capture/call scheduling window to
+        // "now" exactly so repeated `std::time::Instant::now()` reads map to
+        // the same virtual instant (no sub-millisecond real-time drift can
+        // produce a shorter elapsed interval than the virtual clock).
+        const NOW_SNAP: Duration = Duration::from_millis(1);
+        if self >= std_now {
+            let ahead = self.duration_since(std_now);
+            if ahead <= NOW_SNAP {
+                tokio_now
+            } else {
+                tokio_now.checked_add(ahead).unwrap_or(tokio_now)
+            }
+        } else {
+            let behind = std_now.duration_since(self);
+            if behind <= NOW_SNAP {
+                tokio_now
+            } else {
+                tokio_now.checked_sub(behind).unwrap_or(tokio_now)
+            }
+        }
     }
 }
 
@@ -706,9 +744,11 @@ impl RateLimiter {
     }
 
     /// Try to consume one token at an explicit timestamp. Accepts either
-    /// `std::time::Instant` (converted directly) or `tokio::time::Instant`
-    /// (kept in the tokio clock domain so `tokio::time::pause` virtual-time
-    /// tests share the same clock as [`RateLimiter::acquire`]).
+    /// `std::time::Instant` (mapped relatively onto the current tokio clock
+    /// domain, with near-now samples snapped to `tokio::time::Instant::now`)
+    /// or `tokio::time::Instant`, so paused/virtual-time tests share one clock
+    /// with [`RateLimiter::acquire`] and repeated wall-clock reads cannot
+    /// grant extra tokens while virtual time is frozen.
     pub fn try_acquire_at<I: RateClockInstant>(&self, now: I) -> Result<(), Duration> {
         self.try_acquire_tokio(now.into_tokio_instant())
     }
@@ -797,6 +837,12 @@ impl RetryBudget {
             config,
             tokens: Mutex::new(initial),
         })
+    }
+
+    /// Whether at least one retry token is available after epsilon snapping.
+    fn has_retry_token(&self) -> bool {
+        let tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        *tokens + 1e-9 >= 1.0
     }
 
     /// Consume one retry token if available.
@@ -1115,16 +1161,19 @@ impl ResilientClient {
             if let Some(limit) = deadline {
                 inner_opts.deadline = Some(limit.saturating_duration_since(now));
             }
+            // Optimistically consume the rate token for this attempt. If the
+            // future is dropped mid-flight (when request bytes may already be
+            // on the wire), the token stays consumed; only an explicit
+            // pre-send rejection restores refundability.
+            if let Some(guard) = rate_guard.as_mut() {
+                guard.charged = false;
+            }
             match self
                 .handle
                 .call_unary_bytes(route, req.clone(), inner_opts)
                 .await
             {
                 Ok(v) => {
-                    // The request reached the wire; consume the rate token.
-                    if let Some(guard) = rate_guard.as_mut() {
-                        guard.charged = false;
-                    }
                     if let Some(budget) = &self.retry_budget {
                         budget.on_success();
                     }
@@ -1132,12 +1181,9 @@ impl ResilientClient {
                     return Ok(v);
                 }
                 Err(e) => {
-                    // Local validation rejections and pre-send transport
-                    // failures never left the client; keep the rate token
-                    // refundable via RateTokenGuard if no later attempt sends.
-                    if e.origin() != fh_rpc::Origin::Local && !e.is_pre_send() {
+                    if e.is_pre_send() {
                         if let Some(guard) = rate_guard.as_mut() {
-                            guard.charged = false;
+                            guard.charged = true;
                         }
                     }
                     last_err = Some(e);
@@ -1179,7 +1225,7 @@ impl ResilientClient {
             // only after the backoff completes so cancellation/deadline/drop
             // during the wait cannot leak budget tokens.
             if let Some(budget) = &self.retry_budget {
-                if budget.tokens() < 1.0 {
+                if !budget.has_retry_token() {
                     finish_breaker(permit, &Err(err.clone()));
                     return Err(err);
                 }
@@ -1827,18 +1873,18 @@ mod tests {
         };
         let b = CircuitBreaker::new(cfg).unwrap();
         let t0 = Instant::now();
-        b.record_at(t0 + Duration::from_secs(100), false, false);
+        // Latest event time is t0+20s; a late out-of-order t0 failure is
+        // outside the 10s window relative to that latest event time.
+        b.record_at(t0 + Duration::from_secs(20), false, true);
         b.record_at(t0, false, false);
-        // At t0+50s the t0 sample is outside the 10s window even though it is
-        // stored behind the timestamp from t0+100s and must be pruned.
-        b.record_at(t0 + Duration::from_secs(50), false, true);
         assert_eq!(
-            b.state_at(t0 + Duration::from_secs(50)),
+            b.state_at(t0 + Duration::from_secs(20)),
             BreakerState::Closed,
             "expired out-of-order sample must not count toward failure rate"
         );
-        b.record_at(t0 + Duration::from_secs(50), false, false);
-        assert_eq!(b.state_at(t0 + Duration::from_secs(50)), BreakerState::Open);
+        b.record_at(t0 + Duration::from_secs(20), false, false);
+        b.record_at(t0 + Duration::from_secs(20), false, false);
+        assert_eq!(b.state_at(t0 + Duration::from_secs(20)), BreakerState::Open);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2052,5 +2098,117 @@ mod tests {
         let permit = limiter.try_acquire().expect("expired wait consumed permit");
         drop(permit);
         client.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limiter_std_timestamps_share_paused_virtual_clock() {
+        let r = RateLimiter::new(1, 1).unwrap();
+        let t = std::time::Instant::now();
+        r.try_acquire_at(t).unwrap();
+        assert!(
+            r.try_acquire_at(std::time::Instant::now()).is_err(),
+            "real-time drift while tokio virtual time is paused must not refill a token"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            r.try_acquire_at(std::time::Instant::now()).is_ok(),
+            "virtual one-second advance must refill one token in the shared domain"
+        );
+    }
+
+    #[test]
+    fn rate_guard_drop_only_refunds_when_charged() {
+        let r = RateLimiter::new(10, 1).unwrap();
+        let t0 = Instant::now();
+        r.try_acquire_at(t0).unwrap();
+        {
+            let mut guard = RateTokenGuard {
+                rate: &r,
+                charged: true,
+            };
+            // In-flight attempt: request may already be on the wire, so a
+            // dropped future must keep the token consumed.
+            guard.charged = false;
+        }
+        assert!(r.try_acquire_at(t0).is_err());
+        // Explicit pre-send failure restores refundability.
+        let guard = RateTokenGuard {
+            rate: &r,
+            charged: true,
+        };
+        drop(guard);
+        assert!(r.try_acquire_at(t0).is_ok());
+    }
+
+    #[test]
+    fn breaker_consecutive_failures_ignore_rate_window_and_respect_sample_bound() {
+        let cfg = CircuitBreakerConfig {
+            failure_rate_threshold: 1.0,
+            minimum_calls: 100,
+            consecutive_failure_threshold: 3,
+            window: Duration::from_secs(10),
+            open_duration: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0, false, false);
+        b.record_at(t0 + Duration::from_secs(20), false, false);
+        b.record_at(t0 + Duration::from_secs(40), false, false);
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(40)),
+            BreakerState::Open,
+            "spaced failures must still trip the consecutive threshold"
+        );
+        let over = CircuitBreakerConfig {
+            consecutive_failure_threshold: 4097,
+            ..Default::default()
+        };
+        assert!(over.validate().is_err());
+        let at_bound = CircuitBreakerConfig {
+            consecutive_failure_threshold: 4096,
+            ..Default::default()
+        };
+        assert!(at_bound.validate().is_ok());
+    }
+
+    #[test]
+    fn breaker_late_old_failure_uses_latest_event_time_for_cooldown() {
+        let cfg = CircuitBreakerConfig {
+            failure_rate_threshold: 1.0,
+            minimum_calls: 2,
+            consecutive_failure_threshold: 100,
+            window: Duration::from_secs(200),
+            open_duration: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let b = CircuitBreaker::new(cfg).unwrap();
+        let t0 = Instant::now();
+        b.record_at(t0 + Duration::from_secs(100), false, false);
+        // Late out-of-order failure triggers the rate threshold; cooldown must
+        // start at the latest event time, not the old timestamp.
+        b.record_at(t0, false, false);
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(105)),
+            BreakerState::Open
+        );
+        assert_eq!(
+            b.state_at(t0 + Duration::from_secs(130)),
+            BreakerState::HalfOpen
+        );
+    }
+
+    #[test]
+    fn retry_budget_epsilon_predicate_matches_consumption_boundary() {
+        let b = RetryBudget::new(RetryBudgetConfig {
+            max_tokens: 2.0,
+            refill_per_success: 0.0,
+            initial_tokens: 0.999_999_999_5,
+        })
+        .unwrap();
+        assert!(b.has_retry_token());
+        assert!(b.try_acquire_retry());
+        assert!(!b.try_acquire_retry());
+        assert!(!b.has_retry_token());
     }
 }
