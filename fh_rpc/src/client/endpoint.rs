@@ -42,7 +42,6 @@ pub(crate) struct PendingStreams {
 
 impl PendingStreams {
     pub(crate) fn insert(&mut self, call_id: u64, response: PendingResponse) {
-        self.cancelled.retain(|id| *id != call_id);
         self.pending.insert(call_id, response);
     }
 
@@ -62,6 +61,15 @@ impl PendingStreams {
     pub(crate) fn cancel(&mut self, call_id: u64) {
         self.pending.remove(&call_id);
         self.note_cancelled(call_id);
+    }
+
+    /// Record cancellation history only when the call is still waiting for
+    /// its response association. Successful streaming calls already removed
+    /// their pending entry and must not evict real cancellation history.
+    pub(crate) fn cancel_if_pending(&mut self, call_id: u64) {
+        if self.pending.remove(&call_id).is_some() {
+            self.note_cancelled(call_id);
+        }
     }
 
     /// Attach the opened request stream to a pending response entry.

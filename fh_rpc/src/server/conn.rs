@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -292,54 +293,77 @@ async fn handle_incoming_stream(
                 return;
             }
         };
-        let open_fut = async {
-            let opened = stream
-                .connection()
-                .open_stream_batch_split_with_policy(StreamKind::Uni, [pre], false, deadline)
-                .await?;
-            match opened {
-                crate::mux::conn::OpenBatch::Ready(resp) => Ok(resp),
-                crate::mux::conn::OpenBatch::Pending(resp, rx) => match rx.await {
-                    Ok(Ok(())) => Ok(resp),
-                    Ok(Err(e)) => {
-                        resp.release().await;
-                        Err(e)
-                    }
-                    Err(_) => {
-                        resp.release().await;
-                        Err(RpcError::local_message(
-                            StatusCode::Unavailable,
-                            "mux writer dropped frame",
-                        ))
-                    }
-                },
-                crate::mux::conn::OpenBatch::Fallback(frames) => {
-                    let resp = stream
-                        .connection()
-                        .open_stream_with_policy(StreamKind::Uni, deadline)
-                        .await?;
-                    let pre = frames.into_iter().next().unwrap_or_default();
-                    if !pre.is_empty() {
-                        if let Err(e) = resp.send_bytes(pre).await {
+        // Preserve the actual peer reset / deadline code when the response
+        // stream is dropped while its open/preamble batch is still pending.
+        // 0 is the unset sentinel; fall back to drop_deadline / CANCELLED when
+        // no explicit code was recorded.
+        let response_drop_code = Arc::new(AtomicU32::new(0));
+        let open_drop_code = Arc::clone(&response_drop_code);
+        let open_stream = Arc::clone(&stream);
+        let open_fut = async move {
+            let conn = open_stream.connection();
+            let mut frame = pre;
+            loop {
+                let opened = conn
+                    .open_stream_batch_split_with_policy_and_drop_code(
+                        StreamKind::Uni,
+                        [frame.clone()],
+                        false,
+                        Some(Arc::clone(&open_drop_code)),
+                        deadline,
+                    )
+                    .await?;
+                match opened {
+                    crate::mux::conn::OpenBatch::Ready(resp) => return Ok(resp),
+                    crate::mux::conn::OpenBatch::Pending(resp, rx) => match rx.await {
+                        Ok(Ok(())) => return Ok(resp),
+                        Ok(Err(e)) => {
                             resp.release().await;
                             return Err(e);
                         }
+                        Err(_) => {
+                            resp.release().await;
+                            return Err(RpcError::local_message(
+                                StatusCode::Unavailable,
+                                "mux writer dropped frame",
+                            ));
+                        }
+                    },
+                    crate::mux::conn::OpenBatch::Fallback(frames) => {
+                        frame = frames.into_iter().next().unwrap_or_default();
+                        if frame.is_empty() {
+                            return Err(RpcError::local_message(
+                                StatusCode::Internal,
+                                "response preamble frame missing",
+                            ));
+                        }
+                        // Wait for send-window capacity before opening the
+                        // stream so STREAM_OPEN and PREAMBLE are enqueued as
+                        // one atomic batch (never an opened empty preamble).
+                        conn.wait_open_batch_capacity(frame.len()).await?;
                     }
-                    Ok(resp)
                 }
             }
         };
         let reset_stream = Arc::clone(&stream);
+        let reset_code_slot = Arc::clone(&response_drop_code);
         let reset_wait = async move {
             let r = reset_stream.wait_reset().await;
+            let code = match &r {
+                Ok(code) => *code,
+                Err(e) => crate::proto::reset_code_for_error(e),
+            };
+            reset_code_slot.store(code, Ordering::Release);
             r
         };
         tokio::pin!(reset_wait);
+        let deadline_code = Arc::clone(&response_drop_code);
         let deadline_fut = async move {
             match deadline {
                 Some(d) => tokio::time::sleep_until(d).await,
                 None => std::future::pending::<()>().await,
             }
+            deadline_code.store(reset_code::DEADLINE_EXCEEDED, Ordering::Release);
         };
         let opened = tokio::select! {
             biased;
@@ -619,9 +643,15 @@ async fn handle_incoming_stream(
         }))
         .map_err(|_| ())
     };
-    let outcome = match created {
-        Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
-        Err(()) => DispatchOutcome::Panicked,
+    let outcome = if call.is_cancelled() {
+        // A cancellation that arrived before dispatch must not poll the
+        // handler's synchronous prefix or first poll.
+        DispatchOutcome::Cancelled
+    } else {
+        match created {
+            Ok(fut) => run_dispatch(fut, call.cancelled(), deadline).await,
+            Err(()) => DispatchOutcome::Panicked,
+        }
     };
 
     match outcome {

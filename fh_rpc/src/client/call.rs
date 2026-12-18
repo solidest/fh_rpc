@@ -147,6 +147,13 @@ impl TcpCancelAction {
         }
     }
 
+    fn remove_pending_if_associated(&self) {
+        if let Some((map, call_id)) = &self.pending {
+            let mut guard = lock(map);
+            guard.cancel_if_pending(*call_id);
+        }
+    }
+
     fn set_response(&self, stream: Arc<MuxStream>) {
         *lock(&self.response) = Some(stream);
     }
@@ -164,8 +171,7 @@ impl TcpCancelAction {
         let resp = lock(&self.response).take();
         if self.same_stream {
             if let Some(stream) = req.or(resp) {
-                stream.cancel_direction_sync(code, true);
-                stream.send_stop_sending_sync(code);
+                stream.cancel_sync(code);
             }
         } else {
             if let Some(req) = req {
@@ -179,10 +185,9 @@ impl TcpCancelAction {
 
     fn mark_done(&self) {
         self.done.store(true, Ordering::Release);
-        // Preserve cancellation history so a late response PREAMBLE for a
-        // call that failed before association is classified as stale instead
-        // of poisoning the shared connection via fail_unidentified_pending.
-        self.remove_pending();
+        // Preserve cancellation history only when the call finished before
+        // its response association; successful calls must not evict it.
+        self.remove_pending_if_associated();
     }
 }
 
@@ -1129,7 +1134,6 @@ impl TcpResponseReader {
                                 "trailing response frame after STATUS",
                             );
                             let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
-                            self.state.cancel_now(reset_code::PROTOCOL_ERROR);
                             self.state.finish_err(&err);
                             self.stream.release().await;
                             return Err(err);
@@ -1154,7 +1158,6 @@ impl TcpResponseReader {
                                         "trailing response frame after STATUS",
                                     );
                                     let _ = self.stream.reset(reset_code::PROTOCOL_ERROR).await;
-                                    self.state.cancel_now(reset_code::PROTOCOL_ERROR);
                                     self.state.finish_err(&err);
                                     self.stream.release().await;
                                     return Err(err);

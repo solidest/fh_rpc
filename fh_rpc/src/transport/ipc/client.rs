@@ -25,11 +25,12 @@ use super::{
     channel_id_for, channel_names, create_node, create_publisher, create_service,
     create_subscriber, decode_stream_frame_from_raw, effective_queue_capacity,
     encode_control_envelope_stack, inbox_name, open_service, parse_control_from_raw,
-    parse_raw_sample, poll_idle, send_control_bytes_retry, send_sample_bytes_with_cancel,
-    send_stream_frame_bytes_with_cancel, send_stream_frame_parts_with_cancel, service_borrow_limit,
-    ChannelSlot, ControlKind, ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit,
-    Discovery, FrameKind, IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber,
-    OrderedControlQueue, PollWaiter,
+    parse_raw_sample, poll_idle, send_control_bytes_retry, send_control_bytes_retry_with_cancel,
+    send_sample_bytes_with_cancel, send_stream_frame_bytes_with_cancel,
+    send_stream_frame_parts_with_cancel, service_borrow_limit, ChannelSlot, ControlKind,
+    ControlMessage, ControlQueueOutcome, CreditLimiter, CreditPermit, Discovery, FrameKind,
+    IpcControlState, IpcNode, IpcPublisher, IpcServiceFactory, IpcSubscriber, OrderedControlQueue,
+    PollWaiter,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -575,7 +576,13 @@ impl IpcClientResources {
             }
             return Ok(());
         }
-        send_control_bytes_retry(&self.slot.core.c2s_pub, &env, &self.slot.core.closed)
+        let cancel = || {
+            self.is_closed()
+                || self.ctl_state.is_remote_fin()
+                || self.ctl_state.is_peer_gone()
+                || self.ctl_state.error().is_some()
+        };
+        send_control_bytes_retry_with_cancel(&self.slot.core.c2s_pub, &env, &cancel)
             .await
             .map_err(|m| RpcError::new(StatusCode::Unavailable, Origin::Transport).with_message(m))
     }
@@ -1087,24 +1094,30 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
                     Err(super::EnvelopeError::UnsupportedVersion(_)) => {
-                        let _routing = lock(&core.routing);
-                        let control = {
-                            let guard = lock(&core.current);
-                            guard.as_ref().and_then(Weak::upgrade)
-                        };
-                        if let Some(control) = control {
-                            control
-                                .ctl_state
-                                .set_error(crate::proto::reset_code::UNIMPLEMENTED);
-                        } else {
-                            let _ = core.early_error.compare_exchange(
-                                u64::MAX,
-                                u64::from(crate::proto::reset_code::UNIMPLEMENTED) + 1,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
+                        // Keep the upgraded resources Arc alive past the
+                        // routing critical section: dropping the last Arc runs
+                        // IpcClientResources::drop, which itself takes routing.
+                        let control;
+                        {
+                            let _routing = lock(&core.routing);
+                            control = {
+                                let guard = lock(&core.current);
+                                guard.as_ref().and_then(Weak::upgrade)
+                            };
+                            if let Some(control) = control.as_ref() {
+                                control
+                                    .ctl_state
+                                    .set_error(crate::proto::reset_code::UNIMPLEMENTED);
+                            } else {
+                                let _ = core.early_error.compare_exchange(
+                                    u64::MAX,
+                                    u64::from(crate::proto::reset_code::UNIMPLEMENTED) + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            }
                         }
-                        drop(_routing);
+                        drop(control);
                         core.closed.store(true, Ordering::Release);
                         core.notify.notify_waiters();
                         return;
@@ -1232,6 +1245,9 @@ impl IpcRequestWriter {
                 "request direction already finished",
             ));
         }
+        if self.state.is_finished() {
+            return Err(RpcError::cancelled());
+        }
         if let Some(ctl_code) = self.resources.ctl_state.error() {
             let err = RpcError::from_reset_code(ctl_code);
             self.resources.fail_and_cancel(ctl_code);
@@ -1330,6 +1346,9 @@ impl IpcRequestWriter {
                 StatusCode::InvalidArgument,
                 "request direction already finished",
             ));
+        }
+        if self.state.is_finished() {
+            return Err(RpcError::cancelled());
         }
         if let Some(ctl_code) = self.resources.ctl_state.error() {
             let err = RpcError::from_reset_code(ctl_code);
@@ -1448,6 +1467,9 @@ impl IpcRequestWriter {
                 "request direction already finished",
             ));
         }
+        if self.state.is_finished() {
+            return Err(RpcError::cancelled());
+        }
         let payload_len = frame_bytes
             .len()
             .saturating_sub(crate::proto::STREAM_FRAME_HEADER_LEN);
@@ -1465,7 +1487,9 @@ impl IpcRequestWriter {
             Ok(()) => {}
             Err(e)
                 if self.resources.ctl_state().is_remote_fin()
-                    && e.code() == StatusCode::Cancelled =>
+                    && e.code() == StatusCode::Cancelled
+                    && !self.state.is_finished()
+                    && self.state.check_interrupt_raw().is_ok() =>
             {
                 // Early rejection: stop accepting request batches and let the
                 // queued terminal STATUS surface on finish()/response read.
@@ -1482,6 +1506,9 @@ impl IpcRequestWriter {
         if self.finished_send {
             return Ok(());
         }
+        if self.state.is_finished() {
+            return Err(RpcError::cancelled());
+        }
         if let Some(ctl_code) = self.resources.ctl_state.error() {
             let err = RpcError::from_reset_code(ctl_code);
             self.resources.fail_and_cancel(ctl_code);
@@ -1493,33 +1520,48 @@ impl IpcRequestWriter {
             self.state.apply_interrupt(&err);
             return Err(err);
         }
+        // The peer already FINished our request direction (typically an early
+        // rejection whose terminal STATUS is queued): there is nothing left to
+        // send and retrying a control FIN must not hide the queued STATUS.
+        if self.resources.ctl_state.is_remote_fin() {
+            self.finished_send = true;
+            return Ok(());
+        }
+        enum FinOutcome {
+            Sent(Result<(), RpcError>),
+            Control,
+            Interrupt(RpcError),
+        }
         let send = self.resources.send_control(ControlMessage::fin());
         tokio::pin!(send);
-        let interrupt = async {
-            tokio::select! {
-                biased;
-                _ = self.resources.ctl_state.wait_error() => None,
-                err = self.state.wait_interrupt_raw() => Some(err),
-            }
-        };
-        tokio::pin!(interrupt);
         let outcome = tokio::select! {
             biased;
-            r = &mut send => Ok(r),
-            ctl = &mut interrupt => Err(ctl),
+            r = &mut send => FinOutcome::Sent(r),
+            err = self.state.wait_interrupt_raw() => FinOutcome::Interrupt(err),
+            _ = self.resources.ctl_state.wait_cancel_or_fin() => FinOutcome::Control,
         };
         let res: Result<(), RpcError> = match outcome {
-            Ok(r) => r,
-            Err(interrupt) => {
+            FinOutcome::Sent(r) => r,
+            FinOutcome::Interrupt(err) => {
                 if let Some(ctl_code) = self.resources.ctl_state.error() {
                     Err(RpcError::from_reset_code(ctl_code))
-                } else if let Some(err) = interrupt {
+                } else {
                     let err = self.resources.mark_uncommitted(err);
                     self.state.apply_interrupt(&err);
                     Err(err)
+                }
+            }
+            FinOutcome::Control => {
+                if let Some(ctl_code) = self.resources.ctl_state.error() {
+                    Err(RpcError::from_reset_code(ctl_code))
+                } else if self.resources.ctl_state.is_remote_fin() {
+                    // Early remote FIN observed while waiting to enqueue our
+                    // FIN; the request direction is already closed peer-side.
+                    self.finished_send = true;
+                    return Ok(());
                 } else {
                     Err(RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                        .with_message("IPC control channel error"))
+                        .with_message("IPC peer disappeared"))
                 }
             }
         };
@@ -1541,11 +1583,19 @@ impl IpcRequestWriter {
                     self.state.finish_err(&err);
                     return Err(err);
                 }
+                if self.resources.ctl_state.is_remote_fin()
+                    && !self.state.is_finished()
+                    && self.state.check_interrupt_raw().is_ok()
+                {
+                    self.finished_send = true;
+                    return Ok(());
+                }
                 let code = crate::proto::reset_code_for_error(&e);
                 let local_interrupt = matches!(
                     e.code(),
                     StatusCode::Cancelled | StatusCode::DeadlineExceeded
-                ) && e.origin() == Origin::Transport;
+                ) && e.origin() == Origin::Transport
+                    && self.state.is_finished();
                 self.resources.fail_and_cancel(code);
                 if e.origin() == Origin::Transport && !local_interrupt {
                     self.resources.invalidate_endpoint();
@@ -1585,6 +1635,12 @@ impl IpcResponseReader {
         let mut publisher_grace_start: Option<tokio::time::Instant> = None;
         let mut remote_fin_rechecked = false;
         loop {
+            if self.state.is_finished() {
+                // Local cancel/deadline/finish was latched on the call state;
+                // surface it immediately instead of waiting for idle timeout.
+                self.terminal = true;
+                return Err(RpcError::cancelled());
+            }
             if let Some(code) = self.resources.ctl_state().error() {
                 let err = RpcError::from_reset_code(code);
                 self.resources.fail_and_cancel(reset_code::CANCELLED);
@@ -1934,7 +1990,9 @@ impl IpcClientStream {
         match self.writer.send_message(payload).await {
             Err(e)
                 if self.writer.resources.ctl_state().is_remote_fin()
-                    && e.code() == StatusCode::Cancelled =>
+                    && e.code() == StatusCode::Cancelled
+                    && !self.writer.state.is_finished()
+                    && self.writer.state.check_interrupt_raw().is_ok() =>
             {
                 // The server finished early and stopped accepting request
                 // data; its terminal STATUS is surfaced by finish().
@@ -1995,7 +2053,9 @@ impl IpcBidi {
         match self.writer.send_message(payload).await {
             Err(e)
                 if self.writer.resources.ctl_state().is_remote_fin()
-                    && e.code() == StatusCode::Cancelled =>
+                    && e.code() == StatusCode::Cancelled
+                    && !self.writer.state.is_finished()
+                    && self.writer.state.check_interrupt_raw().is_ok() =>
             {
                 let _ = e;
                 Ok(())
@@ -2103,8 +2163,9 @@ pub(crate) async fn client_unary(
     if let Err(e) = send_res {
         // An early server response/rejection may FIN/stop the request side
         // while its terminal STATUS is already queued. Continue to the
-        // response reader in that case so the real status is surfaced.
-        if !resources.ctl_state().is_remote_fin() {
+        // response reader in that case so the real status is surfaced,
+        // unless the failure was a local cancel/deadline.
+        if !resources.ctl_state().is_remote_fin() || state.is_finished() {
             state.finish_err(&e);
             return Err(e);
         }
@@ -2206,7 +2267,7 @@ pub(crate) async fn client_server_stream(
         // A rejection/early error may FIN the request direction while its
         // STATUS is already queued; continue to the response reader so the
         // real remote status is surfaced instead of a local Cancelled.
-        if !resources.ctl_state().is_remote_fin() {
+        if !resources.ctl_state().is_remote_fin() || state.is_finished() {
             state.finish_err(&e);
             return Err(e);
         }
@@ -2261,7 +2322,7 @@ async fn start_ipc_streaming(
     {
         // Early rejection/rejection FIN may arrive before the preamble is
         // accepted while the terminal STATUS is already queued.
-        if !resources.ctl_state().is_remote_fin() {
+        if !resources.ctl_state().is_remote_fin() || state.is_finished() {
             state.finish_err(&e);
             return Err(e);
         }

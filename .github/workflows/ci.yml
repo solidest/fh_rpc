@@ -28,6 +28,8 @@ jobs:
           components: rustfmt, clippy
       - name: Documentation version cross-reference check
         run: python3 scripts/check_docs.py
+      - name: Fuzz lockfile freshness
+        run: cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml --locked > /dev/null
       - name: Public API snapshot lock check
         run: python3 scripts/api_snapshot.py
       - name: Format check

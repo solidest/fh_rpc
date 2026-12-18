@@ -53,7 +53,7 @@ python3 scripts/bench_gate.py --skip-bench
 CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/测试矩阵/bench 编译，
 在 pull request、push 与定时任务运行本门禁与 nightly cargo-fuzz smoke。
 
-## 3. 实测结果与判定（当前口径：阶段 C 复测，3 次中位数；历史轮次记录见 §3.2–§3.5）
+## 3. 实测结果与判定（当前口径：1.0.0-rc.2 发布前复测；主基准沿用 2026-12-17 阶段 C 3 次中位数，分配/内存/CPU 为当前 alloc_probe 实测；历史轮次见 §3.2–§3.5）
 
 | 指标 | PRD 6.1 达标线 | 实测（6.23 当前口径，p50/3 次中位数） | 判定 |
 |---|---|---|---|
@@ -85,7 +85,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 | IPC 活跃 slot 内存（每新增并发调用 slot，客户端+服务端） | ≤ 4 MiB（阶段门禁） | ~4.150 MB（4,149,702 B ≈ 3.96 MiB；阶段 C 目标 ≤3 MB 未达，见 §3.6/§4.2） | 达标（门禁内） |
 | 空闲 CPU（TCP / IPC，1.5 s 采样窗口） | ≤ 2.0%（阶段门禁） | ~0.00% / ~0.00–0.66% | 达标 |
 | 每在途调用额外分配（框架调用状态口径） | ≤ 2 次 | `Box::pin` 分发 future 1 次；流式路径额外 `Arc<CallState>` 1 次 | 设计满足 |
-| 每在途调用总堆分配（`alloc_probe`，阶段门禁） | TCP ≤ 15 / IPC ≤ 20 次 | TCP ~14.65 次（净 ~203.4 B）；IPC ~15.09 次（净 ~73.5 B；含第五/六轮及七轮整改新增调用状态与 IPC 借用上限自适应复制路径） | 达标 |
+| 每在途调用总堆分配（`alloc_probe`，阶段门禁） | TCP ≤ 15 / IPC ≤ 20 次 | TCP ~14.65 次（净 ~203.4 B）；IPC ~15.09 次（净 ~73.5 B；1.0.0-rc.2 发布前复测（TCP 热路径移除每调用 Arc 分配后；含调用状态与 IPC 借用上限自适应复制路径）） | 达标 |
 
 ### 3.1 分配尺寸分桶（`alloc_probe`，次/调用）
 
@@ -138,7 +138,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 - **C2 TCP 热路径**：`interruptible`、服务端 `run_dispatch` 与 TCP 终态发送改为先轮询已就绪 future 的惰性 deadline timer（就绪路径不注册 Tokio timer），并保留既有单帧快写/分散写/批量写；TCP 顺序一元当前 ~31–34 µs（bare tokio 回环 ping-pong 约 19.4 µs，偏差仍记录于 §4.1，PRD 保留显式 waiver）；流式验收按评审裁决采用 `send_batch`/预编码批量口径（均 ≥500 MB/s）。
 - **C3 IPC 空闲 CPU**：采用分层指数退避（控制循环上限 256 ms、槽位接受循环上限 128 ms、接受循环上限 32/100 ms）并保留短活跃窗口；`alloc_probe` 空闲 CPU 实测 **0.00%**（≤0.2% 阶段目标），IPC 现有集成测试全部通过。
-- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.65** / IPC **15.09**（当前第九轮复测口径，见 §3 主表与 §4.2；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
+- **C4 内存与分配**：`IpcConfig.max_inbox_publishers` 默认 48→32，IPC 空闲端点由 ~231.9 KB 降至 **~171.5 KB**（≤200 KB 阶段目标且 <256 KB 硬预算）；脚本只读路径避免每次选端点的 `Vec`/`Arc` 临时分配，每调用总分配保持 TCP **14.65** / IPC **15.09**（1.0.0-rc.2 发布前 alloc_probe 复测口径（2026-12-18，见 §3 主表与 §4.2）；均未放宽硬预算 TCP≤15 / IPC≤20）。活跃 slot 实测 ~4.149 MB（仍接近 4 MiB 硬预算，阶段 C ≤3 MB 目标尚未达成：slot 内存由 iceoryx2 每通道固定缓冲决定，需后续跨 crate 共享/惰性发现端点改造）；每调用分配 TCP≤10–11 / IPC≤8–9 的结构性目标亦记录为未达标，后续需重构调用状态/IPC 元数据分配。
 - **C5 跨平台基线**：`scripts/bench_gate.py` 支持按平台标签解析 `target/bench_baseline.json` / `FH_BENCH_BASELINE` / 受控 `benchmarks/baselines/<platform>.json`（当前仅实测的 `darwin-arm64.json` 与 `README.md` 环境快照模板；`--save-baseline` 默认写入 `target/`，不覆盖受控基线），CI 按 runner 缓存并首次在非 PR 运行测量生成 Linux 基线，PR 运行使用 `--soft` 输出相对回归告警，主干/定时任务保持硬门禁；绝对目标/预算/编解码比例在所有运行中保持硬失败。
 - **第五轮评审整改后复测（2026-12-17）**：`python3 scripts/bench_gate.py --runs 3` **OK**（相对基线全部在容差内）；`alloc_probe` TCP 每调用 14.63 次、IPC 14.04 次（硬预算 TCP≤15/IPC≤20，IPC +2 来自取消码共享状态；并发准入门控与 STOP_SENDING 修正未引入回归）；空闲端点 TCP 14.7 KB / IPC 171.5 KB（Server 162.3 + Client 9.2 KB）；活跃 slot ~4.149 MB（≤4 MiB 门禁）；空闲 CPU TCP 0.00%、IPC 0.00–0.66%。
 
@@ -153,7 +153,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 ### 4.2 IPC 热路径、活跃 slot 内存与控制环
 
 - 活跃 slot 内存：数据服务（`req`/`resp`）的 `subscriber_max_borrowed_samples` 绑定 `ipc.max_borrowed_samples`（默认 16，范围 1..=4096；控制服务固定 4），节点 `subscriber_expired_connection_buffer=4`，inbox `max_publishers` 绑定 `ipc.max_inbox_publishers`（默认 32）。`alloc_probe` 通过 9 个并发 hold 调用相对已预热槽位的存活字节增量除以 8 测量每新增 slot（客户端+服务端）；6.8 起在 9 个服务端 hold 处理器全部通过通知确认启动后再快照，测得约 **4.150 MB**（<4 MiB 门禁），修复了固定 sleep 可能提前采样导致此前 ~3.44 MB 低估的问题。
-- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，当前 `alloc_probe` 复测 IPC 每调用总堆分配为 **~15.09**（第八轮整改后复测，历史优化轮次 ~10.0 不再作为当前口径；含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
+- 每调用分配与槽位复用：服务端 `ServerCallControl` 的 `Arc` 在调用完成且无其他引用（含控制循环、取消表、分离任务持有的 `ServerCall`）时回收到 slot 内池并重置，控制循环不再跨等待持有 `Arc` 克隆，当前 `alloc_probe` 复测 IPC 每调用总堆分配为 **~15.09**（1.0.0-rc.2 发布前复测，2026-12-18；历史优化轮次 ~10.0 不再作为当前口径；含规范化空对象 `()` 响应编码 1 次分配与额外调用状态/控制字段；剩余为 6 个 iceoryx2 loan 元数据、客户端 `CallState`/`IpcClientResources`、服务端 `CallShared` 与用户分发 `Box::pin`）。取消/超时/丢弃的 IPC 调用在发送取消控制前将 slot 标记为不可复用，避免旧服务端管线继续读取同一 slot 时丢弃新调用的前言帧（由双传输回归测试 `client_stream_unknown_method_and_drop_cleanup` 覆盖）；下一调用新建 slot 保证隔离。
 - 流式与延迟：IPC 小帧分段在栈上组装后单次 `write_from_slice`（第 4–6 轮）与复用控制对象后，IPC 服务端流 32×1 KiB 逐消息 ~1.30 GB/s（~1.21 GiB/s）、`send_batch` ~1.29 GB/s（~1.20 GiB/s）、预编码 ~1.53 GB/s（~1.42 GiB/s），8×16 KiB ~4.94 GB/s（~4.60 GiB/s）；客户端流 8×4 KiB ~1.35–2.08 GB/s（~1.26–1.94 GiB/s）、8×64 KiB ~7.81 GB/s（~7.27 GiB/s）。IPC 一元 ~14.7 µs（~68k 次/秒）满足 50k/s 与 0.5 ms 目标（与 §3 主表口径一致）。
 - 空闲 CPU：IPC 接受/控制循环与槽位接受/控制任务采用 1 ms 短活跃轮询窗口后指数退避空闲睡眠，空闲 1.5 s 采样窗口内约 0.00–0.66%（`ps` 10 ms 粒度与运行波动），低于 2% 门禁（与 §3 主表口径一致）。
 
@@ -188,7 +188,7 @@ CI 工作流 `.github/workflows/ci.yml` 在 Ubuntu 与 macOS 运行 fmt/clippy/�
 
 ## 5. 复现记录
 
-- 测量日期：2026-12-17（第 7–9 轮优化；6.9 二次评审复测）
+- 测量日期：主基准 2026-12-17（阶段 C）；分配/内存/CPU 复测 2026-12-18（1.0.0-rc.2 发布前）
 - 测量方式：criterion，`--warm-up-time 0.3 --measurement-time 1 --sample-size 10 --noplot`；`bench_gate.py` 默认重复 3 次取各项中位数（`--runs 3`）。`alloc_probe` 为 `current_thread` runtime 预热一次调用后 100 次稳态调用平均与构造前后存活字节差，活跃 slot 为 9 个并发 hold 调用分配 8 个新槽位的存活字节增量平均值，空闲 CPU 为进程 CPU 时间在 1.5 s 窗口的前后差（Linux 优先读取 `/proc/self/schedstat` 纳秒 CPU runtime，其他平台回退 `ps -o time=`；best effort，不可用时跳过对应门禁）。
 - 异常值：每次基准存在 0–2 个高/低异常值，未影响量级判定；3 次中位数与延迟/吞吐分离的噪声容差（1–100 µs 延迟 25% 或至多 40% 的 8 µs 抖动、吞吐 25%）用于覆盖 IPC 流式运行波动（全组顺序运行相对独立过滤运行可低 10–25%），硬预算仍严格判定。
 - 基线：`scripts/bench_gate.py --save-baseline` 将 3 次中位数指标保存至 `target/bench_baseline.json`；CI 缓存该文件并在 pull request、push 与定时任务中比较（PR 优先恢复 main 分支基线缓存，成功后不自动覆盖基线）。

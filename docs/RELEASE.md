@@ -39,10 +39,12 @@ cargo test --all-features
 cargo test --no-default-features
 cargo test --no-default-features --features macros
 cargo test --no-default-features --features ipc
+cargo test --no-default-features --features macros,ipc
 cargo test --no-default-features --features serde-adapter
 cargo test --no-default-features --features compression-gzip
 cargo test --no-default-features --features compression-zstd
 cargo +1.89.0 check --workspace --all-features --all-targets
+cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml --locked
 cargo deny check
 cargo audit
 cargo bench --no-run
@@ -106,7 +108,7 @@ cargo publish --dry-run -p fh_rpc
 
 ## 6. 迁移指南（0.1.0 开发态 → 1.0.0-rc.2）
 
-- **1.0.0-rc.1 → 1.0.0-rc.2**：汇总第五至第十一轮全量评审整改，公共 API 与线协议保持 rc.1 兼容，无破坏性变更；建议将依赖声明更新为 `fh_rpc = "1.0.0-rc.2"` 并直接升级。
+- **1.0.0-rc.1 → 1.0.0-rc.2（线协议破坏性变更）**：汇总第五至第十二轮全量评审整改；公共 API 与默认 feature 保持 rc.1 兼容，但 `PROTOCOL_VERSION` 由 rc.1 的 1 升至 2（v2 引入压缩能力位协商）。协议版本校验要求两端相等，**rc.1 与 rc.2 的 TCP/IPC 端点不能互通**；升级时客户端与服务端必须同步切换到 rc.2，或旧端以 `Unimplemented` 拒绝新端握手。
 - **版本号**：workspace crate 从 `0.1.0` 升至 `1.0.0-rc.1`（rc.2 为评审整改候选版）；README 安装示例更新，依赖声明建议 `fh_rpc = "1.0.0-rc.2"`（并按需启用 feature）。
 - **无移除/重命名**：1.0.0-rc.1 保留开发期全部公共 API；新增项为 Stage D/E 增补（`fh_rpc::introspect`、`CallOptions.compression`、`with_compression_preference`、`Server::{services,diagnostics}`、`Client::diagnostics`、方法级宏属性、可选 crate `fh_rpc_ext`/`fh_rpc_typed`）。
 - **Feature 变化**：默认 `["macros", "ipc"]` 不变；可选 `serde-adapter`/`dns-resolver`/`compression-gzip`/`compression-zstd` 不变；宏方法属性不改动既有 trait 定义（宏会剥离框架属性）。

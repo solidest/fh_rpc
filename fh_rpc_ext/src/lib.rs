@@ -789,6 +789,13 @@ impl RetryBudgetConfig {
         if !(self.refill_per_success >= 0.0 && self.refill_per_success.is_finite()) {
             return Err(ConfigError("refill_per_success must be >= 0".into()));
         }
+        if self.refill_per_success > 0.0
+            && (self.max_tokens + self.refill_per_success) == self.max_tokens
+        {
+            return Err(ConfigError(
+                "refill_per_success is too small to affect max_tokens at f64 precision".into(),
+            ));
+        }
         if !(self.initial_tokens >= 0.0 && self.initial_tokens <= self.max_tokens) {
             return Err(ConfigError(
                 "initial_tokens must be in [0, max_tokens]".into(),
@@ -2242,6 +2249,22 @@ mod tests {
     }
 
     #[test]
+    fn retry_budget_rejects_refill_below_f64_resolution_at_max_tokens() {
+        let cfg = RetryBudgetConfig {
+            max_tokens: 1e9,
+            refill_per_success: 1e-8,
+            initial_tokens: 999_999_999.0,
+        };
+        assert!(cfg.validate().is_err());
+        let ok = RetryBudgetConfig {
+            max_tokens: 1e9,
+            refill_per_success: 1e-6,
+            initial_tokens: 999_999_999.0,
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
     fn retry_budget_epsilon_predicate_matches_consumption_boundary() {
         let b = RetryBudget::new(RetryBudgetConfig {
             max_tokens: 2.0,
@@ -2257,89 +2280,93 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::field_reassign_with_default)]
     async fn dropped_inflight_call_does_not_refund_rate_token() {
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let mut scfg = fh_rpc::ServerConfig::default();
-        scfg.ipc.enabled = false;
-        let mut server = fh_rpc::Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
-            .await
-            .unwrap();
-        let addr = server.local_addr();
-        register_hang_svc(
-            &mut server,
-            HangImpl {
-                entered: Arc::clone(&entered),
-                notify: Arc::clone(&notify),
-            },
-        )
-        .unwrap();
-        let resolver = Arc::new(fh_rpc::StaticResolver::new());
-        resolver.insert("HangSvc", vec![addr]);
-        let mut ccfg = fh_rpc::ClientConfig::default();
-        ccfg.transport_mode = fh_rpc::TransportMode::Tcp;
-        ccfg.ipc.enabled = false;
-        ccfg.resolver = resolver;
-        let client = fh_rpc::Client::new(ccfg).await.unwrap();
-        let resilient = Arc::new(
-            ResilientClient::new(
-                client.handle(),
-                ResilienceConfig {
-                    breaker: CircuitBreakerConfig {
-                        consecutive_failure_threshold: 100,
-                        ..Default::default()
-                    },
-                    max_concurrent: None,
-                    rate_limit: Some((1, 1)),
-                    retry: None,
-                    retry_budget: None,
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let mut scfg = fh_rpc::ServerConfig::default();
+            scfg.ipc.enabled = false;
+            let mut server = fh_rpc::Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+                .await
+                .unwrap();
+            let addr = server.local_addr();
+            register_hang_svc(
+                &mut server,
+                HangImpl {
+                    entered: Arc::clone(&entered),
+                    notify: Arc::clone(&notify),
                 },
             )
-            .unwrap(),
-        );
-        let req = client.handle().encode_request("hang").unwrap();
-        let call = {
-            let resilient = Arc::clone(&resilient);
-            tokio::spawn(async move {
-                resilient
-                    .call_unary(
-                        "HangSvc/hang",
-                        req,
-                        CallOptions::default().with_deadline(Duration::from_secs(5)),
-                    )
-                    .await
-            })
-        };
-        let wait = async {
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if entered.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
+            .unwrap();
+            let resolver = Arc::new(fh_rpc::StaticResolver::new());
+            resolver.insert("HangSvc", vec![addr]);
+            let mut ccfg = fh_rpc::ClientConfig::default();
+            ccfg.transport_mode = fh_rpc::TransportMode::Tcp;
+            ccfg.ipc.enabled = false;
+            ccfg.resolver = resolver;
+            let client = fh_rpc::Client::new(ccfg).await.unwrap();
+            let resilient = Arc::new(
+                ResilientClient::new(
+                    client.handle(),
+                    ResilienceConfig {
+                        breaker: CircuitBreakerConfig {
+                            consecutive_failure_threshold: 100,
+                            ..Default::default()
+                        },
+                        max_concurrent: None,
+                        rate_limit: Some((1, 1)),
+                        retry: None,
+                        retry_budget: None,
+                    },
+                )
+                .unwrap(),
+            );
+            let req = client.handle().encode_request("hang").unwrap();
+            let call = {
+                let resilient = Arc::clone(&resilient);
+                tokio::spawn(async move {
+                    resilient
+                        .call_unary(
+                            "HangSvc/hang",
+                            req,
+                            CallOptions::default().with_deadline(Duration::from_secs(5)),
+                        )
+                        .await
+                })
+            };
+            let wait = async {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    notified.await;
                 }
-                notified.await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(5), wait)
-            .await
-            .expect("server never entered handler");
-        call.abort();
-        let _ = call.await;
-        // Inspect the bucket directly: refill happens only on acquire, so
-        // this is deterministic and independent of wall-clock elapsed time.
-        let tokens = resilient
-            .rate
-            .as_ref()
-            .unwrap()
-            .bucket
-            .lock()
-            .unwrap()
-            .tokens;
-        assert!(
-            tokens < 1e-9,
-            "in-flight dropped call refunded rate token: {tokens}"
-        );
-        client.close().await;
-        server.shutdown().await;
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("server never entered handler");
+            call.abort();
+            let _ = call.await;
+            // Inspect the bucket directly: refill happens only on acquire, so
+            // this is deterministic and independent of wall-clock elapsed time.
+            let tokens = resilient
+                .rate
+                .as_ref()
+                .unwrap()
+                .bucket
+                .lock()
+                .unwrap()
+                .tokens;
+            assert!(
+                tokens < 1e-9,
+                "in-flight dropped call refunded rate token: {tokens}"
+            );
+            client.close().await;
+            server.shutdown().await;
+        })
+        .await
+        .expect("dropped-inflight rate token test timed out");
     }
 }

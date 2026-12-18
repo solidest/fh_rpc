@@ -164,13 +164,44 @@ def main() -> int:
             f"(expected 6.x = {bench_version})"
         )
 
-    # Latest CHANGELOG section should record the synchronized versions.
+    # Latest CHANGELOG section should record the synchronized versions,
+    # including the current benchmarks report version.
     latest_section = changelog.split("\n### ", 2)[1] if "\n### " in changelog else changelog
     if f"PRD v{prd_version}" not in latest_section or f"DESIGN v{design_version}" not in latest_section:
         fail(
             "latest CHANGELOG section does not mention "
             f"PRD v{prd_version} / DESIGN v{design_version}"
         )
+    if f"BENCHMARKS {bench_version}" not in latest_section:
+        fail(
+            "latest CHANGELOG section does not mention "
+            f"BENCHMARKS {bench_version}"
+        )
+
+    # DEV_PLAN body must not retain stale benchmark edition references.
+    dev_bench_refs = re.findall(r"BENCHMARKS\.md`?（(\d+\.\d+)）", dev_plan)
+    check_all_equal(
+        [("DEV_PLAN", v) for v in dev_bench_refs],
+        bench_version,
+        "BENCHMARKS",
+    )
+    dev_bench_current = re.findall(r"已按 (\d+\.\d+) 当前口径", dev_plan)
+    check_all_equal(
+        [("DEV_PLAN current", v) for v in dev_bench_current],
+        bench_version,
+        "BENCHMARKS",
+    )
+    for rel in ("docs/release/RELEASE_NOTES_1.0.0-rc.2.md",):
+        notes = read(rel)
+        if f"PRD v{prd_version}" not in notes or f"DESIGN v{design_version}" not in notes:
+            fail(f"{rel} does not reference PRD v{prd_version} / DESIGN v{design_version}")
+        if f"BENCHMARKS {bench_version}" not in notes:
+            fail(f"{rel} does not reference BENCHMARKS {bench_version}")
+
+    # RELEASE checklist must include the CI feature-profile command.
+    release = read("docs/RELEASE.md")
+    if "--features macros,ipc" not in release:
+        fail("RELEASE.md checklist is missing the macros,ipc feature-profile test")
 
     print(
         "check_docs: OK "

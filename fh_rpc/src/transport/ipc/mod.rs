@@ -832,10 +832,18 @@ pub(crate) async fn send_control_bytes_retry(
     bytes: &[u8],
     closed: &AtomicBool,
 ) -> Result<(), String> {
+    send_control_bytes_retry_with_cancel(publisher, bytes, &|| closed.load(Ordering::Acquire)).await
+}
+
+pub(crate) async fn send_control_bytes_retry_with_cancel(
+    publisher: &IpcPublisher,
+    bytes: &[u8],
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
     let deadline = tokio::time::Instant::now().checked_add(Duration::from_millis(500));
     loop {
-        if closed.load(Ordering::Acquire) {
-            return Err("IPC slot closed".into());
+        if cancel() {
+            return Err("IPC control send cancelled".into());
         }
         if let Ok(sample) = publisher.loan_slice_uninit(bytes.len()) {
             let sample = sample.write_from_slice(bytes);

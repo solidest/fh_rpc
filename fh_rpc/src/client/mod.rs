@@ -456,14 +456,12 @@ impl ClientInner {
             .on_result_with_token(entry, &outcome, token);
     }
 
-    pub(crate) fn record_call_outcome_token(
+    fn clear_stale_transport_on_failure(
         &self,
         entry: &EndpointEntry,
         kind: TransportKind,
         result: &Result<(), RpcError>,
-        token: u64,
     ) {
-        self.record_outcome_token(entry, result, token);
         if let Err(e) = result {
             if kind == TransportKind::Ipc
                 && e.code() == StatusCode::Unavailable
@@ -477,6 +475,17 @@ impl ClientInner {
                 entry.set_transport(None);
             }
         }
+    }
+
+    pub(crate) fn record_call_outcome_token(
+        &self,
+        entry: &EndpointEntry,
+        kind: TransportKind,
+        result: &Result<(), RpcError>,
+        token: u64,
+    ) {
+        self.record_outcome_token(entry, result, token);
+        self.clear_stale_transport_on_failure(entry, kind, result);
     }
 
     pub(crate) fn check_compression_preference(&self, opts: &CallOptions) -> Result<(), RpcError> {
@@ -975,6 +984,9 @@ impl ClientHandle {
             self.inner
                 .record_call_outcome_token(&entry, kind, &outcome, pick_token);
         } else {
+            let outcome = result.as_ref().map(|_| ()).map_err(|e| e.clone());
+            self.inner
+                .clear_stale_transport_on_failure(&entry, kind, &outcome);
             self.inner
                 .config
                 .load_balancer
@@ -1059,6 +1071,10 @@ impl ClientHandle {
                     let after_pick = tokio::time::Instant::now();
                     if let Some(limit) = deadline {
                         if after_pick >= limit {
+                            self.inner
+                                .config
+                                .load_balancer
+                                .on_local_error(&entry, token);
                             return Err(last_err
                                 .filter(|e| e.code() == StatusCode::DeadlineExceeded)
                                 .unwrap_or_else(RpcError::deadline_exceeded));
@@ -1271,6 +1287,10 @@ impl ClientHandle {
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
                 if now >= limit {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     return Err(RpcError::deadline_exceeded());
                 }
                 attempt_opts.deadline = Some(limit.saturating_duration_since(now));
@@ -1403,6 +1423,10 @@ impl ClientHandle {
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
                 if now >= limit {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     return Err(RpcError::deadline_exceeded());
                 }
                 attempt_opts.deadline = Some(limit.saturating_duration_since(now));
@@ -1527,6 +1551,10 @@ impl ClientHandle {
             let now = tokio::time::Instant::now();
             if let Some(limit) = deadline {
                 if now >= limit {
+                    self.inner
+                        .config
+                        .load_balancer
+                        .on_local_error(&entry, token);
                     return Err(RpcError::deadline_exceeded());
                 }
                 attempt_opts.deadline = Some(limit.saturating_duration_since(now));

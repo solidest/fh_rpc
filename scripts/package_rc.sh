@@ -28,6 +28,8 @@ if [ "$VERSION" != "$CARGO_VERSION" ]; then
   echo "version mismatch: requested $VERSION, Cargo.toml workspace version is '$CARGO_VERSION'" >&2
   exit 1
 fi
+# Refuse to package a stale fuzz lockfile (it is copied into the source archive).
+cargo metadata --format-version 1 --manifest-path "$ROOT/fuzz/Cargo.toml" --locked >/dev/null
 mkdir -p "$STAGE/$NAME"
 # Copy workspace sources excluding build artifacts and VCS data.
 for item in Cargo.toml Cargo.lock README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE CLAUDE.md docs scripts api benchmarks fh_rpc fh_rpc_macros fh_rpc_ext fh_rpc_typed fuzz deny.toml rust-toolchain.toml .github; do

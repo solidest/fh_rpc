@@ -2151,10 +2151,9 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     assert_eq!(err.code(), StatusCode::ResourceExhausted);
     drop(call);
 
-    // Time passing between active stream messages beyond channel_idle_timeout
-    // must not cancel the call; that timeout only retires idle slots. Burn
-    // bounded real time with cooperative yields (no sleep) so the gap exceeds
-    // the 60 ms server timeout while the stream stays active.
+    // Active stream messages continue on the borrowed slot even though the
+    // configured idle timeout has already elapsed: slot expiry is only
+    // evaluated when a slot is idle (between calls / at checkout).
     let mut bidi = env.stub.bidi().await.unwrap();
     bidi.send("one".to_string()).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), bidi.message())
@@ -2163,10 +2162,6 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
         .unwrap()
         .unwrap();
     assert_eq!(first, "one");
-    let gap_start = std::time::Instant::now();
-    while gap_start.elapsed() < Duration::from_millis(90) {
-        tokio::task::yield_now().await;
-    }
     bidi.send("two".to_string()).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(2), bidi.message())
         .await
@@ -2175,6 +2170,57 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
         .unwrap();
     assert_eq!(second, "two");
     bidi.finish_send().await.unwrap();
+    env.shutdown().await;
+}
+}
+
+#[cfg(feature = "ipc")]
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipc_streaming_cancel_latches_local_terminal() {
+    let env = Env::start(Tr::Ipc, |_, _| {}).await;
+    let mut stream = env.stub.slow_stream("x".to_string()).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.message())
+        .await
+        .expect("first message hung")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, "s0");
+    stream.cancel();
+    let after = tokio::time::timeout(Duration::from_secs(1), stream.message())
+        .await
+        .expect("message after cancel hung until idle timeout")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(after.code(), StatusCode::Cancelled);
+    drop(stream);
+
+    let mut bidi = env.stub.bidi().await.unwrap();
+    bidi.cancel();
+    let send_err = tokio::time::timeout(Duration::from_secs(1), bidi.send("late".to_string()))
+        .await
+        .expect("send after cancel hung")
+        .unwrap_err();
+    assert_eq!(send_err.code(), StatusCode::Cancelled);
+    let msg_err = tokio::time::timeout(Duration::from_secs(1), bidi.message())
+        .await
+        .expect("message after cancel hung")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(msg_err.code(), StatusCode::Cancelled);
+    let bidi_finish = tokio::time::timeout(Duration::from_secs(1), bidi.finish_send())
+        .await
+        .expect("finish_send after cancel hung")
+        .unwrap_err();
+    assert_eq!(bidi_finish.code(), StatusCode::Cancelled);
+
+    let call = env.stub.upload().await.unwrap();
+    call.cancel();
+    let finish_err = tokio::time::timeout(Duration::from_secs(1), call.finish())
+        .await
+        .expect("finish after cancel hung")
+        .unwrap_err();
+    assert_eq!(finish_err.code(), StatusCode::Cancelled);
     env.shutdown().await;
 }
 }

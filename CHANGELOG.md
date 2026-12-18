@@ -10,7 +10,22 @@
 
 ## [1.0.0-rc.2] - 2026-12-18
 
-> 本候选版汇总 `v1.0.0-rc.1` 标签之后的第五至第十一轮全量评审整改；公共 API 与线协议保持 rc.1 兼容（无破坏性变更），主要为缺陷修复、压缩/IPC/TCP 并发与取消安全加固、配置校验、扩展 crate 修正及测试/文档同步。
+> 本候选版汇总 `v1.0.0-rc.1` 标签之后的第五至第十二轮全量评审整改；公共 API 与默认特性保持 rc.1 兼容，但线协议为破坏性变更：`PROTOCOL_VERSION` 由 rc.1 的 1 升至 2（压缩能力位协商），rc.1 与 rc.2 端点不能互通，需两端同步升级。其余为缺陷修复、压缩/IPC/TCP 并发与取消安全加固、配置校验、扩展 crate 修正及测试/文档同步。
+
+### 第十二轮全量评审 17 项整改（PRD v1.32、DESIGN v1.31、BENCHMARKS 6.23，2026-12-18）
+
+- **压缩解压预算原子化**：`try_read_frame` 在连接状态锁内将 pop 压缩帧与预留 `input_len + workspace` 合并为同一原子操作，随后输出增长继续经 `DecompressionSession` 预留；并发消费者不再出现 payload 脱离 wire 预算的窗口，加载失败/取消由 RAII 释放。
+- **IPC 流式取消/终态**：`IpcResponseReader` 在状态已 finished（本地 cancel/deadline/finish）时立即返回并 latched terminal；IPC 请求发送/预编码发送/finish 检查 `state.is_finished()`，早期 FIN 捕获同时校验非本地取消，保证 ResponseStream/BidiCall/ClientStreamCall cancel 后 `message()`/`send()`/`finish()` 快速失败且不发布帧；TCP 请求发送同样不再在取消后继续。
+- **IPC 服务端早期控制**：pending 控制暂存移入 `ServerSlotCore`，`accept_channel` 安装 current 时在 routing 锁内同步 flush early CANCEL/STOP_SENDING/FIN，已取消调用不再进入 handler。
+- **IPC 控制循环自死锁**：客户端未知控制信封版本分支在 routing 锁外释放 upgrade 的 `Arc<IpcClientResources>`，避免 Drop 重入 routing mutex。
+- **OutlierEjection 探针泄漏**：unary/streaming 在 pick 后 deadline/select 早退路径调用 `on_local_error` 释放 probe token，避免单端点被黑名单到租约结束。
+- **Streaming cancelled 历史污染**：`mark_done` 仅当 pending 仍存在时记录 cancelled，成功完成不再写入 1024 项历史或做 O(1024) retain；仅在失败关联前保留取消历史。
+- **outbound permit pre-send**：`reserve_outbound_permit` 的 closed/writer-closed 错误标记 `pre_send`，非幂等 `wait_for_ready` 可安全重试，速率令牌正确退还。
+- **服务端响应流 PREAMBLE 原子化与 reset code 传播**：响应流批量打开在容量不足时先等待发送窗口并重试，避免打开无 PREAMBLE 的流；恢复可选 `drop_code` 共享句柄传递 peer `DEADLINE_EXCEEDED`/`REFUSED`/`PROTOCOL_ERROR` 等实际 reset code；客户端支持从部分 PREAMBLE 提取 call_id 进行单调用隔离（`reset_preamble_peek_spans` 同步）。
+- **early FIN/取消去重**：`finish_send` 观察 remote FIN/peer-gone 并优先保留已排队 STATUS，`send_control_bytes_retry` 支持取消闭包；流式 `send`/`send_preencoded_frame` 的 remote FIN 捕获排除本地 Cancelled；TCP 已取消调用 dispatch 前跳过 handler；`cancel_direction_sync`/`cancel_sync` 依据 `newly` 去重 reset/STOP_SENDING，trailing STATUS 路径不再重复 cancel。
+- **健康检查/丢弃数据**：health probe (`record_health=false`) 失败仍通过 `clear_stale_transport_on_failure` 清理缓存 IPC transport/pool；压缩读路径对 `InboundDataPrecheck::Discard` 直接流式丢弃并立即归还连接信用/WINDOW_UPDATE，不再阻塞 reader 或触发数据预算等待。
+- **流打开无跳号**：`open_stream_with_frames` 先预取 writer permit 再分配 stream ID，消除首轮分配丢弃、phantom ID 与额外全局通知。
+- **扩展与发布/文档/测试**：`RetryBudgetConfig` 拒绝在 `max_tokens` 处被 f64 吸收的 `refill_per_success`；rc.2 发布说明/迁移指南明确 `PROTOCOL_VERSION 1→2` 线协议破坏性变更；更新 `fuzz/Cargo.lock` 至 rc.2 并在 `package_rc.sh`/RELEASE 清单加入 `cargo metadata --locked` 校验；修正 CHANGELOG/DEV_PLAN/RELEASE/BENCHMARKS 的版本与 provenance 标签、DESIGN 8.1 `ipc.sample_payload_limit` 下限 522 与 ResilientClient pre-send 重试说明、COOKBOOK 速率令牌退款条件、PRD/DESIGN 宏阴性契约改为“方法类型/常量泛型”；移除 active-stream 测试的 wall-clock 自旋，ext 速率令牌单测恢复 20 s 外层 timeout；`check_docs.py` 纳入 CHANGELOG/DEV_PLAN/BENCHMARKS/RELEASE 校验。
 
 ### 第十一轮全量评审 13 项整改（PRD v1.32、DESIGN v1.31，2026-12-18）
 
@@ -22,7 +37,7 @@
 - **流打开调度**：`open_stream_with_policy`/`open_stream_with_frames`/`open_stream_batch_split_with_policy` 先通过 `reserve_outbound_permit` 在 `open_lock` 外等待 writer 队列容量，再在锁内分配单调 stream ID 并同步入队（或保留 fast path），outbound 满队列不再阻塞其他流打开。
 - **扩展层**：`RateLimiter` 桶统一使用 `std::time::Instant` 时间线（std 时间戳原样、tokio 经 `into_std()`），同一显式时间戳在虚拟时间推进后映射稳定；`ResilientClient` 用单调 `any_attempt_sent` 防止已触达服务端的调用在后续 pre-send 重试失败时退还速率令牌；`RetryBudget::on_success` 只向上吸附且在 `max_tokens` 内，极小正补充不再归零。
 - **发布前分配回归修复（rc.2）**：移除 TCP 热路径每调用 4 次 `Arc` 分配（`MuxStream.sent_data` 内联并在 `release` 时从流状态同步；`CallState.cancel_code` 取消独立 `Arc` 共享句柄、客户端流打开改用 `drop_deadline` 回退；服务端响应流不再额外分配 `drop_code` 共享句柄）；`alloc_probe` 实测每调用总堆分配 TCP **14.65** / IPC **15.09**（门禁 TCP≤15 / IPC≤20 通过）；`python3 scripts/bench_gate.py`（3 次中位数）通过。
-- **其他**：IPC dead-node cleanup throttle 由 100 ns 修正为 100 ms（`last_cleanup_ns`）；`integration_suite` 增加 blackholed PONG 的 keepalive 超时关闭测试并用有界无 sleep 间隔覆盖 active stream 跨 idle timeout；ext 速率令牌测试改为直接检查桶的确定性单测；`config_errors` 压缩校验改为独立按各算法 feature 覆盖（含 zstd-only）并在 CI/RELEASE 增加 gzip/zstd 单独矩阵；文档同步 PRD/COOKBOOK 非幂等策略与 pre-send 重试措辞、宏阴性契约（lifetime/type/const trait、方法泛型、impl Trait）、PRD 解压预算口径、DESIGN 配置表压缩下限与 CHANGELOG 历史 64 KiB 表述；版本同步至 PRD v1.32 / DESIGN v1.31 / BENCHMARKS 6.22。
+- **其他**：IPC dead-node cleanup throttle 由 100 ns 修正为 100 ms（`last_cleanup_ns`）；`integration_suite` 增加 blackholed PONG 的 keepalive 超时关闭测试并用有界无 sleep 间隔覆盖 active stream 跨 idle timeout；ext 速率令牌测试改为直接检查桶的确定性单测；`config_errors` 压缩校验改为独立按各算法 feature 覆盖（含 zstd-only）并在 CI/RELEASE 增加 gzip/zstd 单独矩阵；文档同步 PRD/COOKBOOK 非幂等策略与 pre-send 重试措辞、宏阴性契约（lifetime/type/const trait、方法类型/常量泛型、impl Trait）、PRD 解压预算口径、DESIGN 配置表压缩下限与 CHANGELOG 历史 64 KiB 表述；版本同步至 PRD v1.32 / DESIGN v1.31 / BENCHMARKS 6.23。
 
 ### 第十轮全量评审 19 项整改（PRD v1.31、DESIGN v1.30，2026-12-18）
 

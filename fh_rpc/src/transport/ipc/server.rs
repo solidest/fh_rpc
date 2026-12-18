@@ -543,6 +543,9 @@ struct ServerSlotCore {
     /// Serializes `current` installation/clearing, early-control error
     /// installation and pending-control stash/flush.
     routing: Mutex<()>,
+    /// Early controls observed while no call was installed, keyed by channel
+    /// id; drained synchronously when accept_channel installs that call.
+    pending_controls: Mutex<HashMap<u64, Vec<ControlMessage>>>,
 }
 
 impl ServerSlotCore {
@@ -638,6 +641,7 @@ async fn accept_channel(
         notify: tokio::sync::Notify::new(),
         early_control_error: AtomicU64::new(u64::MAX),
         routing: Mutex::new(()),
+        pending_controls: Mutex::new(HashMap::new()),
     });
     let control_task = {
         let core = Arc::clone(&core);
@@ -704,6 +708,15 @@ async fn accept_channel(
             let early = core.early_control_error.swap(u64::MAX, Ordering::AcqRel);
             if early != u64::MAX {
                 call.ctl_state.set_error((early - 1) as u32);
+            }
+            // Synchronously apply controls the control loop stashed while
+            // `current` was None (e.g. CANCEL/STOP_SENDING/FIN) before the
+            // handler is dispatched.
+            let stashed = lock(&core.pending_controls).remove(&channel_id);
+            if let Some(msgs) = stashed {
+                for m in msgs {
+                    apply_server_control(&call, &m);
+                }
             }
         }
         let backend = IpcServerBackend::new(Arc::clone(&core), Arc::clone(&call), channel_id);
@@ -894,7 +907,6 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
     // task has switched `current` to the call they belong to (or after it has
     // moved on). Keep a small per-channel stash for the next call and a recent
     // channel history so stale controls from finished calls are discarded.
-    let mut pending: HashMap<u64, Vec<ControlMessage>> = HashMap::new();
     let mut recent: VecDeque<u64> = VecDeque::new();
     let mut last_current: Option<u64> = None;
     let mut waiter = PollWaiter::new();
@@ -913,10 +925,10 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                         recent.pop_front();
                     }
                     recent.push_back(cid);
-                    let stashed = pending.remove(&cid);
+                    let stashed = lock(&core.pending_controls).remove(&cid);
                     // Drop stale entries for already-completed channels only;
                     // never clear a future call's early controls.
-                    pending.retain(|id, _| !recent.contains(id));
+                    lock(&core.pending_controls).retain(|id, _| !recent.contains(id));
                     if let Some(msgs) = stashed {
                         let guard = lock(&core.current);
                         if let Some(call) = guard.as_ref() {
@@ -988,12 +1000,15 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                     if recent.contains(&channel_id) {
                         continue;
                     }
-                    if !pending.contains_key(&channel_id) && pending.len() >= 64 {
-                        continue;
-                    }
-                    let entry = pending.entry(channel_id).or_default();
-                    if entry.len() < 32 {
-                        entry.push(msg);
+                    {
+                        let mut pending = lock(&core.pending_controls);
+                        if !pending.contains_key(&channel_id) && pending.len() >= 64 {
+                            continue;
+                        }
+                        let entry = pending.entry(channel_id).or_default();
+                        if entry.len() < 32 {
+                            entry.push(msg);
+                        }
                     }
                 }
             }
