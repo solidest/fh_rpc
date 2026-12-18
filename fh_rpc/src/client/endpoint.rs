@@ -71,21 +71,6 @@ impl PendingStreams {
         }
     }
 
-    /// Remove the oldest pending call (lowest monotonically allocated
-    /// call_id) for an unattributable response-stream failure. The call_id is
-    /// recorded in cancelled history so a delayed PREAMBLE for it is treated
-    /// as stale rather than poisoning the connection.
-    pub(crate) fn take_oldest_pending(&mut self) -> Option<PendingResponse> {
-        let id = *self.pending.keys().min()?;
-        let item = self.pending.remove(&id)?;
-        self.note_cancelled(id);
-        Some(item)
-    }
-
-    pub(crate) fn remove_silent(&mut self, call_id: u64) {
-        self.pending.remove(&call_id);
-    }
-
     pub(crate) fn was_cancelled(&self, call_id: u64) -> bool {
         self.cancelled.contains(&call_id)
     }

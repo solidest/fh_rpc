@@ -4,10 +4,10 @@
 |---|---|
 | 文档名称 | fh_rpc —— 基于 iceoryx2 IPC / TCP 自适应传输与 fh_data 的无 IDL 纯 Rust RPC 框架产品需求文档 |
 | 产品/库名称 | **fh_rpc**（crate 名建议：`fh_rpc`） |
-| 文档版本 | v1.31 |
+| 文档版本 | v1.32 |
 | 状态 | 草案（已实现同步） |
 | 日期 | 2026-12-18 |
-| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.30）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
+| 关联文档 | `README.md`、`docs/DESIGN.md`（v1.31）、`docs/BENCHMARKS.md`、`CHANGELOG.md` |
 | 核心定位 | 纯 Rust 的远程过程调用框架：无 IDL、无 schema、同主机 iceoryx2 IPC / 跨主机 TCP 自适应传输、原生 tracing |
 | 实现语言 | Rust |
 | 传输层 | 同主机：iceoryx2（共享内存 IPC）；跨主机：TCP（tokio）+ 框架内置轻量多路复用层；默认自动识别并选择 |
@@ -49,6 +49,7 @@
 | v1.29 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压 workspace/声明输出与连接内存预算（含读缓冲/线上字节/in-flight）防叠加、严格 gzip/zstd 帧校验与精确窗口错误分类、块大小几何扩容与压缩 fuzz 变上限；响应流 PREAMBLE 前 RESET 隔离与严格响应前导；IPC close/generation/slot 复用竞态、控制错误优先级、拒绝等待队列、early FIN 批量容忍、本地取消保留端点池、一元单消息；Mux 有限批量发送、pre-send 标记与 LB 令牌/墓碑界限；流式 wait_for_ready 仅 pre-send、宏泛型明确拒绝、兼容 API 弃用恢复；扩展韧性层时钟/窗口/中性 drop/速率令牌退还；PREAMBLE 头 flags 归零与 reset 映射统一；文档一致性与测试确定性/去端口竞态修正。对应 DESIGN v1.28。 |
 | v1.30 | 2026-12-18 | 第九轮全量评审 19 项整改同步：压缩读预算门控按实际占用/单帧 Mux 头余量计算并采用有界读，消除 64 KiB 最小连接窗口满窗口帧死锁；入站内存检查改用真实流接收缓冲忽略未归还 pending credit；gzip 自解析无分配头 + 48 KiB workspace，zstd workspace 纳入运行时 DCtx/流缓冲并以真实最小 64 KiB 窗口明确 zstd 需更大连接窗口；解压预留动态读取当前线上占用并校验在途 inflight；IPC 控制未知版本错误优先于关闭态、拒绝队列改有界 mpsc + 固定 worker + 去重 + 关闭响应、终态发布前退休请求读取、控制队列满唤醒信用等待者并检查槽位关闭、关闭中断不覆盖真实错误；响应 PREAMBLE 分段 RESET 唤醒与无 PREAMBLE reset 隔离唤醒、迟到 method_name 不误伤连接；流式/非幂等 fallback 发送与 UNARY 未发送响应错误标记 pre-send；嵌套 token-aware LB 令牌映射；多批次信用按批提交并退还未发送余额；初始打开批量改为有界 fallback 不物化巨量帧向量；非法服务端 stream_id 下界校验、去重 Deadline abort 与 ResourceExhausted 映射统一；扩展 RateLimiter 支持 std/tokio 时间戳、RetryBudget 精度/上界、零分配 Cancelled、chronological consecutive、pre-send 本地拒绝退速率令牌；宏拒绝 impl Trait/Trait 泛型；测试代理竞态与弱断言修正；API 快照纳入 deprecation/attrs；CHANGELOG/RELEASE/DESIGN/BENCHMARKS/DEV_PLAN 文档修正。对应 DESIGN v1.29。 |
 | v1.31 | 2026-12-18 | 第十轮全量评审 19 项整改同步：压缩控制帧读预算按 14+8 字节余量放行、解压预算原子预留且已交付解压消息不占预算、压缩配置校验按 2×stream_recv_window+workspace（gzip 48 KiB/zstd 128 KiB）拒绝不可用窗口；IPC 早期控制错误/控制消息不丢失且服务端错误优先于取消、有界拒绝 worker 快速检测双订阅者且接受循环非阻塞入队；TCP 响应前导前失败仅隔离最旧挂起调用并记录取消历史、请求流按需 reset、pre-send 标记修正、迟到前导/终态 reset 去重、Status 重置码映射；IPC 未知版本优先级、finish_send 终态校验、resolver 关闭可中断且不重填缓存、流式传输选择健康/LB 记账；扩展 RateLimiter 统一 std/tokio 暂停时钟、在途 drop 令牌不退还、pre-send 判定、断路器独立连续失败计数与事件时间冷却、RetryBudget epsilon 一致；宏拒绝生命周期泛型 trait 并补 UI 反例；恢复 rc.1 ProtoError 变体；API 快照去除源码 span；测试去真实等待/墙钟断言并补 1 KiB 窗口/压缩边界用例。对应 DESIGN v1.30。
+| v1.32 | 2026-12-18 | 第十一轮全量评审 13 项整改同步：压缩读门控分离数据预留与 22 字节控制 slack，数据准入超预算流级拒绝/背压而非关闭连接，超窗帧头部 precheck 立即协议关闭；zstd 配置校验采用运行时 unknown-size 流式 workspace 公式；服务端并发上限校验 Semaphore::MAX_PERMITS；IPC 控制路由加锁消除 early-error/pending/current 竞态、保留未来通道控制、fresh slot 保留拒绝 STATUS、early 控制错误优先于资源/路由检查；无归属 reset 改连接级协议错误、静默移除记录取消历史；IPC per-call 已提交帧 pre-send 判定、本地编码/selector 标记与发送重试观察 FIN/peer-gone；Mux reset/abort_response 去重与集中 reset 映射；stream open 在 open_lock 外预取 writer permit；ext RateLimiter std 时间线确定性、单调发送令牌、RetryBudget 舍入修正；cleanup throttle 100 ms；配置注释/文档/测试与 CI 压缩 feature 矩阵同步。对应 DESIGN v1.31。
 
 ---
 
@@ -371,14 +372,14 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 #### FR-15 调用级重试与等待就绪（可选，P1）
 
 1. 提供 `RetryPolicy`：最大尝试次数、指数退避与抖动、可重试状态码白名单、总截止时间预算；`CallOptions` 提供 `idempotent` 与 `wait_for_ready` 选项及每调用策略覆盖。
-2. 策略重试仅对一元且显式标记幂等的调用生效；`wait_for_ready` 可重试发送前（尚未向端点送出请求）的传输层 `Unavailable`（一元幂等调用，或可判定为 pre-send 的非幂等调用；流式调用仅可在请求流 OPEN/PREAMBLE 尚未送出时重试启动，已发送部分请求的流绝不重放），已收到远端响应的 `Unavailable` 不重放；非幂等或不可重试状态立即返回；总预算/截止时间耗尽返回 `DeadlineExceeded`。
+2. 策略重试仅对一元且显式标记幂等的调用生效；`wait_for_ready` 可重试发送前（尚未向端点送出任何请求帧）的传输层 `Unavailable`（一元幂等调用，或可判定为 pre-send 的非幂等调用；流式调用仅可在请求流 OPEN/PREAMBLE 尚未送出时重试启动，已发送部分请求的流绝不重放），已收到远端响应的 `Unavailable` 不重放；非幂等调用不进行策略重试，不可重试状态（含非 pre-send 的非幂等失败）立即返回；总预算/截止时间耗尽返回 `DeadlineExceeded`。
 3. `wait_for_ready` 在可重试的 `Unavailable` 时等待并重试至截止时间/预算；客户端关闭、截止时间、取消与总预算均终止等待；Span 记录尝试次数（`rpc.attempts`）与最终状态。对冲（hedging）仅给出语义设计与评估结论，不默认开启。
 
 #### FR-16 可选载荷压缩（P1）
 
 1. 仅在编译启用对应 feature（`compression-gzip` / `compression-zstd`）且两端配置开启并通过 TCP 连接前导能力协商后启用；默认关闭，协商失败自动降级为不压缩；IPC 默认不启用。
-2. 仅压缩 MESSAGE 与 STATUS 流内帧载荷（通过流内帧 flags 标记），不压缩 PREAMBLE 与控制/多路复用帧；小于阈值的载荷保持原样；解压受连接级接收内存预算与接收窗口约束（计入 workspace、压缩输入、实际输出与缓冲线上字节），严格校验完整单帧/single-member（拒绝截断、尾随与串联/多 member）；压缩失败、解压失败、解压后超限返回明确错误且不 panic。
-3. 配置校验拒绝启用压缩但连接窗口不足的组合：要求 `conn_recv_window >= 2 × stream_recv_window + decoder workspace`（gzip 48 KiB、zstd 保守 128 KiB），以保证满流窗口压缩帧的输入、workspace 与解压输出可同时计入连接内存预算；未知内容大小等运行时超预算场景返回 `ResourceExhausted`。
+2. 仅压缩 MESSAGE 与 STATUS 流内帧载荷（通过流内帧 flags 标记），不压缩 PREAMBLE 与控制/多路复用帧；小于阈值的载荷保持原样；解压受连接级接收内存预算与接收窗口约束（解压期间计入 workspace、压缩输入与几何增长的输出容量；已交付的解压缓冲与未压缩消息一样由调用方持有，不再占用连接解压预算；缓冲线上字节单独计入），严格校验完整单帧/single-member（拒绝截断、尾随与串联/多 member）；压缩失败、解压失败、解压后超限返回明确错误且不 panic。
+3. 配置校验拒绝启用压缩但连接窗口不足的组合：要求 `conn_recv_window >= 2 × stream_recv_window + max_decompression_workspace(stream_recv_window - 6)`（gzip 48 KiB；zstd 按运行时流式 workspace 上界 `DCtx + window + 3×min(window,128 KiB) + 256`，window 为由上限推导的 `WindowLogMax` 窗口，覆盖 unknown-content-size 帧），以保证满流窗口压缩帧的输入、最坏 workspace 与解压输出可同时计入连接内存预算；未知内容大小等运行时超预算场景返回 `ResourceExhausted`。
 
 ### 5.8 明确不包含的能力
 
@@ -462,7 +463,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 
 | 编号 | 验收内容 | 通过条件 |
 |---|---|---|
-| AC-01 | 服务契约 | 使用 trait 宏与手写分发两种方式各实现一个服务；类型错误在编译期报错（含 trybuild 宏编译失败反例：缺失 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型、非法返回类型、非法属性、保留路由名）；方法注册与分发正确。 |
+| AC-01 | 服务契约 | 使用 trait 宏与手写分发两种方式各实现一个服务；类型错误在编译期报错（含 trybuild 宏编译失败反例：缺失 `RequestStream<Req>`/`ResponseSink<Resp>` 泛型、非法返回类型、非法属性、保留路由名、trait 生命周期/类型/常量泛型、方法泛型及参数/返回位置 `impl Trait`）；方法注册与分发正确。 |
 | AC-02 | 四种调用模式 | 一元、服务端流、客户端流、双向流示例全部可运行并通过功能测试；流式背压行为符合 BR-03。 |
 | AC-03 | 编解码 | 往返等价、确定性输出、零拷贝访问通过测试；decode 热路径分配由 `tests/decode_alloc.rs` 计数分配器直接断言（标量 i64 0 次、String 仅结果 1 次、典型小对象 `Doc::decode` 2 次、预持有 `Bytes` 的 `DocBuf::decode_owned` 3 次校验表分配且载荷零拷贝），并与零拷贝引用区间断言及 `alloc_probe` 调用级总分配门禁（TCP ≤15 / IPC ≤20，当前 ~14.6 / ~16.1）共同验证。 |
 | AC-04 | 错误与状态码 | gRPC 1–16 全部标准状态码可通过业务错误构造、跨双传输传播并保留未知原始码；应用错误详情可还原。 |
@@ -585,6 +586,7 @@ gRPC 的可观测性依赖额外组件接入 OpenTelemetry 等体系；fh_rpc �
 | v1.29 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压 workspace/声明输出与连接内存预算（含读缓冲/线上字节/in-flight）防叠加、严格 gzip/zstd 帧校验与精确窗口错误分类、块大小几何扩容与压缩 fuzz 变上限；响应流 PREAMBLE 前 RESET 隔离与严格响应前导；IPC close/generation/slot 复用竞态、控制错误优先级、拒绝等待队列、early FIN 批量容忍、本地取消保留端点池、一元单消息；Mux 有限批量发送、pre-send 标记与 LB 令牌/墓碑界限；流式 wait_for_ready 仅 pre-send、宏泛型明确拒绝、兼容 API 弃用恢复；扩展韧性层时钟/窗口/中性 drop/速率令牌退还；PREAMBLE 头 flags 归零与 reset 映射统一；文档一致性与测试确定性/去端口竞态修正。对应 DESIGN v1.28。 |
 | v1.30 | 2026-12-18 | 第九轮全量评审 19 项整改同步：压缩读预算门控按实际占用/单帧 Mux 头余量计算并采用有界读，消除 64 KiB 最小连接窗口满窗口帧死锁；入站内存检查改用真实流接收缓冲忽略未归还 pending credit；gzip 自解析无分配头 + 48 KiB workspace，zstd workspace 纳入运行时 DCtx/流缓冲并以真实最小 64 KiB 窗口明确 zstd 需更大连接窗口；解压预留动态读取当前线上占用并校验在途 inflight；IPC 控制未知版本错误优先于关闭态、拒绝队列改有界 mpsc + 固定 worker + 去重 + 关闭响应、终态发布前退休请求读取、控制队列满唤醒信用等待者并检查槽位关闭、关闭中断不覆盖真实错误；响应 PREAMBLE 分段 RESET 唤醒与无 PREAMBLE reset 隔离唤醒、迟到 method_name 不误伤连接；流式/非幂等 fallback 发送与 UNARY 未发送响应错误标记 pre-send；嵌套 token-aware LB 令牌映射；多批次信用按批提交并退还未发送余额；初始打开批量改为有界 fallback 不物化巨量帧向量；非法服务端 stream_id 下界校验、去重 Deadline abort 与 ResourceExhausted 映射统一；扩展 RateLimiter 支持 std/tokio 时间戳、RetryBudget 精度/上界、零分配 Cancelled、chronological consecutive、pre-send 本地拒绝退速率令牌；宏拒绝 impl Trait/Trait 泛型；测试代理竞态与弱断言修正；API 快照纳入 deprecation/attrs；CHANGELOG/RELEASE/DESIGN/BENCHMARKS/DEV_PLAN 文档修正。对应 DESIGN v1.29。 |
 | v1.31 | 2026-12-18 | 第十轮全量评审 19 项整改同步：压缩控制帧读预算按 14+8 字节余量放行、解压预算原子预留且已交付解压消息不占预算、压缩配置校验按 2×stream_recv_window+workspace（gzip 48 KiB/zstd 128 KiB）拒绝不可用窗口；IPC 早期控制错误/控制消息不丢失且服务端错误优先于取消、有界拒绝 worker 快速检测双订阅者且接受循环非阻塞入队；TCP 响应前导前失败仅隔离最旧挂起调用并记录取消历史、请求流按需 reset、pre-send 标记修正、迟到前导/终态 reset 去重、Status 重置码映射；IPC 未知版本优先级、finish_send 终态校验、resolver 关闭可中断且不重填缓存、流式传输选择健康/LB 记账；扩展 RateLimiter 统一 std/tokio 暂停时钟、在途 drop 令牌不退还、pre-send 判定、断路器独立连续失败计数与事件时间冷却、RetryBudget epsilon 一致；宏拒绝生命周期泛型 trait 并补 UI 反例；恢复 rc.1 ProtoError 变体；API 快照去除源码 span；测试去真实等待/墙钟断言并补 1 KiB 窗口/压缩边界用例。对应 DESIGN v1.30。
+| v1.32 | 2026-12-18 | 第十一轮全量评审 13 项整改同步：压缩读门控分离数据预留与 22 字节控制 slack，数据准入超预算流级拒绝/背压而非关闭连接，超窗帧头部 precheck 立即协议关闭；zstd 配置校验采用运行时 unknown-size 流式 workspace 公式；服务端并发上限校验 Semaphore::MAX_PERMITS；IPC 控制路由加锁消除 early-error/pending/current 竞态、保留未来通道控制、fresh slot 保留拒绝 STATUS、early 控制错误优先于资源/路由检查；无归属 reset 改连接级协议错误、静默移除记录取消历史；IPC per-call 已提交帧 pre-send 判定、本地编码/selector 标记与发送重试观察 FIN/peer-gone；Mux reset/abort_response 去重与集中 reset 映射；stream open 在 open_lock 外预取 writer permit；ext RateLimiter std 时间线确定性、单调发送令牌、RetryBudget 舍入修正；cleanup throttle 100 ms；配置注释/文档/测试与 CI 压缩 feature 矩阵同步。对应 DESIGN v1.31。
 
 
 本文档为需求基线。需求变更须同步更新 README 与验收标准；实现与文档不一致时，应先修订文档并说明理由。

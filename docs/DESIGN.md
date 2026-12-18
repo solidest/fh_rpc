@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档名称 | fh_rpc 详细设计文档 |
-| 对应需求 | [`docs/PRD.md`](PRD.md) v1.31 |
-| 文档版本 | v1.30 |
+| 对应需求 | [`docs/PRD.md`](PRD.md) v1.32 |
+| 文档版本 | v1.31 |
 | 状态 | 已实现同步 |
 | 日期 | 2026-12-18 |
 | 关联文档 | `README.md`、`docs/PRD.md`、`CHANGELOG.md` |
@@ -44,6 +44,7 @@
 | v1.28 | 2026-12-18 | 第八轮全量评审 25 项整改同步：解压计划/预算区分 workspace 与声明输出并纳入 zstd `DCtx`+流式块窗口，读任务按连接内存预算门控防止解压输出与线上窗口叠加；zstd 严格单帧遍历与结构化错误分类、gzip 严格单 member/尾随检查、16 KiB 分块几何扩容；响应流 PREAMBLE 前 RESET 仅隔离该流；IPC 关闭/代际/slot 复用与陈旧后端隔离、未知控制版本错误优先级、拒绝等待队列不丢弃、预编码批量容忍 early FIN、本地取消不清空端点池、一元响应最多一条 MESSAGE；Mux 大帧批量流式分批不预分配无界帧向量、非幂等 fast-write pre-send 标记、OutlierEjection 令牌转发与有界墓碑；流式 `wait_for_ready` 仅重试 pre-send、宏显式拒绝方法级泛型；恢复弃用 `reset_code_for_status` 兼容 API；`fh_rpc_ext` 非单调窗口清理、tokio 虚拟时钟限流、在途 future drop 中性、准入失败退还速率令牌；PREAMBLE 流内帧头 flags 归零与错误码统一；文档/覆盖率/测试去竞态与确定性改造；对应 PRD v1.29。 |
 | v1.29 | 2026-12-18 | 第九轮全量评审 19 项整改同步：读预算门控按实际占用字节与单帧 Mux 头余量计算并限制单次读取，消除 64 KiB 最小窗口满窗口帧死锁与容量 head-of-line 阻塞；入站内存校验改为真实流缓冲/读缓冲/在途 inflight，不再把 pending credit 重复计为 live wire；gzip 采用零分配头解析（跳过 FEXTRA/FNAME/FCOMMENT，校验 FHCRC/CRC32/ISIZE）与 48 KiB decoder workspace，zstd 运行时 workspace 计入 DCtx sizeof + 流缓冲，64 KiB 最小窗口对 zstd 明确返回 ResourceExhausted；解压 session 动态读取当前线上占用，wire_floor 不再冻结；响应流 PREAMBLE 跨 assembler/recv_buf 分段提取 call_id、无 PREAMBLE RESET 隔离唤醒等待者、迟到/已取消 method_name 前导不再关闭共享连接；非幂等/流式 fallback 与 send 路径按未发送数据标记 pre-send；OutlierEjection 映射内外层 token 支持嵌套组合；多批次发送按批提交 CreditGuard 并回退未发送余额；初始流打开批量超阈值走 fallback/有界批次不物化巨量帧向量；IPC未知控制版本错误优先、有界拒绝队列固定 worker+去重+关闭响应、终态 STATUS 发布前退休请求读取、控制队列满唤醒信用等待者、服务端读取循环检查槽位关闭；非法 stream_id 1/低于 peer_base 拒绝；Deadline 分支去除重复 abort；ext 时钟域/精度/上界/chronological consecutive/Cancelled 零分配/pre-send 速率令牌退还；宏拒绝 impl Trait 与 trait 类型泛型；测试代理同步决策与事件等待、API 快照纳入 deprecation/attrs、文档与变更记录同步。对应 PRD v1.30。 |
 | v1.30 | 2026-12-18 | 第十轮全量评审 19 项整改同步：压缩读门控为控制帧载荷预留 8 字节（总 22 字节余量）、解压预算按状态锁内 inflight+wire 原子预留且已交付解压消息不占预算；压缩配置校验要求 `conn_recv_window >= 2×stream_recv_window+workspace`；响应流前导前 reset 仅隔离最旧挂起调用并记录取消历史、请求流随关联失败 reset；pre-send 持久 sent 标志/缺失流保守判定、IPC credit/send 失败标记；压缩批量不预分配未压缩容量、大帧打开释放全局 open_lock 后再等信用/写完成；迟到/错误响应前导单次 reset、STATUS 失败按真实错误映射 reset 且跳过已 reset 流、Deadline abort 去重；IPC 客户端 early_error/early 控制暂存、控制错误优先于中断、finish_send 终态检查、服务端 early 控制错误应用且拒绝池快速探测双订阅者/接受循环非阻塞；resolver 等待可被关闭中断且关闭后不写缓存；流式传输选择失败纳入健康/LB 记账；ext 统一暂停虚拟时钟、在途 drop 不退速率令牌、pre-send 退款判定、断路器独立连续失败样本与事件时间冷却、RetryBudget epsilon 一致；宏拒绝生命周期泛型 trait；恢复 ProtoError 兼容变体；API 快照去除 span；测试去真实等待与墙钟断言。对应 PRD v1.31。
+| v1.31 | 2026-12-18 | 第十一轮全量评审 13 项整改同步：压缩读门控改为按帧分类的原子数据预留（数据载荷受 conn_recv_window 约束，头/控制载荷使用固定 22 字节 slack 且不借给数据），数据准入超预算改为流级拒绝/背压而非关闭共享连接，超窗 STREAM_DATA 由头部 precheck 立即协议关闭；配置校验按运行时未知大小 zstd 流式 workspace 公式计算压缩最小连接窗口；服务端并发上限校验 Semaphore::MAX_PERMITS；IPC 控制路由锁消除 server/client early-error/pending/current 竞态、保留未来通道控制、fresh slot 不丢弃拒绝 STATUS、early 控制错误优先于 shutdown/并发/限流/路由/响应前导；响应流未归属 reset 作为连接级协议错误、静默移除记录取消历史；IPC 请求帧 per-call 提交状态判定 pre-send、本地编码/selector 标记、发送重试观察 early FIN/peer-gone；MuxStream reset/abort_response 去重、reset_request_stream 使用集中映射、流式 finish 失败 reset 请求流；stream open 在 open_lock 外预取 writer permit 避免满队列阻塞其他打开；ext RateLimiter 统一 std Instant 时间线、在途发送单调消耗速率令牌、RetryBudget 小量补充不归零且不超 max；dead-node cleanup throttle 修正 100 ms；修复配置注释/文档/测试与 CI 压缩 feature 矩阵。对应 PRD v1.32。
 
 ---
 
@@ -344,6 +345,7 @@ pub enum Origin {
 - 入参为 `RequestStream<Req>`、无 `tx` → ClientStream；
 - 两者都有 → Bidi。
 - 所有出现的 `Req`/`Resp` 必须是具体消息类型（可带生命周期参数，如 `Doc<'a>`），且分别满足 `Decode`/`Encode`（及 `ServerMessage`/`DecodeOwned`）约束；泛型参数缺失（直接写 `ResponseSink`/`RequestStream`）为编译错误。
+- 宏阴性契约：服务 trait 不允许任何泛型参数（生命周期、类型、常量泛型一律编译错误），方法不允许类型/常量泛型，输入与返回位置均不允许 `impl Trait`；对应 trybuild 反例覆盖生命周期泛型 trait、类型/常量泛型 trait、方法泛型及 `impl Trait` 参数/返回。
 - 实现说明：`RequestStream<Req>` 为流式请求接收端，`next()` 返回 `Option<Result<Req, RpcError>>`。由于安全 Rust 无法让返回的借用视图指向 `&mut self` 内部缓冲，流式请求的 `Doc<'a>` 消息由拥有缓冲（`fh_data::decode_owned`）解码为 `Doc<'static>` 并协变为请求生命周期；非流式请求及响应侧 `DocBuf` 仍保持零拷贝（持有 `Bytes` 切片或 iceoryx2 共享内存样本，经 `as_doc()` 访问）。
 
 ### 4.2 宏的输入与展开
@@ -384,7 +386,7 @@ pub trait DeviceControl {
    }
    ```
 
-   输入位置的每个 `'_` 独立展开为新的生命周期参数（合成生命周期先于类型/常量泛型插入）；输出位置 `'_` 仅在输入类型实际使用的生命周期恰好一个时复用该生命周期，否则各自新建。方法声明的但未出现在输入中的显式生命周期不影响输出 elision。接收者 `&self` 不与方法生命周期绑定，也不额外附加 `+ 'a` 约束。用户实现仍写 `async fn`（与 RPITIT 兼容），多 `'_` 输入的实现需分别命名生命周期（如 `status_stream<'a, 'b>`）。
+   输入位置的每个 `'_` 独立展开为新的生命周期参数（合成生命周期先于类型/常量泛型插入）；输出位置 `'_` 仅在输入类型实际使用的生命周期恰好一个时复用该生命周期，否则各自新建。方法声明的但未出现在输入中的显式生命周期不影响输出 elision。接收者 `&self` 不与方法生命周期绑定，也不额外附加 `+ 'a` 约束。用户实现仍写 `async fn`（与 RPITIT 兼容），多 `'_` 输入的实现需分别命名生命周期（如 `status_stream<'a, 'b>`）。宏不接受 trait 级生命周期/类型/常量泛型、方法级类型/常量泛型和参数/返回位置 `impl Trait`（均为编译错误）。
 
 2. **客户端 Stub**：
 
@@ -931,7 +933,7 @@ CONTROL 载荷：控制消息 { kind: u8 (OPEN/ACCEPT/CANCEL/STOP_SENDING/FIN/CL
 - **帧格式**：流内帧头 `flags` 的 `0x01` 位表示 MESSAGE/STATUS 载荷已压缩；PREAMBLE、PONG、多路复用控制帧不受影响；每帧仍按压缩后线上长度计入流/连接窗口信用与 64 KiB MuxFrame 分片。
 - **阈值与选择**：仅当 MESSAGE/STATUS 载荷长度 ≥ `compression.threshold`（默认 1024 字节）且压缩后严格变小时才置位压缩标记，否则发送原样载荷。
 - **协议版本**：压缩能力位要求 `PROTOCOL_VERSION=2`；v1 对端收到版本 2 时按 `version_unsupported` 显式拒绝，不会把能力位误判为协议错误或静默降级。IPC 无压缩协商，收到 `FRAME_FLAG_COMPRESSED` 的 MESSAGE/STATUS 按协议错误处理。
-- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流）。解压计划先根据帧头计算解码器 workspace 与实际/声明的输出规模，向连接级接收内存预算 `conn_recv_window` 预留压缩输入、workspace 与几何增长的输出容量（16 KiB 精确块按几何扩容避免 O(N²) 反复重分配），解压会话结束时释放解压预留，已交付解压消息与未压缩消息一样由调用方持有，不再占用连接解压预算（避免持有首条消息阻塞后续 STATUS/帧）；活跃解压仍按在途预留原子计入；预留按当前真实线上占用（流接收缓冲 + 读缓冲实际占用）动态校验并计入全部在途解压预留，入站 `STREAM_DATA` 按真实流接收缓冲 payload 与 inflight 判定，不把未到达半窗口阈值的已消费 pending credit 当作 live wire（未解析读缓冲由读门控按实际占用计入）。连接读任务按实际占用字节、单帧 Mux 头（14 字节）与最大控制帧载荷（8 字节）余量原子预留并按预算限制单次读取字节数，不把读缓冲容量计入窗口门槛，因此满窗口数据帧与带载荷控制帧（如 WINDOW_UPDATE/GOAWAY）均可读入，不会因容量余量造成死锁或 head-of-line 阻塞。输出同时受流接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`。zstd 严格校验单个完整帧（拒绝尾随字节/串联帧/保留头位/保留块类型，声明内容大小时一次性解码并校验长度，未知内容大小时流式解码；workspace 计入运行时 `DCtx`（`ZSTD_sizeof_DCtx`，含内嵌 lit/熵表缓冲，>64 KiB）及流式 inBuff/outBuff 的 `window + 3×min(window,128 KiB)` 块缓冲），解码设置 `WindowLogMax`，窗口超限仅按结构化 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge` → `ResourceExhausted`（其他参数错误不误归类）；编码窗口绑定输入规模（10..=27，最大 128 MiB）。压缩启用时配置校验要求 `conn_recv_window >= 2 × stream_recv_window + decoder workspace`（gzip 48 KiB、zstd 保守 128 KiB），确保满流窗口输入、解压输出与 workspace 可同时容纳，拒绝无法解码正常满窗口帧的窗口组合；未知内容大小流式帧或同连接其他流占用预算时仍可能返回 `ResourceExhausted`。gzip 自行解析 header（零堆分配跳过 FEXTRA/FNAME/FCOMMENT、校验保留位与 FHCRC）、校验 CRC32/ISIZE 并拒绝截断/多 member/尾随垃圾，workspace 保守计 48 KiB（覆盖 flate2 rust backend >42,368 字节解码状态）。所有路径零 panic、受检长度。
+- **错误与上限**：压缩错误返回 `Internal`；收到压缩帧但本连接未协商压缩、非载荷帧带压缩位、解压失败返回明确错误；解压采用受限读取并在连接状态锁之外执行（避免阻塞同连接其他流）。解压计划先根据帧头计算解码器 workspace 与实际/声明的输出规模，向连接级接收内存预算 `conn_recv_window` 预留压缩输入、workspace 与几何增长的输出容量（16 KiB 精确块按几何扩容避免 O(N²) 反复重分配），解压会话结束时释放解压预留，已交付解压消息与未压缩消息一样由调用方持有，不再占用连接解压预算（避免持有首条消息阻塞后续 STATUS/帧）；活跃解压仍按在途预留原子计入；预留按当前真实线上占用（流接收缓冲 + 读缓冲实际占用）动态校验并计入全部在途解压预留，入站 `STREAM_DATA` 按真实流接收缓冲 payload 与 inflight 判定，不把未到达半窗口阈值的已消费 pending credit 当作 live wire（未解析读缓冲由读门控按实际占用计入）。连接读任务按实际占用字节、单帧 Mux 头（14 字节）与最大控制帧载荷（8 字节）余量原子预留并按预算限制单次读取字节数，不把读缓冲容量计入窗口门槛，因此满窗口数据帧与带载荷控制帧（如 WINDOW_UPDATE/GOAWAY）均可读入，不会因容量余量造成死锁或 head-of-line 阻塞。输出同时受流接收窗口、`max_message_size`/`STATUS` 上限约束，超限或预算不足返回 `ResourceExhausted`。zstd 严格校验单个完整帧（拒绝尾随字节/串联帧/保留头位/保留块类型，声明内容大小时一次性解码并校验长度，未知内容大小时流式解码；workspace 计入运行时 `DCtx`（`ZSTD_sizeof_DCtx`，含内嵌 lit/熵表缓冲，>64 KiB）及流式 inBuff/outBuff 的 `window + 3×min(window,128 KiB)` 块缓冲），解码设置 `WindowLogMax`，窗口超限仅按结构化 `ZSTD_error_frameParameter_windowTooLarge` 归类 `TooLarge` → `ResourceExhausted`（其他参数错误不误归类）；编码窗口绑定输入规模（10..=27，最大 128 MiB）。压缩启用时配置校验要求 `conn_recv_window >= 2 × stream_recv_window + max_decompression_workspace(max_output)`（max_output = `stream_recv_window - 6`）：gzip 固定 48 KiB；zstd 按运行时流式 workspace 上界 `DCtx + W + 3 × min(W,128 KiB) + 256`（W = 由 max_output 推导的 `WindowLogMax` 窗口字节数，覆盖 unknown-content-size 流式帧）计算，确保满流窗口输入、解压输出与最坏合法 workspace 可同时容纳，拒绝无法解码正常帧的窗口组合；未知内容大小流式帧或同连接其他流占用预算时仍可能返回 `ResourceExhausted`。gzip 自行解析 header（零堆分配跳过 FEXTRA/FNAME/FCOMMENT、校验保留位与 FHCRC）、校验 CRC32/ISIZE 并拒绝截断/多 member/尾随垃圾，workspace 保守计 48 KiB（覆盖 flate2 rust backend >42,368 字节解码状态）。所有路径零 panic、受检长度。
 - **基准结论**：`examples/compression_probe.rs` 记录可压缩载荷的压缩比、编解码 CPU 代价与跨主机收益评估（见 `BENCHMARKS.md §4.6`）；默认关闭避免回环/同主机 CPU 放大。
 
 ## 7. 端点、连接与调用运行时
@@ -1118,7 +1120,7 @@ pub struct HealthCheckConfig {
 | 字段 | 默认值 | 允许范围 |
 |---|---|---|
 | `stream_recv_window` | 256 KiB | 1 KiB ..= 1 GiB |
-| `conn_recv_window` | 4 MiB | 64 KiB ..= `u32::MAX` |
+| `conn_recv_window` | 4 MiB | 64 KiB ..= `u32::MAX`；启用压缩时还需 `>= 2 × stream_recv_window + 最大解码 workspace`（gzip 48 KiB；zstd 按运行时流式 workspace 公式含 unknown-content-size 帧，见 6.11/10.6） |
 | `max_incoming_streams` | 256 | 1 ..= 65535 |
 | `max_mux_frame_payload` | 16 KiB | 1 ..= 64 KiB |
 | `keepalive_timeout` | 10s | > 0 |
@@ -1351,7 +1353,7 @@ struct EndpointEntry {
 
 ### 10.6 可选压缩配置
 
-`MuxConfig::compression: CompressionConfig { enabled, algorithm(Gzip|Zstd), threshold }`，默认 `{ enabled:false, Gzip, 1024 }`；启用算法必须对应编译 feature，且 `conn_recv_window >= 2 × stream_recv_window + workspace`（gzip 48 KiB、zstd 保守 128 KiB），否则配置校验报错。压缩仅用于 TCP 连接（IPC 默认不启用），协商、阈值、错误与上限见 6.11。
+`MuxConfig::compression: CompressionConfig { enabled, algorithm(Gzip|Zstd), threshold }`，默认 `{ enabled:false, Gzip, 1024 }`；启用算法必须对应编译 feature，且 `conn_recv_window >= 2 × stream_recv_window + max_decompression_workspace(stream_recv_window - 6)`（gzip 48 KiB；zstd 运行时流式 workspace 公式含 unknown-size 窗口），否则配置校验报错。压缩仅用于 TCP 连接（IPC 默认不启用），协商、阈值、错误与上限见 6.11。
 
 ## 11. 可观测性设计
 
@@ -1486,7 +1488,7 @@ struct EndpointEntry {
 | 集成测试（回环 TCP + 同主机真实 iceoryx2 IPC） | **双传输语义等价矩阵**：四种调用模式、空/多消息、背压阻塞与不丢消息、提前结束、取消感知、超时传播、状态码/详情、panic 兜底、tracing 关联在 TCP 与 IPC 下分别通过；TCP 额外覆盖连接窗口未耗尽/耗尽、重置信用回收、前导拒绝原因、重连退避；IPC 额外覆盖通道隔离（慢调用不阻塞其他调用）、通道池上限、进程/服务退出清理；**自动选择端到端**（同主机默认选 IPC、显式 Tcp 走回环 TCP、IPC 不可用回退或报错、跨主机判定走 TCP） | AC-02/05/06/07/08/13 |
 | 模糊测试 | 解码入口 fuzz + 位翻转测试 | AC-11 |
 | 分配计数测试 | `tests/decode_alloc.rs` 使用独立审查的计数 `GlobalAlloc` 直接断言 `Decode`/`DecodeOwned` 热路径分配次数与载荷零拷贝区间（标量 i64 0、String 1、典型小对象 `Doc` 2、`DocBuf::decode_owned` 3 次校验表分配） | AC-03 |
-| 宏编译失败反例 | `tests/macro_compile_fail.rs` + `tests/ui/*.rs`（trybuild）覆盖缺失 `RequestStream`/`ResponseSink` 泛型、非法返回类型、非法属性与保留 `__fh_rpc/` 路由名 | AC-01 |
+| 宏编译失败反例 | `tests/macro_compile_fail.rs` + `tests/ui/*.rs`（trybuild）覆盖缺失 `RequestStream`/`ResponseSink` 泛型、非法返回类型、非法属性、保留 `__fh_rpc/` 路由名、trait 生命周期/类型/常量泛型、方法泛型及参数/返回位置 `impl Trait` | AC-01 |
 | 基准 | 第 12.4 节基准脚本 | AC-09 |
 | 文档一致性检查 | 公共 API 无元数据/拦截器/安全机制接口的编译期断言（`compile_fail` doctest 或 API 快照） | AC-10/12 |
 

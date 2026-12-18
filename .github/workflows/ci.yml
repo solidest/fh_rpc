@@ -44,6 +44,10 @@ jobs:
         run: cargo test --no-default-features --features ipc
       - name: Test (serde-adapter without default features)
         run: cargo test --no-default-features --features serde-adapter
+      - name: Test (compression-gzip only)
+        run: cargo test --no-default-features --features compression-gzip
+      - name: Test (compression-zstd only)
+        run: cargo test --no-default-features --features compression-zstd
       - name: Test optional extension crates (fh_rpc_ext, fh_rpc_typed)
         run: |
           cargo test --manifest-path fh_rpc_ext/Cargo.toml

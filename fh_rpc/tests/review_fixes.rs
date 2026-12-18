@@ -1173,7 +1173,7 @@ async fn response_stream_reset_before_preamble_consumption_isolates_and_wakes_ca
 }
 
 #[tokio::test]
-async fn response_stream_reset_without_preamble_wakes_pending_caller_isolated() {
+async fn response_stream_reset_without_preamble_is_connection_protocol_error() {
     use fh_rpc::mux::{
         ConnectionPreface, MuxFrame, MuxFrameHeader, StreamKind, MUX_FRAME_HEADER_LEN, PREFACE_LEN,
     };
@@ -1207,8 +1207,9 @@ async fn response_stream_reset_without_preamble_wakes_pending_caller_isolated() 
                 }
             }
             // Open a Uni response stream and reset it immediately without any
-            // PREAMBLE; the shared connection must stay open and the pending
-            // caller must not hang without a deadline.
+            // PREAMBLE. Such an unattributable reset is a connection-level
+            // protocol error (no call_id guess); pending callers must be woken
+            // rather than left hanging.
             let mut wire = Vec::new();
             wire.extend_from_slice(
                 &MuxFrame::StreamOpen {
@@ -1249,19 +1250,11 @@ async fn response_stream_reset_without_preamble_wakes_pending_caller_isolated() 
         .await
         .expect("reset without preamble left pending call hanging");
         let err = result.err().expect("stream reset must fail the call");
-        assert_eq!(err.code(), StatusCode::Cancelled);
-        // Follow-up call still reaches the open raw server connection.
-        let follow = tokio::time::timeout(
-            Duration::from_secs(3),
-            stub.stream_ok_with(CallOptions::deadline(Duration::from_millis(150)), 2),
-        )
-        .await
-        .expect("follow-up call hung");
-        let follow_err = match follow {
-            Ok(_) => panic!("follow-up stream unexpectedly succeeded"),
-            Err(e) => e,
-        };
-        assert_eq!(follow_err.code(), StatusCode::DeadlineExceeded);
+        assert_eq!(err.code(), StatusCode::Internal);
+        assert_eq!(err.origin(), fh_rpc::Origin::Transport);
+        assert!(err
+            .message()
+            .is_some_and(|m| m.contains("reset before preamble")));
         client.close().await;
         server_task.abort();
     })

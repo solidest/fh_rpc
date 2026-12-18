@@ -42,6 +42,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Idle threshold before a cached free slot triggers dead-node cleanup; hot
 /// consecutive calls reuse slots without paying the cleanup scan cost.
 const CLEANUP_IDLE_NS: u64 = 25_000_000;
+/// Minimum interval between dead-node cleanup scans (100 ms).
+const CLEANUP_THROTTLE_NS: u64 = 100_000_000;
 
 #[cfg(test)]
 static TEST_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +63,7 @@ pub(crate) struct IpcClientRuntime {
     inbox_pubs: Mutex<HashMap<EndpointKey, Arc<IpcPublisher>>>,
     ns_cache: Mutex<HashMap<EndpointKey, Option<IpAddr>>>,
     created_at: Instant,
-    last_cleanup_ms: AtomicU64,
+    last_cleanup_ns: AtomicU64,
 }
 
 impl IpcClientRuntime {
@@ -92,7 +94,7 @@ impl IpcClientRuntime {
             inbox_pubs: Mutex::new(HashMap::new()),
             ns_cache: Mutex::new(HashMap::new()),
             created_at: Instant::now(),
-            last_cleanup_ms: AtomicU64::new(u64::MAX),
+            last_cleanup_ns: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -214,16 +216,16 @@ impl IpcClientRuntime {
     /// empty checkout or discarding dead/expired slots) so parallel slot
     /// creation does not repeatedly pay the dead-node scan cost.
     fn cleanup_dead_nodes_throttled(&self, reuse: u64) {
-        let prev = self.last_cleanup_ms.load(Ordering::Acquire);
+        let prev = self.last_cleanup_ns.load(Ordering::Acquire);
         if prev == reuse {
             return;
         }
         let now = self.now_ns();
-        if prev != u64::MAX && now.saturating_sub(prev) < 100 {
+        if prev != u64::MAX && now.saturating_sub(prev) < CLEANUP_THROTTLE_NS {
             return;
         }
         if self
-            .last_cleanup_ms
+            .last_cleanup_ns
             .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -405,6 +407,9 @@ struct ClientSlotCore {
     /// Sticky control-envelope protocol error (packed code+1; u64::MAX = none).
     early_error: AtomicU64,
     notify: tokio::sync::Notify,
+    /// Serializes control routing against `current` installation and
+    /// pending-control draining (prevents lost early controls).
+    routing: Mutex<()>,
 }
 
 pub(crate) struct IpcClientSlot {
@@ -435,11 +440,35 @@ pub(crate) struct IpcClientResources {
     pub(crate) _slot_permit: Option<ChannelSlot>,
     pub(crate) resp_seen_publisher: AtomicBool,
     pub(crate) reusable: AtomicBool,
+    /// True once at least one request frame (including PREAMBLE) has been
+    /// accepted by the IPC transport for this call. Later failures must not
+    /// be reported as pre-send because the peer may already process the call.
+    request_committed: AtomicBool,
 }
 
 impl IpcClientResources {
     pub(crate) fn max_env_payload(&self) -> usize {
         self.slot.core.sample_payload_limit.saturating_add(6)
+    }
+
+    fn mark_uncommitted(&self, err: RpcError) -> RpcError {
+        if !self.request_committed.load(Ordering::Acquire) {
+            err.mark_pre_send()
+        } else {
+            err
+        }
+    }
+
+    fn mark_request_committed(&self) {
+        self.request_committed.store(true, Ordering::Release);
+    }
+
+    fn send_cancelled(&self) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        let ctl = self.ctl_state();
+        ctl.is_remote_fin() || ctl.is_peer_gone() || ctl.error().is_some()
     }
 
     pub(crate) fn req_pub(&self) -> &IpcPublisher {
@@ -564,17 +593,19 @@ impl IpcClientResources {
             }
             if self.is_closed() {
                 self.mark_unusable();
-                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                    .with_message("client is closed")
-                    .mark_pre_send();
+                let err = self.mark_uncommitted(
+                    RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("client is closed"),
+                );
                 state.finish_err(&err);
                 return Err(err);
             }
             if self.ctl_state.is_peer_gone() {
                 self.mark_unusable();
-                let err = RpcError::new(StatusCode::Unavailable, Origin::Transport)
-                    .with_message("IPC peer disappeared")
-                    .mark_pre_send();
+                let err = self.mark_uncommitted(
+                    RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                        .with_message("IPC peer disappeared"),
+                );
                 state.finish_err(&err);
                 return Err(err);
             }
@@ -609,6 +640,7 @@ impl IpcClientResources {
                         return Err(err);
                     }
                     if let Some(err) = ctl {
+                        let err = self.mark_uncommitted(err);
                         state.apply_interrupt(&err);
                         return Err(err);
                     }
@@ -671,7 +703,10 @@ impl IpcClientResources {
 
 impl Drop for IpcClientResources {
     fn drop(&mut self) {
-        *lock(&self.slot.core.current) = None;
+        {
+            let _routing = lock(&self.slot.core.routing);
+            *lock(&self.slot.core.current) = None;
+        }
         self.ctl_state.notify_waiters();
         if self.reusable.load(Ordering::Acquire) {
             self.runtime
@@ -828,6 +863,7 @@ async fn create_slot(
         pending_controls: Mutex::new(VecDeque::new()),
         early_error: AtomicU64::new(u64::MAX),
         notify: tokio::sync::Notify::new(),
+        routing: Mutex::new(()),
     });
     let control_task = {
         let core = Arc::clone(&core);
@@ -868,9 +904,12 @@ pub(crate) async fn setup_channel(
             .with_message("IPC max concurrent channels reached")
     })?;
     let slot = loop {
-        let candidate = match runtime.checkout_slot(endpoint) {
-            Some(slot) => slot,
-            None => create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
+        let (candidate, reused) = match runtime.checkout_slot(endpoint) {
+            Some(slot) => (slot, true),
+            None => (
+                create_slot(runtime, cfg, endpoint, ns_ip, call_id).await?,
+                false,
+            ),
         };
         let early = candidate.core.early_error.load(Ordering::Acquire);
         if early != u64::MAX {
@@ -878,27 +917,36 @@ pub(crate) async fn setup_channel(
             candidate.core.notify.notify_waiters();
             return Err(RpcError::from_reset_code((early - 1) as u32));
         }
-        // Drain stale data samples left from a previous call on this slot. A
-        // sample arriving after the previous call's terminal STATUS is a
-        // protocol violation; retire that slot instead of misattributing the
-        // stale frame to (or failing) the next call.
-        let mut had_stale = false;
-        while let Ok(Some(_)) = candidate.core.resp_sub.receive() {
-            had_stale = true;
+        if reused {
+            // Drain stale data samples left from a previous call on this slot.
+            // A sample arriving after the previous call's terminal STATUS is a
+            // protocol violation; retire that slot instead of misattributing
+            // the stale frame to (or failing) the next call.
+            let mut had_stale = false;
+            while let Ok(Some(_)) = candidate.core.resp_sub.receive() {
+                had_stale = true;
+            }
+            let previous_terminated = candidate
+                .core
+                .status_terminated
+                .swap(false, Ordering::AcqRel);
+            if had_stale && previous_terminated {
+                candidate.core.closed.store(true, Ordering::Release);
+                candidate.core.notify.notify_waiters();
+                continue;
+            }
+            candidate
+                .core
+                .status_terminated
+                .store(false, Ordering::Release);
+        } else {
+            // Fresh slot: a rejection STATUS/FIN may already be queued before
+            // setup finishes. Never drain it as stale; surface it to the call.
+            candidate
+                .core
+                .status_terminated
+                .store(false, Ordering::Release);
         }
-        let previous_terminated = candidate
-            .core
-            .status_terminated
-            .swap(false, Ordering::AcqRel);
-        if had_stale && previous_terminated {
-            candidate.core.closed.store(true, Ordering::Release);
-            candidate.core.notify.notify_waiters();
-            continue;
-        }
-        candidate
-            .core
-            .status_terminated
-            .store(false, Ordering::Release);
         break candidate;
     };
     if runtime.closed.load(Ordering::Acquire) {
@@ -920,6 +968,7 @@ pub(crate) async fn setup_channel(
         _slot_permit: Some(permit),
         resp_seen_publisher: AtomicBool::new(false),
         reusable: AtomicBool::new(true),
+        request_committed: AtomicBool::new(false),
     });
     // Register with the runtime under the active lock, rejecting the call if
     // close_all raced with setup. This prevents a resource created just before
@@ -942,34 +991,39 @@ pub(crate) async fn setup_channel(
             RpcError::new(StatusCode::Unavailable, Origin::Local).with_message("client is closed")
         );
     }
-    *lock(&resources.slot.core.current) = Some(Arc::downgrade(&resources));
-    resources.slot.core.notify.notify_waiters();
-    // Surface a control-envelope error observed before setup finished and
-    // flush any early control messages matching this channel.
-    let early = resources
-        .slot
-        .core
-        .early_error
-        .swap(u64::MAX, Ordering::AcqRel);
-    if early != u64::MAX {
-        resources.ctl_state.set_error((early - 1) as u32);
-    }
-    let early_msgs: Vec<ControlMessage> = {
-        let mut pending = lock(&resources.slot.core.pending_controls);
-        let mut keep = VecDeque::new();
-        let mut matched = Vec::new();
-        while let Some((cid, msg)) = pending.pop_front() {
-            if cid == resources.channel_id {
-                matched.push(msg);
-            } else {
-                keep.push_back((cid, msg));
-            }
+    {
+        let _routing = lock(&resources.slot.core.routing);
+        *lock(&resources.slot.core.current) = Some(Arc::downgrade(&resources));
+        resources.slot.core.notify.notify_waiters();
+        // Surface a control-envelope error observed before setup finished and
+        // flush any early control messages matching this channel. Hold the
+        // routing lock across install + drain so the control loop cannot check
+        // `current` before installation and then push after the drain.
+        let early = resources
+            .slot
+            .core
+            .early_error
+            .swap(u64::MAX, Ordering::AcqRel);
+        if early != u64::MAX {
+            resources.ctl_state.set_error((early - 1) as u32);
         }
-        *pending = keep;
-        matched
-    };
-    for msg in &early_msgs {
-        apply_client_control(&resources, msg);
+        let early_msgs: Vec<ControlMessage> = {
+            let mut pending = lock(&resources.slot.core.pending_controls);
+            let mut keep = VecDeque::new();
+            let mut matched = Vec::new();
+            while let Some((cid, msg)) = pending.pop_front() {
+                if cid == resources.channel_id {
+                    matched.push(msg);
+                } else {
+                    keep.push_back((cid, msg));
+                }
+            }
+            *pending = keep;
+            matched
+        };
+        for msg in &early_msgs {
+            apply_client_control(&resources, msg);
+        }
     }
     Ok(resources)
 }
@@ -1033,20 +1087,24 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
                     Err(super::EnvelopeError::UnsupportedVersion(_)) => {
-                        let _ = core.early_error.compare_exchange(
-                            u64::MAX,
-                            u64::from(crate::proto::reset_code::UNIMPLEMENTED) + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        if let Some(control) = {
+                        let _routing = lock(&core.routing);
+                        let control = {
                             let guard = lock(&core.current);
                             guard.as_ref().and_then(Weak::upgrade)
-                        } {
+                        };
+                        if let Some(control) = control {
                             control
                                 .ctl_state
                                 .set_error(crate::proto::reset_code::UNIMPLEMENTED);
+                        } else {
+                            let _ = core.early_error.compare_exchange(
+                                u64::MAX,
+                                u64::from(crate::proto::reset_code::UNIMPLEMENTED) + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
                         }
+                        drop(_routing);
                         core.closed.store(true, Ordering::Release);
                         core.notify.notify_waiters();
                         return;
@@ -1068,21 +1126,33 @@ async fn client_control_loop(core: Arc<ClientSlotCore>) {
                     }
                 };
                 let control = {
-                    let guard = lock(&core.current);
-                    guard.as_ref().and_then(Weak::upgrade)
-                };
-                if let Some(control) = control.filter(|c| c.channel_id == channel_id) {
-                    apply_client_control(&control, &msg);
-                } else {
-                    // Early control sample (slot setup has not installed
-                    // `current` yet) or stale mismatched channel; stash it
-                    // boundedly instead of dropping FIN/CANCEL/CREDIT.
-                    let mut pending = lock(&core.pending_controls);
-                    if pending.len() >= 64 {
-                        pending.pop_front();
+                    let _routing = lock(&core.routing);
+                    let control = {
+                        let guard = lock(&core.current);
+                        guard.as_ref().and_then(Weak::upgrade)
+                    };
+                    let applied = match control.as_ref() {
+                        Some(c) if c.channel_id == channel_id => {
+                            apply_client_control(c, &msg);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !applied {
+                        // Early control sample (slot setup has not installed
+                        // `current` yet) or stale mismatched channel; stash it
+                        // boundedly instead of dropping FIN/CANCEL/CREDIT.
+                        let mut pending = lock(&core.pending_controls);
+                        if pending.len() >= 64 {
+                            pending.pop_front();
+                        }
+                        pending.push_back((channel_id, msg));
                     }
-                    pending.push_back((channel_id, msg));
-                }
+                    control
+                };
+                // Drop the upgraded resources Arc only after `routing` has
+                // been released: IpcClientResources::drop also takes routing.
+                drop(control);
             }
             Ok(None) => {
                 let pubs = core.s2c_factory.dynamic_config().number_of_publishers();
@@ -1168,10 +1238,14 @@ impl IpcRequestWriter {
             self.state.finish_err(&err);
             return Err(err);
         }
-        self.state.check_interrupt()?;
+        if let Err(err) = self.state.check_interrupt_raw() {
+            let err = self.resources.mark_uncommitted(err);
+            self.state.apply_interrupt(&err);
+            return Err(err);
+        }
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
-        let cancel = || self.resources.is_closed();
+        let cancel = || self.resources.send_cancelled();
         let send = send_stream_frame_bytes_with_cancel(
             pub_,
             self.resources.channel_id,
@@ -1195,21 +1269,10 @@ impl IpcRequestWriter {
         match outcome {
             Ok(Ok(())) => {
                 permit.forget();
+                self.resources.mark_request_committed();
                 Ok(())
             }
-            Ok(Err(e)) => {
-                if let Some(ctl_code) = self.resources.ctl_state.error() {
-                    let err = RpcError::from_reset_code(ctl_code);
-                    self.resources.fail_and_cancel(ctl_code);
-                    self.state.finish_err(&err);
-                    return Err(err);
-                }
-                self.resources.fail_and_cancel(reset_code::INTERNAL);
-                self.resources.invalidate_endpoint();
-                let err = e.to_rpc().mark_pre_send();
-                self.state.finish_err(&err);
-                Err(err)
-            }
+            Ok(Err(e)) => Err(self.finish_send_failure(e)),
             Err(interrupt_err) => {
                 if let Some(ctl_code) = self.resources.ctl_state.error() {
                     let err = RpcError::from_reset_code(ctl_code);
@@ -1218,6 +1281,7 @@ impl IpcRequestWriter {
                     return Err(err);
                 }
                 if let Some(err) = interrupt_err {
+                    let err = self.resources.mark_uncommitted(err);
                     self.state.apply_interrupt(&err);
                     return Err(err);
                 }
@@ -1227,6 +1291,37 @@ impl IpcRequestWriter {
                 Err(err)
             }
         }
+    }
+
+    fn finish_send_failure(&self, e: super::IpcSendError) -> RpcError {
+        if let Some(ctl_code) = self.resources.ctl_state.error() {
+            let err = RpcError::from_reset_code(ctl_code);
+            self.resources.fail_and_cancel(ctl_code);
+            self.state.finish_err(&err);
+            return err;
+        }
+        let ctl = self.resources.ctl_state();
+        if ctl.is_remote_fin() {
+            // Early response/rejection FIN: caller must observe the queued
+            // terminal STATUS instead of failing with Unavailable.
+            return RpcError::new(StatusCode::Cancelled, Origin::Transport)
+                .with_message("IPC request direction closed by peer");
+        }
+        if ctl.is_peer_gone() {
+            self.resources.mark_unusable();
+            self.resources.invalidate_endpoint();
+            let err = self.resources.mark_uncommitted(
+                RpcError::new(StatusCode::Unavailable, Origin::Transport)
+                    .with_message("IPC peer disappeared"),
+            );
+            self.state.finish_err(&err);
+            return err;
+        }
+        self.resources.fail_and_cancel(reset_code::INTERNAL);
+        self.resources.invalidate_endpoint();
+        let err = self.resources.mark_uncommitted(e.to_rpc());
+        self.state.finish_err(&err);
+        err
     }
 
     pub(crate) async fn send_message(&mut self, payload: Bytes) -> Result<(), RpcError> {
@@ -1242,30 +1337,35 @@ impl IpcRequestWriter {
             self.state.finish_err(&err);
             return Err(err);
         }
-        self.state.check_interrupt()?;
+        if let Err(err) = self.state.check_interrupt_raw() {
+            let err = self.resources.mark_uncommitted(err);
+            self.state.apply_interrupt(&err);
+            return Err(err);
+        }
         if payload.len() > self.resources.max_message_size() {
             self.resources
                 .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
-            let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request message exceeds max_message_size")
-                .mark_pre_send();
+            let err = self.resources.mark_uncommitted(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                    .with_message("request message exceeds max_message_size"),
+            );
             self.state.finish_err(&err);
             return Err(err);
         }
         if payload.len() > self.resources.sample_payload_limit() {
             self.resources
                 .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
-            let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request message exceeds ipc.sample_payload_limit")
-                .mark_pre_send();
+            let err = self.resources.mark_uncommitted(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                    .with_message("request message exceeds ipc.sample_payload_limit"),
+            );
             self.state.finish_err(&err);
             return Err(err);
         }
-        self.state.check_interrupt()?;
         let permit = self.resources.acquire_req_credit(&self.state).await?;
         let pub_ = self.resources.req_pub();
         let traced_len = payload.len();
-        let cancel = || self.resources.is_closed();
+        let cancel = || self.resources.send_cancelled();
         let send = send_stream_frame_parts_with_cancel(
             pub_,
             self.resources.channel_id,
@@ -1289,20 +1389,11 @@ impl IpcRequestWriter {
             ctl = &mut interrupt => Err(ctl),
         };
         match outcome {
-            Ok(Ok(())) => permit.forget(),
-            Ok(Err(e)) => {
-                if let Some(ctl_code) = self.resources.ctl_state.error() {
-                    let err = RpcError::from_reset_code(ctl_code);
-                    self.resources.fail_and_cancel(ctl_code);
-                    self.state.finish_err(&err);
-                    return Err(err);
-                }
-                self.resources.fail_and_cancel(reset_code::INTERNAL);
-                self.resources.invalidate_endpoint();
-                let err = e.to_rpc().mark_pre_send();
-                self.state.finish_err(&err);
-                return Err(err);
+            Ok(Ok(())) => {
+                permit.forget();
+                self.resources.mark_request_committed();
             }
+            Ok(Err(e)) => return Err(self.finish_send_failure(e)),
             Err(interrupt_err) => {
                 if let Some(ctl_code) = self.resources.ctl_state.error() {
                     let err = RpcError::from_reset_code(ctl_code);
@@ -1311,6 +1402,7 @@ impl IpcRequestWriter {
                     return Err(err);
                 }
                 if let Some(err) = interrupt_err {
+                    let err = self.resources.mark_uncommitted(err);
                     self.state.apply_interrupt(&err);
                     return Err(err);
                 }
@@ -1342,7 +1434,7 @@ impl IpcRequestWriter {
             route,
             trace_ctx.as_ref(),
         )
-        .map_err(call::proto_rpc)?;
+        .map_err(|e| call::proto_rpc(e).mark_pre_send())?;
         self.send_frame_bytes(&buf[..len]).await
     }
 
@@ -1360,9 +1452,10 @@ impl IpcRequestWriter {
             .len()
             .saturating_sub(crate::proto::STREAM_FRAME_HEADER_LEN);
         if payload_len > self.resources.sample_payload_limit() {
-            let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-                .with_message("request frame exceeds ipc.sample_payload_limit")
-                .mark_pre_send();
+            let err = self.resources.mark_uncommitted(
+                RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
+                    .with_message("request frame exceeds ipc.sample_payload_limit"),
+            );
             self.resources
                 .fail_and_cancel(reset_code::MESSAGE_TOO_LARGE);
             self.state.finish_err(&err);
@@ -1395,7 +1488,11 @@ impl IpcRequestWriter {
             self.state.finish_err(&err);
             return Err(err);
         }
-        self.state.check_interrupt()?;
+        if let Err(err) = self.state.check_interrupt_raw() {
+            let err = self.resources.mark_uncommitted(err);
+            self.state.apply_interrupt(&err);
+            return Err(err);
+        }
         let send = self.resources.send_control(ControlMessage::fin());
         tokio::pin!(send);
         let interrupt = async {
@@ -1417,6 +1514,7 @@ impl IpcRequestWriter {
                 if let Some(ctl_code) = self.resources.ctl_state.error() {
                     Err(RpcError::from_reset_code(ctl_code))
                 } else if let Some(err) = interrupt {
+                    let err = self.resources.mark_uncommitted(err);
                     self.state.apply_interrupt(&err);
                     Err(err)
                 } else {
@@ -1452,6 +1550,7 @@ impl IpcRequestWriter {
                 if e.origin() == Origin::Transport && !local_interrupt {
                     self.resources.invalidate_endpoint();
                 }
+                let e = self.resources.mark_uncommitted(e);
                 self.state.finish_err(&e);
                 Err(e)
             }
@@ -1969,7 +2068,8 @@ pub(crate) async fn client_unary(
         make_state_and_options(inner, route, CallMode::Unary, call_id, &opts, suppress_span);
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-            .with_message("request message exceeds max_message_size");
+            .with_message("request message exceeds max_message_size")
+            .mark_pre_send();
         state.finish_err(&err);
         return Err(err);
     }
@@ -2065,7 +2165,8 @@ pub(crate) async fn client_server_stream(
     );
     if req.len() > inner.config.max_message_size {
         let err = RpcError::new(StatusCode::ResourceExhausted, Origin::Local)
-            .with_message("request message exceeds max_message_size");
+            .with_message("request message exceeds max_message_size")
+            .mark_pre_send();
         state.finish_err(&err);
         return Err(err);
     }
@@ -2158,8 +2259,12 @@ async fn start_ipc_streaming(
         .send_preamble_request(mode, call_id, opt.deadline, route, trace_ctx)
         .await
     {
-        state.finish_err(&e);
-        return Err(e);
+        // Early rejection/rejection FIN may arrive before the preamble is
+        // accepted while the terminal STATUS is already queued.
+        if !resources.ctl_state().is_remote_fin() {
+            state.finish_err(&e);
+            return Err(e);
+        }
     }
     let mut reader = IpcResponseReader::new(Arc::clone(&resources), Arc::clone(&state));
     if let Err(e) = reader.read_response_preamble(mode, call_id).await {

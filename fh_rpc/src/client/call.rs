@@ -147,13 +147,6 @@ impl TcpCancelAction {
         }
     }
 
-    fn clear_pending_silent(&self) {
-        if let Some((map, call_id)) = &self.pending {
-            let mut guard = lock(map);
-            guard.remove_silent(*call_id);
-        }
-    }
-
     fn set_response(&self, stream: Arc<MuxStream>) {
         *lock(&self.response) = Some(stream);
     }
@@ -186,7 +179,10 @@ impl TcpCancelAction {
 
     fn mark_done(&self) {
         self.done.store(true, Ordering::Release);
-        self.clear_pending_silent();
+        // Preserve cancellation history so a late response PREAMBLE for a
+        // call that failed before association is classified as stale instead
+        // of poisoning the shared connection via fail_unidentified_pending.
+        self.remove_pending();
     }
 }
 
@@ -343,22 +339,27 @@ impl CallState {
         self.report_stream_outcome(&Err(err.clone()));
     }
 
-    pub(crate) fn check_interrupt(&self) -> Result<(), RpcError> {
+    /// Check cancellation/deadline without applying the interrupt to call
+    /// state, so callers can mark the error pre-send before finishing the
+    /// Span/outcome once.
+    pub(crate) fn check_interrupt_raw(&self) -> Result<(), RpcError> {
         if let Some(token) = &self.user_cancel {
             if token.is_cancelled() {
-                let err = RpcError::cancelled();
-                self.cancel_now(reset_code::CANCELLED);
-                self.finish_err(&err);
-                return Err(err);
+                return Err(RpcError::cancelled());
             }
         }
         if let Some(deadline) = self.deadline {
             if tokio::time::Instant::now() >= deadline {
-                let err = RpcError::deadline_exceeded();
-                self.cancel_now(reset_code::DEADLINE_EXCEEDED);
-                self.finish_err(&err);
-                return Err(err);
+                return Err(RpcError::deadline_exceeded());
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_interrupt(&self) -> Result<(), RpcError> {
+        if let Err(err) = self.check_interrupt_raw() {
+            self.apply_interrupt(&err);
+            return Err(err);
         }
         Ok(())
     }
@@ -673,13 +674,7 @@ async fn reset_request_stream(stream: &Arc<MuxStream>, err: &RpcError) {
         stream.release().await;
         return;
     }
-    let code = match err.code() {
-        StatusCode::Cancelled => reset_code::CANCELLED,
-        StatusCode::DeadlineExceeded => reset_code::DEADLINE_EXCEEDED,
-        StatusCode::Unimplemented => reset_code::UNIMPLEMENTED,
-        StatusCode::ResourceExhausted => reset_code::REFUSED,
-        _ => reset_code::CANCELLED,
-    };
+    let code = crate::proto::reset_code_for_error(err);
     stream.reset(code).await;
 }
 
@@ -768,16 +763,20 @@ async fn tcp_incoming_loop(
                                                 fail_pending_item(item, e.clone()).await;
                                             }
                                         } else {
-                                            let oldest = lock(&pending).take_oldest_pending();
-                                            if let Some(item) = oldest {
-                                                // A reset without any buffered
-                                                // PREAMBLE cannot be mapped to a
-                                                // call_id; fail only the oldest
-                                                // pending call (recording its
-                                                // call_id as cancelled) and keep
-                                                // the shared connection open.
-                                                fail_pending_item(item, e.clone()).await;
-                                            }
+                                            // A reset without any buffered
+                                            // PREAMBLE on a response stream
+                                            // cannot be attributed to a call
+                                            // without guessing; treat it as a
+                                            // connection-level protocol error
+                                            // rather than mis-failing another
+                                            // concurrent pending call.
+                                            let _ = stream.release().await;
+                                            fail_unidentified_pending(
+                                                &pending,
+                                                &stream_conn,
+                                                "response stream reset before preamble",
+                                            );
+                                            return;
                                         }
                                         let _ = stream.release().await;
                                         return;
@@ -1580,6 +1579,8 @@ impl RawClientStreamCall {
                     // its response STATUS is still pending on the response
                     // stream. Continue to read that terminal STATUS.
                     if c.writer.stream.stop_sending_code().is_none() {
+                        c.state.finish_err(&e);
+                        reset_request_stream(&c.writer.stream, &e).await;
                         return Err(e);
                     }
                 }
@@ -1597,6 +1598,7 @@ impl RawClientStreamCall {
                         Ok(r) => r,
                         Err(e) => {
                             c.state.finish_err(&e);
+                            reset_request_stream(&c.writer.stream, &e).await;
                             return Err(e);
                         }
                     };

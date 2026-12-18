@@ -13,11 +13,12 @@ use crate::proto::{DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_STATUS_DETAIL_SIZE};
 pub const MIN_STREAM_WINDOW: u32 = 1024;
 /// Maximum stream receive window (1 GiB).
 pub const MAX_STREAM_WINDOW: u32 = 1024 * 1024 * 1024;
-/// Minimum connection receive window (64 KiB).
+/// Minimum connection receive window (64 KiB) without compression. When
+/// optional TCP payload compression is enabled, `check_mux` additionally
+/// requires `conn_recv_window >= 2 * stream_recv_window + decoder workspace`
+/// (48 KiB for gzip; the runtime streaming workspace formula including
+/// unknown-size frames for zstd).
 pub const MIN_CONN_WINDOW: u32 = 64 * 1024;
-/// Minimum connection receive window when optional TCP payload compression is
-/// enabled (128 KiB): must accommodate decoder workspace, a full Mux frame and
-/// at least a minimal decompressed output concurrently.
 /// Maximum mux frame payload configuration / receive hard cap (64 KiB).
 pub const MAX_MUX_PAYLOAD: u32 = 64 * 1024;
 /// Upper bound for configured durations that feed Tokio/Instant deadlines, so
@@ -535,15 +536,16 @@ fn check_mux(mux: &MuxConfig) -> Result<(), ConfigError> {
         // A compressed frame is decoded while its compressed input, decoder
         // workspace and decompressed output are simultaneously accounted
         // against `conn_recv_window`. A full stream-window frame can expand
-        // to `stream_recv_window` bytes from an almost-as-large compressed
-        // input, so require room for both plus the decoder workspace (48 KiB
-        // gzip; conservative 128 KiB for zstd's runtime DCtx/state buffers).
-        // Rejecting incompatible windows at configuration time avoids a
-        // config that is accepted but cannot decode useful payloads.
-        let workspace: usize = match mux.compression.algorithm {
-            CompressionAlgorithm::Gzip => 48 * 1024,
-            CompressionAlgorithm::Zstd => 128 * 1024,
-        };
+        // to the stream payload capacity from an almost-as-large compressed
+        // input, so require room for both plus the worst-case legal decoder
+        // workspace. For zstd this must include the unknown-content-size
+        // streaming workspace (DCtx + window + 3×min(window,128 KiB)).
+        let max_output =
+            (mux.stream_recv_window as usize).saturating_sub(crate::proto::FrameHeader::LEN);
+        let workspace = crate::proto::compression::max_decompression_workspace(
+            mux.compression.algorithm,
+            max_output,
+        );
         let required = (mux.stream_recv_window as usize)
             .saturating_mul(2)
             .saturating_add(workspace);
@@ -658,10 +660,22 @@ pub fn validate_server_config(cfg: &ServerConfig) -> Result<(), ConfigError> {
     if cfg.max_concurrent_calls == 0 {
         return Err(ConfigError::new("max_concurrent_calls must be >= 1"));
     }
+    if cfg.max_concurrent_calls > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(ConfigError::new(format!(
+            "max_concurrent_calls exceeds Semaphore::MAX_PERMITS ({})",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
+    }
     if cfg.max_concurrent_streams_per_conn == 0 {
         return Err(ConfigError::new(
             "max_concurrent_streams_per_conn must be >= 1",
         ));
+    }
+    if cfg.max_concurrent_streams_per_conn > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(ConfigError::new(format!(
+            "max_concurrent_streams_per_conn exceeds Semaphore::MAX_PERMITS ({})",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
     }
     if let Some(rl) = &cfg.rate_limit {
         if rl.rate_per_second == 0 || rl.burst == 0 {
@@ -774,6 +788,14 @@ mod tests {
         s.ipc.channel_queue_capacity = 4097;
         assert!(validate_server_config(&s).is_err());
         s = ServerConfig::default();
+        s.max_concurrent_calls = tokio::sync::Semaphore::MAX_PERMITS;
+        assert!(validate_server_config(&s).is_ok());
+        s.max_concurrent_calls = tokio::sync::Semaphore::MAX_PERMITS.saturating_add(1);
+        assert!(validate_server_config(&s).is_err());
+        s = ServerConfig::default();
+        s.max_concurrent_streams_per_conn = tokio::sync::Semaphore::MAX_PERMITS.saturating_add(1);
+        assert!(validate_server_config(&s).is_err());
+        s = ServerConfig::default();
         s.ipc.max_concurrent_channels = 0;
         assert!(validate_server_config(&s).is_err());
         s = ServerConfig::default();
@@ -799,5 +821,33 @@ mod tests {
         assert!(hi > Duration::from_millis(400) && hi <= Duration::from_millis(480));
         assert_eq!(b.delay(1, 0.0), b.delay_with_jitter(1, -1.0));
         assert_eq!(b.delay(1, 1.0), b.delay_with_jitter(1, 1.0));
+    }
+    #[test]
+    fn compression_window_bounds_follow_runtime_workspace() {
+        for alg in [CompressionAlgorithm::Gzip, CompressionAlgorithm::Zstd] {
+            if !alg.feature_enabled() {
+                continue;
+            }
+            let stream = 64 * 1024u32;
+            let max_output = (stream as usize).saturating_sub(crate::proto::FrameHeader::LEN);
+            let workspace = crate::proto::compression::max_decompression_workspace(alg, max_output);
+            let required = stream as usize * 2 + workspace;
+            let mut c = ClientConfig::default();
+            c.mux.stream_recv_window = stream;
+            c.mux.conn_recv_window = u32::try_from(required - 1).unwrap();
+            c.mux.compression.enabled = true;
+            c.mux.compression.algorithm = alg;
+            assert!(
+                validate_client_config(&c).is_err(),
+                "one byte below workspace requirement must be rejected for {}",
+                alg.as_str()
+            );
+            c.mux.conn_recv_window = u32::try_from(required).unwrap();
+            assert!(
+                validate_client_config(&c).is_ok(),
+                "exact workspace requirement must be accepted for {}",
+                alg.as_str()
+            );
+        }
     }
 }

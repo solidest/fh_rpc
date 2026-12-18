@@ -40,6 +40,8 @@ cargo test --no-default-features
 cargo test --no-default-features --features macros
 cargo test --no-default-features --features ipc
 cargo test --no-default-features --features serde-adapter
+cargo test --no-default-features --features compression-gzip
+cargo test --no-default-features --features compression-zstd
 cargo +1.89.0 check --workspace --all-features --all-targets
 cargo deny check
 cargo audit

@@ -20,6 +20,7 @@ pub struct TestTcpProxy {
     attempts_notify: Arc<Notify>,
     pings: Arc<AtomicUsize>,
     pings_notify: Arc<Notify>,
+    blackhole_s2c: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -33,6 +34,7 @@ impl TestTcpProxy {
         let attempts_notify = Arc::new(Notify::new());
         let pings = Arc::new(AtomicUsize::new(0));
         let pings_notify = Arc::new(Notify::new());
+        let blackhole_s2c = Arc::new(AtomicBool::new(false));
         let (ready_task, target_task, attempts_task, notify_task) = (
             Arc::clone(&ready),
             Arc::clone(&target),
@@ -41,6 +43,7 @@ impl TestTcpProxy {
         );
         let pings_task = Arc::clone(&pings);
         let pings_notify_task = Arc::clone(&pings_notify);
+        let blackhole_task = Arc::clone(&blackhole_s2c);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((inbound, _)) = listener.accept().await else {
@@ -63,6 +66,7 @@ impl TestTcpProxy {
                 };
                 let pings = Arc::clone(&pings_task);
                 let pings_notify = Arc::clone(&pings_notify_task);
+                let blackhole = Arc::clone(&blackhole_task);
                 tokio::spawn(async move {
                     if let Ok(outbound) = tokio::net::TcpStream::connect(dst).await {
                         let (mut ir, mut iw) = tokio::io::split(inbound);
@@ -93,6 +97,12 @@ impl TestTcpProxy {
                                 match or.read(&mut buf).await {
                                     Ok(0) | Err(_) => break,
                                     Ok(n) => {
+                                        if blackhole.load(Ordering::Acquire) {
+                                            // Simulate a peer that reads but
+                                            // never replies (e.g. blackholed
+                                            // PONGs) without closing TCP.
+                                            continue;
+                                        }
                                         if iw.write_all(&buf[..n]).await.is_err() {
                                             break;
                                         }
@@ -114,12 +124,19 @@ impl TestTcpProxy {
             attempts_notify,
             pings,
             pings_notify,
+            blackhole_s2c,
             task,
         }
     }
 
     pub fn pings(&self) -> usize {
         self.pings.load(Ordering::SeqCst)
+    }
+
+    /// When enabled, server->client bytes are drained and discarded so the
+    /// peer appears alive at the TCP level but never answers PING frames.
+    pub fn set_blackhole_s2c(&self, blackhole: bool) {
+        self.blackhole_s2c.store(blackhole, Ordering::Release);
     }
 
     /// Wait until the proxy has observed at least `at_least` client->server

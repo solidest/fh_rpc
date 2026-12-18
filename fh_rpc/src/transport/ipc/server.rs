@@ -540,6 +540,9 @@ struct ServerSlotCore {
     /// installed must still surface as `Unimplemented` when the next call
     /// starts.
     early_control_error: AtomicU64,
+    /// Serializes `current` installation/clearing, early-control error
+    /// installation and pending-control stash/flush.
+    routing: Mutex<()>,
 }
 
 impl ServerSlotCore {
@@ -634,6 +637,7 @@ async fn accept_channel(
         control_queue: OrderedControlQueue::new(),
         notify: tokio::sync::Notify::new(),
         early_control_error: AtomicU64::new(u64::MAX),
+        routing: Mutex::new(()),
     });
     let control_task = {
         let core = Arc::clone(&core);
@@ -690,12 +694,18 @@ async fn accept_channel(
             map: Arc::clone(&channel_cancels),
             key,
         };
-        let early = core.early_control_error.swap(u64::MAX, Ordering::AcqRel);
-        if early != u64::MAX {
-            call.ctl_state.set_error((early - 1) as u32);
+        {
+            let _routing = lock(&core.routing);
+            // Install `current` before consulting the sticky early error; the
+            // routing lock prevents the control loop from observing
+            // `current == None` and stashing/recording an error in between.
+            *lock(&core.current) = Some(Arc::clone(&call));
+            core.notify.notify_waiters();
+            let early = core.early_control_error.swap(u64::MAX, Ordering::AcqRel);
+            if early != u64::MAX {
+                call.ctl_state.set_error((early - 1) as u32);
+            }
         }
-        *lock(&core.current) = Some(Arc::clone(&call));
-        core.notify.notify_waiters();
         let backend = IpcServerBackend::new(Arc::clone(&core), Arc::clone(&call), channel_id);
         if threshold <= 1 {
             let n = call.pending_req_credit.swap(0, Ordering::AcqRel);
@@ -705,6 +715,7 @@ async fn accept_channel(
         }
         run_ipc_pipeline(backend, Arc::clone(&shared), first_frame).await;
         {
+            let _routing = lock(&core.routing);
             let mut cur = lock(&core.current);
             if let Some(existing) = cur.as_ref() {
                 if Arc::ptr_eq(existing, &call) {
@@ -892,29 +903,34 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
         if core.closed.load(Ordering::Acquire) {
             return;
         }
-        let current_id = lock(&core.current).as_ref().map(|c| c.channel_id);
-        if let Some(cid) = current_id {
-            if last_current != Some(cid) {
-                last_current = Some(cid);
-                if recent.len() >= 64 {
-                    recent.pop_front();
-                }
-                recent.push_back(cid);
-                let stashed = pending.remove(&cid);
-                pending.clear();
-                if let Some(msgs) = stashed {
-                    let guard = lock(&core.current);
-                    if let Some(call) = guard.as_ref() {
-                        if call.channel_id == cid {
-                            for m in msgs {
-                                apply_server_control(call, &m);
+        {
+            let _routing = lock(&core.routing);
+            let current_id = lock(&core.current).as_ref().map(|c| c.channel_id);
+            if let Some(cid) = current_id {
+                if last_current != Some(cid) {
+                    last_current = Some(cid);
+                    if recent.len() >= 64 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(cid);
+                    let stashed = pending.remove(&cid);
+                    // Drop stale entries for already-completed channels only;
+                    // never clear a future call's early controls.
+                    pending.retain(|id, _| !recent.contains(id));
+                    if let Some(msgs) = stashed {
+                        let guard = lock(&core.current);
+                        if let Some(call) = guard.as_ref() {
+                            if call.channel_id == cid {
+                                for m in msgs {
+                                    apply_server_control(call, &m);
+                                }
                             }
                         }
                     }
                 }
+            } else {
+                last_current = None;
             }
-        } else {
-            last_current = None;
         }
         match core.c2s_sub.receive() {
             Ok(Some(sample)) => {
@@ -923,19 +939,22 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                 let raw = match parse_raw_sample(sample, None, 64) {
                     Ok(raw) => raw,
                     Err(super::EnvelopeError::UnsupportedVersion(_)) => {
+                        let _routing = lock(&core.routing);
+                        let current = lock(&core.current).as_ref().map(Arc::clone);
+                        if let Some(call) = current {
+                            call.ctl_state
+                                .set_error(crate::proto::reset_code::UNIMPLEMENTED);
+                            drop(_routing);
+                            core.grace_on_exit.store(true, Ordering::Release);
+                            core.closed.store(true, Ordering::Release);
+                            return;
+                        }
                         let _ = core.early_control_error.compare_exchange(
                             u64::MAX,
                             (crate::proto::reset_code::UNIMPLEMENTED + 1) as u64,
                             Ordering::AcqRel,
                             Ordering::Acquire,
                         );
-                        if let Some(call) = lock(&core.current).as_ref() {
-                            call.ctl_state
-                                .set_error(crate::proto::reset_code::UNIMPLEMENTED);
-                            core.grace_on_exit.store(true, Ordering::Release);
-                            core.closed.store(true, Ordering::Release);
-                            return;
-                        }
                         continue;
                     }
                     Err(e) => {
@@ -954,6 +973,7 @@ async fn server_control_loop(core: Arc<ServerSlotCore>) {
                         continue;
                     }
                 };
+                let _routing = lock(&core.routing);
                 let applied = {
                     let guard = lock(&core.current);
                     match guard.as_ref() {
@@ -1764,6 +1784,28 @@ async fn run_ipc_pipeline(
         Some(m) => m,
         None => return,
     };
+    // An early control-envelope protocol error (e.g. unknown control version
+    // observed before this call installed) takes precedence over shutdown,
+    // concurrency, rate-limit and method-lookup failures.
+    if let Some(code) = backend.reset_code() {
+        let err = RpcError::from_reset_code(code);
+        let message = if code == crate::proto::reset_code::UNIMPLEMENTED {
+            "unsupported IPC control envelope version"
+        } else {
+            err.message().unwrap_or("IPC control channel error")
+        };
+        send_error_response(
+            &backend,
+            mode,
+            call_id,
+            deadline,
+            err.code(),
+            message,
+            &limits,
+        )
+        .await;
+        return;
+    }
     let route = RouteString::from_str(&method_name);
     let health_route = crate::server::health_route_service(route.as_str());
     let is_health_route = health_route.is_some();

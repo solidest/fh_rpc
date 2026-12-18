@@ -626,7 +626,7 @@ pub struct RateLimiter {
 
 struct TokenBucket {
     tokens: f64,
-    last: Option<tokio::time::Instant>,
+    last: Option<std::time::Instant>,
 }
 
 impl fmt::Debug for RateLimiter {
@@ -639,48 +639,26 @@ impl fmt::Debug for RateLimiter {
 }
 
 /// Timestamp accepted by [`RateLimiter::try_acquire_at`].
+///
+/// The bucket stores a single `std::time::Instant` timeline. Explicit
+/// `std::time::Instant` values are used verbatim (deterministic and immune to
+/// later virtual-time advances); `tokio::time::Instant` values are converted
+/// through `into_std()`, which maps paused virtual time onto its underlying
+/// absolute instant. The same explicit timestamp therefore always maps to the
+/// same bucket instant.
 pub trait RateClockInstant {
-    fn into_tokio_instant(self) -> tokio::time::Instant;
+    fn into_bucket_instant(self) -> std::time::Instant;
 }
 
 impl RateClockInstant for std::time::Instant {
-    fn into_tokio_instant(self) -> tokio::time::Instant {
-        // Map the std timestamp relatively onto the current tokio clock so
-        // wall-clock reads and paused/virtual tokio time share one domain:
-        // `std::time::Instant::now()` maps to `tokio::time::Instant::now()`
-        // (no spurious real-time drift while virtual time is paused), while
-        // differences between explicit std timestamps are preserved.
-        if tokio::runtime::Handle::try_current().is_err() {
-            return tokio::time::Instant::from_std(self);
-        }
-        let tokio_now = tokio::time::Instant::now();
-        let std_now = std::time::Instant::now();
-        // Snap timestamps within the tiny capture/call scheduling window to
-        // "now" exactly so repeated `std::time::Instant::now()` reads map to
-        // the same virtual instant (no sub-millisecond real-time drift can
-        // produce a shorter elapsed interval than the virtual clock).
-        const NOW_SNAP: Duration = Duration::from_millis(1);
-        if self >= std_now {
-            let ahead = self.duration_since(std_now);
-            if ahead <= NOW_SNAP {
-                tokio_now
-            } else {
-                tokio_now.checked_add(ahead).unwrap_or(tokio_now)
-            }
-        } else {
-            let behind = std_now.duration_since(self);
-            if behind <= NOW_SNAP {
-                tokio_now
-            } else {
-                tokio_now.checked_sub(behind).unwrap_or(tokio_now)
-            }
-        }
+    fn into_bucket_instant(self) -> std::time::Instant {
+        self
     }
 }
 
 impl RateClockInstant for tokio::time::Instant {
-    fn into_tokio_instant(self) -> tokio::time::Instant {
-        self
+    fn into_bucket_instant(self) -> std::time::Instant {
+        self.into_std()
     }
 }
 
@@ -702,7 +680,7 @@ impl RateLimiter {
         })
     }
 
-    fn refill(&self, bucket: &mut TokenBucket, now: tokio::time::Instant) {
+    fn refill(&self, bucket: &mut TokenBucket, now: std::time::Instant) {
         let Some(last) = bucket.last else {
             bucket.last = Some(now);
             return;
@@ -717,7 +695,7 @@ impl RateLimiter {
         bucket.last = Some(now);
     }
 
-    fn try_acquire_tokio(&self, now: tokio::time::Instant) -> Result<(), Duration> {
+    fn try_acquire_instant(&self, now: std::time::Instant) -> Result<(), Duration> {
         let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
         self.refill(&mut bucket, now);
         if bucket.tokens >= 1.0 {
@@ -740,22 +718,21 @@ impl RateLimiter {
     /// form in `tokio::time::pause` tests so explicit timestamps and
     /// [`RateLimiter::acquire`] share the same virtual clock domain.
     pub fn try_acquire_at_tokio(&self, now: tokio::time::Instant) -> Result<(), Duration> {
-        self.try_acquire_tokio(now)
+        self.try_acquire_instant(now.into_std())
     }
 
     /// Try to consume one token at an explicit timestamp. Accepts either
-    /// `std::time::Instant` (mapped relatively onto the current tokio clock
-    /// domain, with near-now samples snapped to `tokio::time::Instant::now`)
-    /// or `tokio::time::Instant`, so paused/virtual-time tests share one clock
-    /// with [`RateLimiter::acquire`] and repeated wall-clock reads cannot
-    /// grant extra tokens while virtual time is frozen.
+    /// `std::time::Instant` (used verbatim on the deterministic bucket
+    /// timeline) or `tokio::time::Instant` (converted to its absolute
+    /// `std::time::Instant`), preserving timestamp differences and ensuring
+    /// the same explicit timestamp always maps to the same bucket instant.
     pub fn try_acquire_at<I: RateClockInstant>(&self, now: I) -> Result<(), Duration> {
-        self.try_acquire_tokio(now.into_tokio_instant())
+        self.try_acquire_instant(now.into_bucket_instant())
     }
 
     /// Try to consume one token immediately.
     pub fn try_acquire(&self) -> Result<(), Duration> {
-        self.try_acquire_tokio(tokio::time::Instant::now())
+        self.try_acquire_instant(tokio::time::Instant::now().into_std())
     }
 
     /// Wait until one token is available, then consume it.
@@ -860,10 +837,12 @@ impl RetryBudget {
     pub fn on_success(&self) {
         let mut tokens = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = (*tokens + self.config.refill_per_success).min(self.config.max_tokens);
-        // Snap accumulated fractional refills (e.g. ten 0.1 refills) so a
-        // token is not lost to binary floating-point drift.
+        // Snap accumulated fractional refills (e.g. ten 0.1 refills) upward to
+        // the next integer so a token is not lost to binary floating-point
+        // drift. Never round tiny positive refills down to zero and never snap
+        // above `max_tokens`.
         let rounded = next.round();
-        if (next - rounded).abs() <= 1e-9 {
+        if rounded >= next && rounded <= self.config.max_tokens && (rounded - next) <= 1e-9 {
             next = rounded;
         }
         *tokens = next;
@@ -1115,6 +1094,10 @@ impl ResilientClient {
         let mut last_err: Option<RpcError> = None;
         let mut retry_token_due = false;
         let mut retry_token_err: Option<RpcError> = None;
+        // Monotonic: once any attempt reached the wire (not pre-send), the
+        // rate token must stay consumed even if a later retry attempt fails
+        // before sending (e.g. reconnect backoff error).
+        let mut any_attempt_sent = false;
         loop {
             if self.handle.is_closed() {
                 permit.neutral();
@@ -1182,9 +1165,13 @@ impl ResilientClient {
                 }
                 Err(e) => {
                     if e.is_pre_send() {
-                        if let Some(guard) = rate_guard.as_mut() {
-                            guard.charged = true;
+                        if !any_attempt_sent {
+                            if let Some(guard) = rate_guard.as_mut() {
+                                guard.charged = true;
+                            }
                         }
+                    } else {
+                        any_attempt_sent = true;
                     }
                     last_err = Some(e);
                 }
@@ -1429,8 +1416,29 @@ async fn wait_retry_delay(
 }
 
 #[cfg(test)]
+#[allow(unused_imports)]
 mod tests {
     use super::*;
+
+    #[fh_rpc::service]
+    pub trait HangSvc {
+        async fn hang(&self, req: String) -> Result<String, RpcError>;
+    }
+
+    struct HangImpl {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl HangSvc for HangImpl {
+        async fn hang(&self, _req: String) -> Result<String, RpcError> {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+            std::future::pending::<()>().await;
+            Ok(String::new())
+        }
+    }
 
     #[test]
     fn config_validation_rejects_bad_values() {
@@ -2101,19 +2109,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rate_limiter_std_timestamps_share_paused_virtual_clock() {
+    async fn rate_limiter_explicit_std_timestamps_are_deterministic() {
         let r = RateLimiter::new(1, 1).unwrap();
         let t = std::time::Instant::now();
         r.try_acquire_at(t).unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
         assert!(
-            r.try_acquire_at(std::time::Instant::now()).is_err(),
-            "real-time drift while tokio virtual time is paused must not refill a token"
+            r.try_acquire_at(t).is_err(),
+            "the same explicit timestamp must map identically after virtual time advances"
         );
-        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(
-            r.try_acquire_at(std::time::Instant::now()).is_ok(),
-            "virtual one-second advance must refill one token in the shared domain"
+            r.try_acquire_at(t + Duration::from_secs(1)).is_ok(),
+            "explicit std timestamp differences must be preserved"
         );
+        // Tokio explicit timestamps use the virtual clock domain.
+        let r2 = RateLimiter::new(1, 1).unwrap();
+        let t0 = tokio::time::Instant::now();
+        r2.try_acquire_at_tokio(t0).unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(r2.try_acquire().is_err());
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(r2.try_acquire().is_ok());
     }
 
     #[test]
@@ -2199,6 +2215,33 @@ mod tests {
     }
 
     #[test]
+    fn retry_budget_tiny_refill_accumulates_and_never_snaps_above_max() {
+        let tiny = RetryBudget::new(RetryBudgetConfig {
+            max_tokens: 1.0,
+            refill_per_success: 5e-10,
+            initial_tokens: 0.0,
+        })
+        .unwrap();
+        tiny.on_success();
+        assert!(
+            tiny.tokens() > 0.0,
+            "tiny positive refill must not round to zero"
+        );
+        let capped = RetryBudget::new(RetryBudgetConfig {
+            max_tokens: 0.999_999_999_5,
+            refill_per_success: 0.999_999_999_5,
+            initial_tokens: 0.0,
+        })
+        .unwrap();
+        capped.on_success();
+        assert!(
+            capped.tokens() <= 0.999_999_999_5,
+            "snapping must never exceed max_tokens: {}",
+            capped.tokens()
+        );
+    }
+
+    #[test]
     fn retry_budget_epsilon_predicate_matches_consumption_boundary() {
         let b = RetryBudget::new(RetryBudgetConfig {
             max_tokens: 2.0,
@@ -2210,5 +2253,93 @@ mod tests {
         assert!(b.try_acquire_retry());
         assert!(!b.try_acquire_retry());
         assert!(!b.has_retry_token());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn dropped_inflight_call_does_not_refund_rate_token() {
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut scfg = fh_rpc::ServerConfig::default();
+        scfg.ipc.enabled = false;
+        let mut server = fh_rpc::Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        register_hang_svc(
+            &mut server,
+            HangImpl {
+                entered: Arc::clone(&entered),
+                notify: Arc::clone(&notify),
+            },
+        )
+        .unwrap();
+        let resolver = Arc::new(fh_rpc::StaticResolver::new());
+        resolver.insert("HangSvc", vec![addr]);
+        let mut ccfg = fh_rpc::ClientConfig::default();
+        ccfg.transport_mode = fh_rpc::TransportMode::Tcp;
+        ccfg.ipc.enabled = false;
+        ccfg.resolver = resolver;
+        let client = fh_rpc::Client::new(ccfg).await.unwrap();
+        let resilient = Arc::new(
+            ResilientClient::new(
+                client.handle(),
+                ResilienceConfig {
+                    breaker: CircuitBreakerConfig {
+                        consecutive_failure_threshold: 100,
+                        ..Default::default()
+                    },
+                    max_concurrent: None,
+                    rate_limit: Some((1, 1)),
+                    retry: None,
+                    retry_budget: None,
+                },
+            )
+            .unwrap(),
+        );
+        let req = client.handle().encode_request("hang").unwrap();
+        let call = {
+            let resilient = Arc::clone(&resilient);
+            tokio::spawn(async move {
+                resilient
+                    .call_unary(
+                        "HangSvc/hang",
+                        req,
+                        CallOptions::default().with_deadline(Duration::from_secs(5)),
+                    )
+                    .await
+            })
+        };
+        let wait = async {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("server never entered handler");
+        call.abort();
+        let _ = call.await;
+        // Inspect the bucket directly: refill happens only on acquire, so
+        // this is deterministic and independent of wall-clock elapsed time.
+        let tokens = resilient
+            .rate
+            .as_ref()
+            .unwrap()
+            .bucket
+            .lock()
+            .unwrap()
+            .tokens;
+        assert!(
+            tokens < 1e-9,
+            "in-flight dropped call refunded rate token: {tokens}"
+        );
+        client.close().await;
+        server.shutdown().await;
     }
 }

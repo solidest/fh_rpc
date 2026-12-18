@@ -932,7 +932,9 @@ impl ServerCall {
         }
         match &self.inner.backend {
             CallBackend::Tcp(b) => {
-                b.response.reset(code).await;
+                if !b.response.was_reset() && b.response.peer_reset_code().is_none() {
+                    b.response.reset(code).await;
+                }
             }
             #[cfg(feature = "ipc")]
             CallBackend::Ipc(b) => b.abort_response(code).await,

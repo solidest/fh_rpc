@@ -1432,6 +1432,60 @@ async fn tcp_keepalive_preserves_idle_connection() {
 
 timeout_test! {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_keepalive_timeout_closes_blackholed_peer() {
+    let ns = unique_ns();
+    let mut scfg = ServerConfig::default();
+    scfg.ipc.namespace = ns.clone();
+    let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), scfg)
+        .await
+        .unwrap();
+    register_test_service(
+        &mut server,
+        TestSvc {
+            c: Counters::default(),
+        },
+    )
+    .unwrap();
+    let proxy = TestTcpProxy::bind().await;
+    proxy.route_to(server.local_addr());
+    let resolver = Arc::new(fh_rpc::StaticResolver::new());
+    resolver.insert("TestService", vec![proxy.addr]);
+    let mut ccfg = ClientConfig::default();
+    ccfg.transport_mode = TransportMode::Tcp;
+    ccfg.ipc.namespace = ns;
+    ccfg.resolver = resolver;
+    ccfg.mux.keepalive_interval = Some(Duration::from_millis(20));
+    ccfg.mux.keepalive_timeout = Duration::from_millis(200);
+    let client = Client::new(ccfg).await.unwrap();
+    let stub = TestServiceClient::new(client.handle());
+    let warm = stub
+        .echo_with(deadline_opts(), build_doc(42))
+        .await
+        .unwrap();
+    assert_eq!(doc_value(&warm.as_doc()), 42);
+    // Drop all server->client bytes (including PONGs) while keeping TCP
+    // open: the client keepalive timeout must close the dead connection and
+    // surface Unavailable without waiting for the call deadline.
+    proxy.set_blackhole_s2c(true);
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        stub.echo_with(
+            CallOptions::deadline(Duration::from_secs(4)),
+            build_doc(43),
+        ),
+    )
+    .await
+    .expect("call did not fail after keepalive timeout")
+    .unwrap_err();
+    assert_eq!(err.code(), StatusCode::Unavailable);
+    client.close().await;
+    server.shutdown().await;
+    proxy.abort();
+}
+}
+
+timeout_test! {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn graceful_shutdown_drains_inflight_call() {
     let mut env = Env::start(Tr::Tcp, |s, _| {
         s.graceful_timeout = Duration::from_secs(2);
@@ -2098,7 +2152,9 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
     drop(call);
 
     // Time passing between active stream messages beyond channel_idle_timeout
-    // must not cancel the call; that timeout only retires idle slots.
+    // must not cancel the call; that timeout only retires idle slots. Burn
+    // bounded real time with cooperative yields (no sleep) so the gap exceeds
+    // the 60 ms server timeout while the stream stays active.
     let mut bidi = env.stub.bidi().await.unwrap();
     bidi.send("one".to_string()).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), bidi.message())
@@ -2107,6 +2163,10 @@ async fn ipc_preencoded_sample_limit_and_active_stream_idle_timeout() {
         .unwrap()
         .unwrap();
     assert_eq!(first, "one");
+    let gap_start = std::time::Instant::now();
+    while gap_start.elapsed() < Duration::from_millis(90) {
+        tokio::task::yield_now().await;
+    }
     bidi.send("two".to_string()).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(2), bidi.message())
         .await

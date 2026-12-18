@@ -164,6 +164,7 @@ impl SelectError {
             | SelectError::IpcFallbackDisallowed => {
                 crate::error::RpcError::new(crate::error::StatusCode::Unavailable, Origin::Local)
                     .with_message(self.message())
+                    .mark_pre_send()
             }
         }
     }

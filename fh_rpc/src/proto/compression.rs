@@ -71,7 +71,6 @@ pub(crate) struct DecompressionPlan {
 /// tables and decoder state (measured lower bound >42,368 bytes); reserve a
 /// conservative 48 KiB. The gzip header parser below performs zero heap
 /// allocations (optional FEXTRA/FNAME/FCOMMENT fields are skipped in place).
-#[cfg(feature = "compression-gzip")]
 const GZIP_WORKSPACE: usize = 48 * 1024;
 
 #[cfg(feature = "compression-zstd")]
@@ -107,6 +106,32 @@ fn zstd_stream_workspace(window_size: usize) -> usize {
         .saturating_add(window)
         .saturating_add(block.saturating_mul(3))
         .saturating_add(256)
+}
+
+/// Worst-case decoder workspace for a legal frame whose decompressed output
+/// is capped at `max_output`. For gzip this is the fixed 48 KiB state. For
+/// zstd the largest legal unknown-content-size frame may advertise any
+/// window up to the parser's `WindowLogMax` bound derived from `max_output`,
+/// so configuration validation must reserve the full streaming workspace
+/// (DCtx + window + 3×min(window,128 KiB) buffers) rather than only DCtx.
+pub(crate) fn max_decompression_workspace(
+    algorithm: CompressionAlgorithm,
+    max_output: usize,
+) -> usize {
+    match algorithm {
+        CompressionAlgorithm::Gzip => GZIP_WORKSPACE,
+        CompressionAlgorithm::Zstd => {
+            #[cfg(feature = "compression-zstd")]
+            {
+                zstd_stream_workspace(zstd_max_window_bytes(max_output))
+            }
+            #[cfg(not(feature = "compression-zstd"))]
+            {
+                let _ = max_output;
+                128 * 1024
+            }
+        }
+    }
 }
 
 #[cfg(feature = "compression-zstd")]
