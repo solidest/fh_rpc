@@ -2,7 +2,7 @@
 //! credit flow control and reset handling (DESIGN 6.2, 6.9).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -98,7 +98,6 @@ struct CreditGuard {
     finish_committed: bool,
     mark_opened: bool,
     opened_committed: bool,
-    sent_flag: Option<Arc<AtomicBool>>,
 }
 
 impl CreditGuard {
@@ -112,13 +111,7 @@ impl CreditGuard {
             finish_committed: false,
             mark_opened: false,
             opened_committed: false,
-            sent_flag: None,
         }
-    }
-
-    fn with_sent_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.sent_flag = Some(flag);
-        self
     }
 
     fn with_finish(mut self, finish: bool) -> Self {
@@ -162,9 +155,6 @@ impl CreditGuard {
             if let Some(stream) = st.streams.get_mut(&self.stream_id) {
                 if stream_bytes > 0 {
                     stream.sent_data = true;
-                    if let Some(flag) = &self.sent_flag {
-                        flag.store(true, Ordering::Release);
-                    }
                 }
                 if did_open {
                     stream.opened = true;
@@ -2354,21 +2344,12 @@ impl MuxConnection {
 
     /// Open a new locally initiated logical stream.
     pub async fn open_stream(&self, kind: StreamKind) -> Result<Arc<MuxStream>, RpcError> {
-        self.open_stream_with_drop_code(kind, None).await
-    }
-
-    pub(crate) async fn open_stream_with_drop_code(
-        &self,
-        kind: StreamKind,
-        drop_code: Option<Arc<AtomicU32>>,
-    ) -> Result<Arc<MuxStream>, RpcError> {
-        self.open_stream_with_policy(kind, drop_code, None).await
+        self.open_stream_with_policy(kind, None).await
     }
 
     pub(crate) async fn open_stream_with_policy(
         &self,
         kind: StreamKind,
-        drop_code: Option<Arc<AtomicU32>>,
         drop_deadline: Option<tokio::time::Instant>,
     ) -> Result<Arc<MuxStream>, RpcError> {
         // Reserve writer-queue space before acquiring the open lock: when the
@@ -2402,8 +2383,7 @@ impl MuxConnection {
             kind,
             local_initiator: true,
             released: AtomicBool::new(false),
-            sent_data: Arc::new(AtomicBool::new(false)),
-            drop_code,
+            sent_data: AtomicBool::new(false),
             drop_deadline,
         }))
     }
@@ -2434,8 +2414,7 @@ impl MuxConnection {
                 kind,
                 local_initiator: true,
                 released: AtomicBool::new(false),
-                sent_data: Arc::new(AtomicBool::new(false)),
-                drop_code: None,
+                sent_data: AtomicBool::new(false),
                 drop_deadline: None,
             });
             let total: usize = payload_frames
@@ -2449,8 +2428,7 @@ impl MuxConnection {
                 Ok(true) => Some(
                     CreditGuard::new(Arc::clone(&self.inner), id, total as u32, total as u32)
                         .with_finish(finish)
-                        .mark_opened()
-                        .with_sent_flag(Arc::clone(&stream.sent_data)),
+                        .mark_opened(),
                 ),
                 Ok(false) => None,
                 Err(err) => {
@@ -2579,23 +2557,11 @@ impl MuxConnection {
     /// stream plus a receiver for the write-completion ack. The caller can
     /// attach cancellation before awaiting the ack; the writer task still
     /// completes the queued write even if the waiting future is dropped.
-    pub(crate) async fn open_stream_batch_split_with_drop_code<const N: usize>(
-        &self,
-        kind: StreamKind,
-        payload_frames: [Bytes; N],
-        finish: bool,
-        drop_code: Option<Arc<AtomicU32>>,
-    ) -> Result<OpenBatch<N>, RpcError> {
-        self.open_stream_batch_split_with_policy(kind, payload_frames, finish, drop_code, None)
-            .await
-    }
-
     pub(crate) async fn open_stream_batch_split_with_policy<const N: usize>(
         &self,
         kind: StreamKind,
         mut payload_frames: [Bytes; N],
         finish: bool,
-        drop_code: Option<Arc<AtomicU32>>,
         drop_deadline: Option<tokio::time::Instant>,
     ) -> Result<OpenBatch<N>, RpcError> {
         if self.inner.compression.is_some() {
@@ -2617,7 +2583,7 @@ impl MuxConnection {
             if estimated_chunks > 256 {
                 return Ok(OpenBatch::Fallback(payload_frames));
             }
-            let (id, chunk_limit, mut guard, sent_data) = {
+            let (id, chunk_limit, mut guard) = {
                 let mut st = lock(&self.inner.state);
                 if let Some(err) = st.closed.clone() {
                     return Err(err.mark_pre_send());
@@ -2641,13 +2607,11 @@ impl MuxConnection {
                     }
                 }
                 let chunk_limit = st.max_mux_frame_payload.max(1);
-                let sent_data = Arc::new(AtomicBool::new(false));
                 let guard =
                     CreditGuard::new(Arc::clone(&self.inner), id, total as u32, total as u32)
                         .with_finish(finish)
-                        .mark_opened()
-                        .with_sent_flag(Arc::clone(&sent_data));
-                (id, chunk_limit, guard, sent_data)
+                        .mark_opened();
+                (id, chunk_limit, guard)
             };
             let mut cleanup = OpenStreamGuard::new(Arc::clone(&self.inner), id);
             let stream = Arc::new(MuxStream {
@@ -2656,8 +2620,7 @@ impl MuxConnection {
                 kind,
                 local_initiator: true,
                 released: AtomicBool::new(false),
-                sent_data,
-                drop_code: drop_code.clone(),
+                sent_data: AtomicBool::new(false),
                 drop_deadline,
             });
             let non_empty = payload_frames.iter().filter(|p| !p.is_empty()).count();
@@ -3064,10 +3027,9 @@ pub struct MuxStream {
     kind: StreamKind,
     local_initiator: bool,
     released: AtomicBool,
-    /// Persistent local record that payload data was committed on this
-    /// stream, surviving release/removal from connection state.
-    sent_data: Arc<AtomicBool>,
-    drop_code: Option<Arc<AtomicU32>>,
+    /// Local record that payload data was committed on this stream,
+    /// synchronized from connection state on release so it survives removal.
+    sent_data: AtomicBool,
     drop_deadline: Option<tokio::time::Instant>,
 }
 
@@ -3324,8 +3286,7 @@ impl MuxStream {
                 self.id,
                 chunk_len as u32,
                 chunk_len as u32,
-            )
-            .with_sent_flag(Arc::clone(&self.sent_data));
+            );
             let frame = MuxFrame::StreamData {
                 stream_id: self.id,
                 data: data.slice(offset..offset + chunk_len),
@@ -3379,8 +3340,7 @@ impl MuxStream {
         let mut guard = match reserved {
             Ok(true) => Some(
                 CreditGuard::new(self.conn.inner.clone(), self.id, total as u32, total as u32)
-                    .with_finish(finish)
-                    .with_sent_flag(Arc::clone(&self.sent_data)),
+                    .with_finish(finish),
             ),
             Ok(false) => None,
             Err(err) => {
@@ -3461,8 +3421,7 @@ impl MuxStream {
             match reserved {
                 Ok(true) => Some(
                     CreditGuard::new(self.conn.inner.clone(), self.id, total as u32, total as u32)
-                        .with_finish(finish)
-                        .with_sent_flag(Arc::clone(&self.sent_data)),
+                        .with_finish(finish),
                 ),
                 Ok(false) => None,
                 Err(err) => return Err(err),
@@ -3545,8 +3504,7 @@ impl MuxStream {
         let mut guard = match reserved {
             Ok(true) => Some(
                 CreditGuard::new(self.conn.inner.clone(), self.id, total as u32, total as u32)
-                    .with_finish(finish)
-                    .with_sent_flag(Arc::clone(&self.sent_data)),
+                    .with_finish(finish),
             ),
             Ok(false) => None,
             Err(err) => {
@@ -3693,8 +3651,7 @@ impl MuxStream {
         let mut guard = match reserved {
             Ok(true) => Some(
                 CreditGuard::new(self.conn.inner.clone(), self.id, total as u32, total as u32)
-                    .with_finish(finish)
-                    .with_sent_flag(Arc::clone(&self.sent_data)),
+                    .with_finish(finish),
             ),
             Ok(false) => None,
             Err(err) => {
@@ -3802,8 +3759,7 @@ impl MuxStream {
         let mut guard = match reserved {
             Ok(true) => Some(
                 CreditGuard::new(self.conn.inner.clone(), self.id, total as u32, total as u32)
-                    .with_finish(finish)
-                    .with_sent_flag(Arc::clone(&self.sent_data)),
+                    .with_finish(finish),
             ),
             Ok(false) => None,
             Err(err) => {
@@ -4230,6 +4186,9 @@ impl MuxStream {
             let mut stop_peer = false;
             if let Some(stream) = st.streams.remove(&self.id) {
                 buffered = stream.recv_window.buffered();
+                if stream.sent_data {
+                    self.sent_data.store(true, Ordering::Release);
+                }
                 let mut stream = stream;
                 waker = stream.recv_waker.take();
                 // Inbound Uni request streams and unary Bidi streams can be
@@ -4359,24 +4318,23 @@ impl Drop for MuxStream {
             }
             if let Some(stream) = st.streams.remove(&self.id) {
                 buffered = stream.recv_window.buffered();
+                if stream.sent_data {
+                    self.sent_data.store(true, Ordering::Release);
+                }
                 let mut stream = stream;
                 waker = stream.recv_waker.take();
                 send_reset = stream.opened && !released && !stream.terminal();
                 if send_reset {
-                    let code = stream
-                        .reset
-                        .or(stream.stop_sending)
-                        .or_else(|| self.drop_code.as_ref().map(|c| c.load(Ordering::Acquire)))
-                        .unwrap_or_else(|| {
-                            if self
-                                .drop_deadline
-                                .is_some_and(|d| tokio::time::Instant::now() >= d)
-                            {
-                                proto::reset_code::DEADLINE_EXCEEDED
-                            } else {
-                                proto::reset_code::CANCELLED
-                            }
-                        });
+                    let code = stream.reset.or(stream.stop_sending).unwrap_or_else(|| {
+                        if self
+                            .drop_deadline
+                            .is_some_and(|d| tokio::time::Instant::now() >= d)
+                        {
+                            proto::reset_code::DEADLINE_EXCEEDED
+                        } else {
+                            proto::reset_code::CANCELLED
+                        }
+                    });
                     drop_code_value = code;
                     stream.reset = Some(code);
                 }
@@ -5023,8 +4981,7 @@ async fn handle_inbound_frame(
                     kind,
                     local_initiator: false,
                     released: AtomicBool::new(false),
-                    sent_data: Arc::new(AtomicBool::new(false)),
-                    drop_code: None,
+                    sent_data: AtomicBool::new(false),
                     drop_deadline: None,
                 });
                 for w in wakers.drain(..) {
@@ -6473,7 +6430,7 @@ mod tests {
                 .unwrap(),
         );
         let batch = client_conn
-            .open_stream_batch_split_with_drop_code(StreamKind::Uni, [payload.clone()], false, None)
+            .open_stream_batch_split_with_policy(StreamKind::Uni, [payload.clone()], false, None)
             .await
             .unwrap();
         match batch {
@@ -6484,7 +6441,7 @@ mod tests {
         }
         // Fallback path sends the payload via bounded batches; server sees it.
         let stream = client_conn
-            .open_stream_with_drop_code(StreamKind::Uni, None)
+            .open_stream_with_policy(StreamKind::Uni, None)
             .await
             .unwrap();
         let inbound = tokio::time::timeout(std::time::Duration::from_secs(2), server_rx.recv())

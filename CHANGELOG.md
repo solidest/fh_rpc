@@ -8,7 +8,9 @@
 
 ---
 
-## [1.0.0-rc.1] - 2026-12-17
+## [1.0.0-rc.2] - 2026-12-18
+
+> 本候选版汇总 `v1.0.0-rc.1` 标签之后的第五至第十一轮全量评审整改；公共 API 与线协议保持 rc.1 兼容（无破坏性变更），主要为缺陷修复、压缩/IPC/TCP 并发与取消安全加固、配置校验、扩展 crate 修正及测试/文档同步。
 
 ### 第十一轮全量评审 13 项整改（PRD v1.32、DESIGN v1.31，2026-12-18）
 
@@ -19,6 +21,7 @@
 - **IPC 请求 pre-send 语义**：`IpcClientResources` 增加 per-call `request_committed`，PREAMBLE 成功发送后即视为已提交，后续 credit/发送失败不再标记 pre-send；发送等待的取消闭包观察 early remote FIN/peer-gone/control error，FIN 到达时快速中止重试并交回调用方读取已排队 STATUS；IPC 本地 max-size、PREAMBLE 编码与 selector 本地错误补齐 pre-send 标记。
 - **流打开调度**：`open_stream_with_policy`/`open_stream_with_frames`/`open_stream_batch_split_with_policy` 先通过 `reserve_outbound_permit` 在 `open_lock` 外等待 writer 队列容量，再在锁内分配单调 stream ID 并同步入队（或保留 fast path），outbound 满队列不再阻塞其他流打开。
 - **扩展层**：`RateLimiter` 桶统一使用 `std::time::Instant` 时间线（std 时间戳原样、tokio 经 `into_std()`），同一显式时间戳在虚拟时间推进后映射稳定；`ResilientClient` 用单调 `any_attempt_sent` 防止已触达服务端的调用在后续 pre-send 重试失败时退还速率令牌；`RetryBudget::on_success` 只向上吸附且在 `max_tokens` 内，极小正补充不再归零。
+- **发布前分配回归修复（rc.2）**：移除 TCP 热路径每调用 4 次 `Arc` 分配（`MuxStream.sent_data` 内联并在 `release` 时从流状态同步；`CallState.cancel_code` 取消独立 `Arc` 共享句柄、客户端流打开改用 `drop_deadline` 回退；服务端响应流不再额外分配 `drop_code` 共享句柄）；`alloc_probe` 实测每调用总堆分配 TCP **14.65** / IPC **15.09**（门禁 TCP≤15 / IPC≤20 通过）；`python3 scripts/bench_gate.py`（3 次中位数）通过。
 - **其他**：IPC dead-node cleanup throttle 由 100 ns 修正为 100 ms（`last_cleanup_ns`）；`integration_suite` 增加 blackholed PONG 的 keepalive 超时关闭测试并用有界无 sleep 间隔覆盖 active stream 跨 idle timeout；ext 速率令牌测试改为直接检查桶的确定性单测；`config_errors` 压缩校验改为独立按各算法 feature 覆盖（含 zstd-only）并在 CI/RELEASE 增加 gzip/zstd 单独矩阵；文档同步 PRD/COOKBOOK 非幂等策略与 pre-send 重试措辞、宏阴性契约（lifetime/type/const trait、方法泛型、impl Trait）、PRD 解压预算口径、DESIGN 配置表压缩下限与 CHANGELOG 历史 64 KiB 表述；版本同步至 PRD v1.32 / DESIGN v1.31 / BENCHMARKS 6.22。
 
 ### 第十轮全量评审 19 项整改（PRD v1.31、DESIGN v1.30，2026-12-18）
@@ -84,6 +87,10 @@
 - **客户端生命周期**：resolver 解析受调用截止时间/取消约束；解析移除的端点标记 retired 并关闭连接，旧快照不再重连，连接句柄 Drop 回收 socket/任务；diagnostics 作用域与 selector 一致；健康探测跳过保留路由缓存且保留路由不受 per-service 状态过滤；Server 调用准入与关闭通过原子门控消除 active_calls 竞态；优雅关闭期间 IPC 拒绝新 discovery（已有通道继续服务健康检查）。
 - **宏与测试/工程**：宏规范化不再把 `&self` 绑定到方法生命周期，保留显式生命周期（含多生命周期）并增加包装委托编译测试；UI 反例拆分为独立用例；fuzz `frame_decode` 通过隐藏 `fuzz-support` feature 入口编译（不暴露 Preamble/TraceContext 公共 API）；API 快照脚本去除不稳定 DefId 并分别锁定字段/变体/变体字段；stage_b 统一外层超时、stage_e 取消传播严格断言、fault_injection 子进程 RAII 守卫、stage_d 去除墙钟断言、soak 真正断言清理、alloc_probe 基线覆盖注册并实际启动数归一化、typed 层文案/测试去除零拷贝误述、package_rc 纳入 fuzz/deny/toolchain 并校验版本；bench_gate 默认保存到 target 不覆盖受控基线、移除伪造 Linux 基线、CI 补 serde-adapter 与 --doctests 覆盖率、fuzz 300s 覆盖 main。
 - **文档一致性**：DESIGN 修正状态码全集、前导版本/压缩 flags、MESSAGE/STATUS 压缩 flags、MuxConfig compression、默认 inbox 32 与内存/CPU/分配数值；PRD/README/BENCHMARKS/CHANGELOG 统一当前实测口径（IPC 空闲 ~171.5 KB、CPU 0.00–0.66%、分配 14.63/14.04、活跃 slot 4.05–4.15 MB）；DEV_PLAN 更新至 PRD v1.26/DESIGN v1.25/BENCHMARKS 6.16 并标记 G1–G5 已闭环，纳入 check_docs。
+
+---
+
+## [1.0.0-rc.1] - 2026-12-17
 
 ### 1.0.0-rc.1 稳定化与发布（PRD v1.25、DESIGN v1.24，2026-12-17）
 

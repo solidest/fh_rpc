@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -292,21 +292,10 @@ async fn handle_incoming_stream(
                 return;
             }
         };
-        // Preserve the actual peer reset / deadline code when the response
-        // stream is dropped while its open frame is still in flight.
-        let response_drop_code = Arc::new(AtomicU32::new(reset_code::CANCELLED));
-        let batch_drop_code = Arc::clone(&response_drop_code);
-        let fallback_drop_code = Arc::clone(&response_drop_code);
         let open_fut = async {
             let opened = stream
                 .connection()
-                .open_stream_batch_split_with_policy(
-                    StreamKind::Uni,
-                    [pre],
-                    false,
-                    Some(batch_drop_code),
-                    deadline,
-                )
+                .open_stream_batch_split_with_policy(StreamKind::Uni, [pre], false, deadline)
                 .await?;
             match opened {
                 crate::mux::conn::OpenBatch::Ready(resp) => Ok(resp),
@@ -327,11 +316,7 @@ async fn handle_incoming_stream(
                 crate::mux::conn::OpenBatch::Fallback(frames) => {
                     let resp = stream
                         .connection()
-                        .open_stream_with_policy(
-                            StreamKind::Uni,
-                            Some(fallback_drop_code),
-                            deadline,
-                        )
+                        .open_stream_with_policy(StreamKind::Uni, deadline)
                         .await?;
                     let pre = frames.into_iter().next().unwrap_or_default();
                     if !pre.is_empty() {
@@ -344,27 +329,17 @@ async fn handle_incoming_stream(
                 }
             }
         };
-        // Store the terminal reset code before this future yields to select!
-        // so dropping the in-flight open future observes the actual code.
-        let reset_code_slot = Arc::clone(&response_drop_code);
         let reset_stream = Arc::clone(&stream);
         let reset_wait = async move {
             let r = reset_stream.wait_reset().await;
-            let code = match &r {
-                Ok(code) => *code,
-                Err(e) => crate::proto::reset_code_for_error(e),
-            };
-            reset_code_slot.store(code, Ordering::Release);
             r
         };
         tokio::pin!(reset_wait);
-        let deadline_code = Arc::clone(&response_drop_code);
         let deadline_fut = async move {
             match deadline {
                 Some(d) => tokio::time::sleep_until(d).await,
                 None => std::future::pending::<()>().await,
             }
-            deadline_code.store(reset_code::DEADLINE_EXCEEDED, Ordering::Release);
         };
         let opened = tokio::select! {
             biased;

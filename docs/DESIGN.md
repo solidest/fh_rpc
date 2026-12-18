@@ -1411,7 +1411,7 @@ struct EndpointEntry {
 |---|---|---|
 | 空闲端点 | `Server`/`Client` 仅持有 `TcpListener`/可选 iceoryx2 端点句柄、注册表、配置、LB/Resolver/选择器状态；无预分配大缓冲（IPC slot 池按需创建，受 `max_concurrent_channels` 约束；inbox 发现连接表受 `max_inbox_publishers` 约束；数据服务借用样本受 `max_borrowed_samples` 约束）；空闲控制轮询指数退避 | 空闲端点 < 256 KB（实测：TCP ~14.84 KB，IPC 服务端+客户端 ~171.6 KB，不含进程外共享内存）；空闲 CPU ≤ 2%（阶段实测 ~0.00–0.66%） |
 | IPC 活跃 slot | 每个 slot 的 iceoryx2 服务/端口与样本连接表受 `max_borrowed_samples`（数据 16 / 控制 4）与 `channel_queue_capacity` 约束 | 每活跃调用 slot（客户端+服务端）≤ 4 MiB（实测 ~4.150 MB，确定性 9 并发 hold 采样；阶段 C ≤3 MB 目标未达，见基准报告） |
-| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.63 / ~16.09 次，保持门禁预算） |
+| 每在途调用额外堆分配 | 框架调用状态：① 分发 future 的 `Box::pin`（1 次）；② 流式路径额外 `Arc<CallState>`（1 次）；总堆分配（含分帧/读缓冲/异步原语/iceoryx2 样本 loan 元数据）由 `alloc_probe` 实测并以门禁约束 | 调用状态口径 ≤ 2 次；总堆分配阶段目标：TCP ≤ 15 次、IPC ≤ 20 次（实测 ~14.65 / ~15.09 次，保持门禁预算） |
 | 编码缓冲 | 一元调用将 PREAMBLE/MESSAGE/STATUS 等帧合并为单次写入批次；后续可复用连接/任务级 `BufferPool`（`Vec<u8>`） | 稳态尽量 0 新增（当前每批次分配，偏差见基准报告） |
 | 解码 | `Doc`/`DocBuf` 零拷贝借用 `Bytes` 帧负载，无中间 `Vec` | 0 拷贝 |
 | 帧读缓冲 | 多路复用层读任务将 `STREAM_DATA` 载荷以 `Bytes` 片段挂入逻辑流的受窗口约束缓冲；流内帧读取直接消费片段，跨片段帧用 `BytesMut` 拼接一次 | 仅跨片段时 1 次 |

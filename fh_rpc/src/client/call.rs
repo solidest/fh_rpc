@@ -1,7 +1,7 @@
 //! Client call drivers for unary and streaming calls over TCP (and IPC).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -197,7 +197,6 @@ pub(crate) struct CallState {
     pub(crate) messages_received: AtomicU64,
     finished: AtomicBool,
     cancel: std::sync::OnceLock<CancelAction>,
-    cancel_code: Arc<AtomicU32>,
     max_message_size: AtomicUsize,
     stream_outcome: std::sync::OnceLock<(Arc<ClientInner>, Arc<EndpointEntry>, TransportKind, u64)>,
 }
@@ -219,7 +218,6 @@ impl CallState {
             messages_received: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             cancel: std::sync::OnceLock::new(),
-            cancel_code: Arc::new(AtomicU32::new(reset_code::CANCELLED)),
             max_message_size: AtomicUsize::new(64 * 1024 * 1024),
             stream_outcome: std::sync::OnceLock::new(),
         }
@@ -253,12 +251,7 @@ impl CallState {
         let _ = self.cancel.set(action);
     }
 
-    pub(crate) fn cancel_code_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.cancel_code)
-    }
-
     pub(crate) fn cancel_now(&self, code: u32) {
-        self.cancel_code.store(code, Ordering::Release);
         if let Some(a) = self.cancel.get() {
             a.cancel(code);
         }
@@ -2002,12 +1995,7 @@ pub(crate) async fn unary_tcp(
     };
     let opened = interruptible(
         &state,
-        conn.open_stream_batch_split_with_drop_code(
-            StreamKind::Bidi,
-            frames,
-            true,
-            Some(state.cancel_code_handle()),
-        ),
+        conn.open_stream_batch_split_with_policy(StreamKind::Bidi, frames, true, opt.deadline),
     )
     .await;
 
@@ -2038,7 +2026,7 @@ pub(crate) async fn unary_tcp(
         Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
             let stream = match interruptible(
                 &state,
-                conn.open_stream_with_drop_code(StreamKind::Bidi, Some(state.cancel_code_handle())),
+                conn.open_stream_with_policy(StreamKind::Bidi, opt.deadline),
             )
             .await
             {
@@ -2319,7 +2307,7 @@ pub(crate) async fn start_server_stream_tcp(
     };
     let stream = match interruptible(
         &state,
-        conn.open_stream_with_drop_code(StreamKind::Uni, Some(state.cancel_code_handle())),
+        conn.open_stream_with_policy(StreamKind::Uni, opt.deadline),
     )
     .await
     {
@@ -2472,12 +2460,7 @@ async fn open_streaming_tcp_request(
     let mut pending_guard = PendingStreamGuard::new(Arc::clone(&pending_map), call_id);
     let opened = interruptible(
         &state,
-        conn.open_stream_batch_split_with_drop_code(
-            StreamKind::Uni,
-            [pre],
-            false,
-            Some(state.cancel_code_handle()),
-        ),
+        conn.open_stream_batch_split_with_policy(StreamKind::Uni, [pre], false, opt.deadline),
     )
     .await;
     let stream = match opened {
@@ -2516,7 +2499,7 @@ async fn open_streaming_tcp_request(
         Ok(crate::mux::conn::OpenBatch::Fallback(frames)) => {
             let stream = match interruptible(
                 &state,
-                conn.open_stream_with_drop_code(StreamKind::Uni, Some(state.cancel_code_handle())),
+                conn.open_stream_with_policy(StreamKind::Uni, opt.deadline),
             )
             .await
             {

@@ -38,8 +38,10 @@ jobs:
         run: cargo test --all-features
       - name: "Test (no default features: TCP only, manual dispatch)"
         run: cargo test --no-default-features
-      - name: Test (macros without IPC)
+      - name: Test (macros without IPC — cross-platform UI profile)
         run: cargo test --no-default-features --features macros
+      - name: Test (macros + ipc — Linux control/execution node profile)
+        run: cargo test --no-default-features --features macros,ipc
       - name: Test (IPC without macros)
         run: cargo test --no-default-features --features ipc
       - name: Test (serde-adapter without default features)

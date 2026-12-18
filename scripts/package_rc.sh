@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage E (WP-E4): build a local 1.0.0-rc.1 source release archive.
+# Stage E (WP-E4): build a local 1.0.0-rc.2 source release archive.
 #
 # Note: `cargo package -p fh_rpc` requires the versioned dependency
 # `fh_data 0.2.0` to exist in the crates.io registry. Per project constraint
@@ -9,7 +9,7 @@
 # is packaged independently via `cargo package -p fh_rpc_macros`.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.0.0-rc.1}"
+VERSION="${1:-1.0.0-rc.2}"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 STAGE="$(mktemp -d)"

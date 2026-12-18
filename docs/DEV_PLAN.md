@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 依据 | `docs/PRD.md`（v1.32）、`docs/DESIGN.md`（v1.31）、`docs/BENCHMARKS.md`（6.22）、[`CLAUDE.md`](../CLAUDE.md) |
+| 依据 | `docs/PRD.md`（v1.32）、`docs/DESIGN.md`（v1.31）、`docs/BENCHMARKS.md`（6.23）、[`CLAUDE.md`](../CLAUDE.md) |
 | 适用范围 | 核心库 `fh_rpc`、宏 crate `fh_rpc_macros`、可选的伴随扩展 crate、测试/基准/CI/文档 |
 | 计划性质 | 阶段与优先级规划；周期为相对估算（按单人全职折算，可并行） |
 | 明确不包含 | TLS/mTLS 与传输加密方案；浏览器端/跨语言接入与多语言 SDK；网关互操作（HTTP/JSON/gRPC-Web/gRPC 代理互通） |

@@ -72,7 +72,7 @@ fh_rpc 只面向“同一技术栈内部、以 Rust 为主、服务边界清晰�
 
 ```toml
 [dependencies]
-fh_rpc = "1.0.0-rc.1"
+fh_rpc = "1.0.0-rc.2"
 fh_data = "0.2.0"      # 版本以 fh_rpc 实际锁定为准
 tracing = "0.1"        # 框架必需依赖；用户侧还需自行配置 subscriber（如 tracing-subscriber）
 ```
@@ -287,7 +287,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | 编解码开销 | 典型小文档 FhBin 编 + 解 | 不低于 fh_data 自身基准的 80% |
 | 内存开销 | 空闲端点 / 每条在途调用 | 空闲端点 < 256 KB；每条在途调用额外堆分配 ≤ 2 次 |
 
-最新实测摘要（2026-12-17 阶段 C 复测，Apple M5 Max，门禁 3 次重复中位数）：IPC 一元延迟 ~14.7 µs（~68k 次/秒顺序调用；32 并发 ~171k 次/秒）、回环 TCP ~31.7 µs（~31.5k 次/秒顺序调用；32 并发 ~104k 次/秒）；流式：TCP 服务端流 32×1 KiB `send_batch` ~499 MiB/s（~523 MB/s 达标）、预编码批量 ~514 MiB/s（~539 MB/s）、逐消息 ~307 MiB/s（~322 MB/s，waiver），TCP 客户端流 8×4 KiB `send_batch` ~540 MiB/s、预编码批量 ~547 MiB/s、逐消息 ~555 MiB/s（~582 MB/s 达标），TCP 大消息 ~1.37–2.78 GB/s；IPC 服务端流 ~1.20–1.42 GiB/s（8×16 KiB ~4.60 GiB/s）、客户端流 ~1.26–1.94 GiB/s（8×64 KiB ~7.27 GiB/s）；空闲端点堆内存 TCP ~14.84 KB / IPC ~171.6 KB，IPC 活跃 slot ~4.150 MB（确定性 9 并发 hold 采样，紧贴 4 MiB 门禁），空闲 CPU ~0.00–0.66%；稳态每调用总堆分配 TCP ~14.63 次 / IPC ~16.09 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）；跨进程 IPC 强杀服务端后调用快速返回 `Unavailable`。TCP 单连接顺序吞吐偏差原因见基准报告。
+最新实测摘要（2026-12-17 阶段 C 复测，Apple M5 Max，门禁 3 次重复中位数）：IPC 一元延迟 ~14.7 µs（~68k 次/秒顺序调用；32 并发 ~171k 次/秒）、回环 TCP ~31.7 µs（~31.5k 次/秒顺序调用；32 并发 ~104k 次/秒）；流式：TCP 服务端流 32×1 KiB `send_batch` ~499 MiB/s（~523 MB/s 达标）、预编码批量 ~514 MiB/s（~539 MB/s）、逐消息 ~307 MiB/s（~322 MB/s，waiver），TCP 客户端流 8×4 KiB `send_batch` ~540 MiB/s、预编码批量 ~547 MiB/s、逐消息 ~555 MiB/s（~582 MB/s 达标），TCP 大消息 ~1.37–2.78 GB/s；IPC 服务端流 ~1.20–1.42 GiB/s（8×16 KiB ~4.60 GiB/s）、客户端流 ~1.26–1.94 GiB/s（8×64 KiB ~7.27 GiB/s）；空闲端点堆内存 TCP ~14.84 KB / IPC ~171.6 KB，IPC 活跃 slot ~4.150 MB（确定性 9 并发 hold 采样，紧贴 4 MiB 门禁），空闲 CPU ~0.00–0.66%；稳态每调用总堆分配 TCP ~14.65 次 / IPC ~15.09 次（`alloc_probe` 计数口径；框架调用状态口径 ≤2 次）；跨进程 IPC 强杀服务端后调用快速返回 `Unavailable`。TCP 单连接顺序吞吐偏差原因见基准报告。
 
 ---
 
@@ -315,7 +315,7 @@ tracing 是 fh_rpc 的核心能力，而非可选插件——只要用户侧配�
 | [`docs/RELEASE.md`](docs/RELEASE.md) | 1.0 版本策略（SemVer）、弃用策略、API 快照锁与发布检查清单 |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | 部署与安全边界：IPC 共享内存权限隔离、明文 TCP 外围防护（不含内置 TLS） |
 | [`docs/COVERAGE.md`](docs/COVERAGE.md) | 覆盖率采集命令、CI 作业与基线记录 |
-| [`docs/release/RELEASE_NOTES_1.0.0-rc.1.md`](docs/release/RELEASE_NOTES_1.0.0-rc.1.md) | 1.0.0-rc.1 发布说明与迁移指引 |
+| [`docs/release/RELEASE_NOTES_1.0.0-rc.2.md`](docs/release/RELEASE_NOTES_1.0.0-rc.2.md) | 1.0.0-rc.2 发布说明与迁移指引 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本演进与不兼容变更记录 |
 
 ---

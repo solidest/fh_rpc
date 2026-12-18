@@ -82,13 +82,13 @@ cargo run -p fh_rpc --release --example alloc_probe --all-features
 # 宏 crate 无外部本地依赖，可独立打包/演练发布：
 cargo package -p fh_rpc_macros --allow-dirty --no-verify
 cargo publish --dry-run -p fh_rpc_macros --allow-dirty
-# 生成 1.0.0-rc.1 本地源码发布包（含同级 fh_data 源副本，便于离线构建）：
-scripts/package_rc.sh 1.0.0-rc.1
+# 生成 1.0.0-rc.2 本地源码发布包（含同级 fh_data 源副本，便于离线构建）：
+scripts/package_rc.sh 1.0.0-rc.2
 # fh_data 0.2.0 发布到 crates.io 后执行完整核心包校验：
 cargo publish --dry-run -p fh_rpc
 ```
 
-> **fh_data 依赖说明**：按用户要求 `fh_rpc` 使用 `fh_data = { path = "../../fh_data", version = "0.2.0" }` 指向本地项目库。Cargo 在 `cargo package` / `cargo publish --dry-run` 阶段即会向 registry 解析该版本约束，因此在 `fh_data 0.2.0` 尚未发布时（包括 `--no-verify`）核心 crate 无法直接生成 registry `.crate`；这是本地路径依赖约束的已知发布前置条件。`scripts/package_rc.sh` 生成包含 `fh_rpc` 与 `fh_data` 同级目录的 `dist/fh_rpc-<version>-src.tar.gz`（源码包内路径调整为 `../fh_data`）作为 1.0.0-rc.1 本地可发布包；`fh_rpc_macros` 无此外部依赖，可完整打包与 `cargo publish --dry-run`。发布到 crates.io 前须先发布 `fh_data 0.2.0`。
+> **fh_data 依赖说明**：按用户要求 `fh_rpc` 使用 `fh_data = { path = "../../fh_data", version = "0.2.0" }` 指向本地项目库。Cargo 在 `cargo package` / `cargo publish --dry-run` 阶段即会向 registry 解析该版本约束，因此在 `fh_data 0.2.0` 尚未发布时（包括 `--no-verify`）核心 crate 无法直接生成 registry `.crate`；这是本地路径依赖约束的已知发布前置条件。`scripts/package_rc.sh` 生成包含 `fh_rpc` 与 `fh_data` 同级目录的 `dist/fh_rpc-<version>-src.tar.gz`（源码包内路径调整为 `../fh_data`）作为 1.0.0-rc.2 本地可发布包；`fh_rpc_macros` 无此外部依赖，可完整打包与 `cargo publish --dry-run`。发布到 crates.io 前须先发布 `fh_data 0.2.0`。
 - 覆盖率：按 `docs/COVERAGE.md` 的 CI 命令生成并记录基线（`scripts/coverage.sh`，与 CI 一致使用 nightly + `--doctests`）。
 - 打 tag 并推送：`git tag -a v<version> -m "fh_rpc v<version>"`；发布公告见 `docs/release/`。
 - 发布后验证：从发布包/新目录构建 quickstart 示例，确认 `cargo doc` 与版本号一致。
@@ -100,11 +100,14 @@ cargo publish --dry-run -p fh_rpc
 - `fuzz-smoke` 作业：nightly，主分支/定时任务运行 300 秒、PR 30 秒的 5 个解码/压缩 fuzz 目标（`frame_decode`、`ipc_envelope_decode`、`mux_decode`、`doc_decode`、`compression_decode`）。
 - `coverage` 作业：Ubuntu，`cargo-llvm-cov` 生成 lcov 与文本摘要并上传 artifact；基线记录见 `docs/COVERAGE.md`。
 - `bench-gate` 作业：platform 基线 + 绝对性能/分配预算门禁，PR 相对回归告警、主干硬门禁。
-- **Windows 评估**：当前 1.0.0-rc.1 的受支持/验证平台为 Linux 与 macOS（iceoryx2 0.10.1 构建与共享内存语义在两大平台有 CI 覆盖）。Windows 未纳入 CI；`ipc` feature 在 Windows 上是否可用取决于 iceoryx2 上游支持（受限/未验证），TCP 路径理论上可移植但未验证，使用 Windows 建议关闭默认 feature `ipc` 或显式使用 `TransportMode::Tcp`，并自行验证。后续在 iceoryx2 明确 Windows 支持后纳入矩阵。
+- **Windows 评估**：当前 1.0.0-rc.2 的受支持/验证平台为 Linux 与 macOS（iceoryx2 0.10.1 构建与共享内存语义在两大平台有 CI 覆盖）。Windows 未纳入 CI；`ipc` feature 在 Windows 上是否可用取决于 iceoryx2 上游支持（受限/未验证），TCP 路径理论上可移植但未验证，使用 Windows 建议关闭默认 feature `ipc` 或显式使用 `TransportMode::Tcp`，并自行验证。后续在 iceoryx2 明确 Windows 支持后纳入矩阵。
+- **FH 特性基线验证**：Linux 控制/执行节点使用 `default-features = false, features = ["macros", "ipc"]`（CI 已显式覆盖该组合）；跨平台 UI 使用 `["macros"]`（关闭 `ipc`，仅 TCP，IPC 不可用时 `Auto` 自动回退 TCP）。可选特性 `serde-adapter`、`dns-resolver`、`compression-gzip`、`compression-zstd`、`fuzz-support` 在 FH 基线中默认关闭。
+- **aarch64 Linux 验证**：`fh_rpc` 仅支持小端目标；aarch64 Linux 的 iceoryx2 IPC 可用性由 FH WP0-3 环境矩阵验证（当前上游 CI 覆盖 Linux x86_64 与 macOS arm64）。若目标平台或容器不支持 `ipc`，构建时关闭 `ipc` feature（仅 TCP）或由 `TransportMode::Auto` 自动回退 TCP；`TransportMode::Ipc` 返回明确错误。
 
-## 6. 迁移指南（0.1.0 开发态 → 1.0.0-rc.1）
+## 6. 迁移指南（0.1.0 开发态 → 1.0.0-rc.2）
 
-- **版本号**：workspace crate 从 `0.1.0` 升至 `1.0.0-rc.1`；README 安装示例更新，依赖声明建议 `fh_rpc = "1.0.0-rc.1"`（并按需启用 feature）。
+- **1.0.0-rc.1 → 1.0.0-rc.2**：汇总第五至第十一轮全量评审整改，公共 API 与线协议保持 rc.1 兼容，无破坏性变更；建议将依赖声明更新为 `fh_rpc = "1.0.0-rc.2"` 并直接升级。
+- **版本号**：workspace crate 从 `0.1.0` 升至 `1.0.0-rc.1`（rc.2 为评审整改候选版）；README 安装示例更新，依赖声明建议 `fh_rpc = "1.0.0-rc.2"`（并按需启用 feature）。
 - **无移除/重命名**：1.0.0-rc.1 保留开发期全部公共 API；新增项为 Stage D/E 增补（`fh_rpc::introspect`、`CallOptions.compression`、`with_compression_preference`、`Server::{services,diagnostics}`、`Client::diagnostics`、方法级宏属性、可选 crate `fh_rpc_ext`/`fh_rpc_typed`）。
 - **Feature 变化**：默认 `["macros", "ipc"]` 不变；可选 `serde-adapter`/`dns-resolver`/`compression-gzip`/`compression-zstd` 不变；宏方法属性不改动既有 trait 定义（宏会剥离框架属性）。
 - **fh_data 依赖**：保持本地路径+版本 `0.2.0` 约束；发布到 crates.io 前需先发布 `fh_data 0.2.0`。

@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", 
 bytes = "1"
 tracing = "0.1"
 getrandom = "0.4"
-fh_rpc_macros = { path = "../fh_rpc_macros", version = "1.0.0-rc.1", optional = true }
+fh_rpc_macros = { path = "../fh_rpc_macros", version = "1.0.0-rc.2", optional = true }
 iceoryx2 = { version = "0.10.1", optional = true, default-features = false, features = ["std"] }
 if-addrs = { version = "0.16", optional = true }
 serde = { version = "1", optional = true, features = ["derive"] }
